@@ -1377,6 +1377,12 @@ impl Document {
             out.push(blk.clone());
             return out;
         }
+        // From outside a table into it, or out of it (W11): the blocks of the container holding
+        // both ends, with each table an end is in cut to the rows the range reaches, as Word
+        // copies. Only a range between cells of one table falls through to its cells' paragraphs.
+        if let Some(blocks) = self.copy_across(&a, &b) {
+            return blocks;
+        }
         for p in self.paths_between(&a, &b) {
             if let Some(para) = self.para(a.story, &p) {
                 let mut q = para.clone();
@@ -1389,6 +1395,56 @@ impl Document {
             }
         }
         out
+    }
+
+    /// [`Document::copy_blocks`] for ordered ends in different containers that are not in one
+    /// block of the deepest container holding both: that container's blocks from `a`'s to `b`'s,
+    /// the end paragraphs cut at the offsets and a table holding an end cut to the rows from or
+    /// up to that end's row. `None` when both ends are in one table of that container.
+    fn copy_across(&self, a: &Pos, b: &Pos) -> Option<Vec<Block>> {
+        // The deepest container holding both: a common prefix of whole (block, row, cell) steps.
+        let mut n = 0usize;
+        while n.saturating_add(3) < a.path.0.len().min(b.path.0.len()) && a.path.0.get(..n + 3) == b.path.0.get(..n + 3) {
+            n += 3;
+        }
+        let ia = *a.path.0.get(n)? as usize;
+        let ib = *b.path.0.get(n)? as usize;
+        if ia >= ib {
+            return None;
+        }
+        let bl = self.container(a.story, &Path(a.path.0.get(..=n)?.to_vec()))?;
+        let mut out = Vec::new();
+        for i in ia..=ib {
+            let blk = bl.get(i)?;
+            match &**blk {
+                Block::Para(p) => {
+                    let mut p = p.clone();
+                    let to = if i == ib { b.off } else { p.len() };
+                    let from = if i == ia { a.off } else { 0 };
+                    let full = p.len();
+                    let _ = p.delete(to.min(p.len()), p.len());
+                    let _ = p.delete(0, from.min(p.len()));
+                    if i == ib && to < full {
+                        p.section = None;
+                    }
+                    out.push(Block::Para(p));
+                }
+                Block::Table(t) => {
+                    let rows = t.rows.len().saturating_sub(1);
+                    let first = if i == ia { a.path.0.get(n + 1).map_or(0, |r| *r as usize) } else { 0 };
+                    let last = if i == ib { b.path.0.get(n + 1).map_or(rows, |r| *r as usize) } else { rows };
+                    if first == 0 && last >= rows {
+                        out.push(Block::Table(t.clone()));
+                    } else {
+                        let cut = t.slice((first, last), (0, crate::table::MAX_COLS));
+                        if !cut.rows.is_empty() {
+                            out.push(Block::Table(cut));
+                        }
+                    }
+                }
+            }
+        }
+        Some(out)
     }
 
     /// Give every text box in `blocks` a new story of its own, copied from `parts` (or, for a
