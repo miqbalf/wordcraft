@@ -253,6 +253,10 @@ pub(crate) fn copy_result(s: &mut Session) -> Value {
             if d.media.is_empty() {
                 d.media = s.doc.media.clone();
             }
+            // The copy's lists and styles are this document's: without them its HTML and RTF
+            // had no lists and only the built-in styles.
+            d.numbering = s.doc.numbering.clone();
+            d.styles = s.doc.styles.clone();
             (html_pictures_as_png(wordcraft_formats::html::export_fragment(&d)), wordcraft_formats::rtf::export(&d))
         }
         None => (String::new(), String::new()),

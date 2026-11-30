@@ -17,4 +17,5 @@ mod safe_save;
 mod three_column_headers;
 
 mod live_hooks;
+mod live_paste;
 mod ref_paragraph_numbers;

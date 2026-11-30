@@ -55,6 +55,32 @@ fn tables(d: &Document) -> usize {
     d.body.iter().filter(|b| b.as_table().is_some()).count()
 }
 
+/// The text of every paragraph in the body's tables, in order.
+fn cell_texts(d: &Document) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in d.body.iter().filter_map(|b| b.as_table()) {
+        for cell in t.rows.iter().flat_map(|r| &r.cells) {
+            out.extend(cell.blocks.iter().filter_map(|b| b.as_para()).map(|p| p.text.clone()));
+        }
+    }
+    out
+}
+
+/// The bold text in the body's tables.
+fn table_bold(d: &Document) -> String {
+    let mut out = String::new();
+    for t in d.body.iter().filter_map(|b| b.as_table()) {
+        for p in t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).filter_map(|b| b.as_para()) {
+            for (r, props) in p.run_ranges() {
+                if props.bold == Some(true) {
+                    out.push_str(p.text.get(r).unwrap_or(""));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn bold_text(d: &Document) -> String {
     let mut out = String::new();
     for p in d.body.iter().filter_map(|b| b.as_para()) {
@@ -159,29 +185,31 @@ fn copy_with_objects() -> wordcraft_doc::edit::Fragment {
     f
 }
 
+/// The picture comes in as nothing, with a notice; the table comes in as a table (owner D3: one
+/// shared block, the last writer wins it whole).
 #[test]
-fn pasting_a_picture_and_a_table_arrives_as_text_with_a_notice() {
+fn pasting_a_picture_and_a_table_brings_the_table_and_says_the_picture_was_left_out() {
     let (relay, mut a, mut b) = two(&["Hello", "World"]);
     a.s.clipboard = Some(copy_with_objects());
     a.end_of(0);
     assert!(a.run("edit.paste", json!({})), "the paste ran");
     let said = a.le.take_notices();
-    assert_eq!(said, [PASTED_AS_TEXT], "one notice");
-    assert_eq!(PASTED_AS_TEXT, "Pasted as text: pictures and tables can't be shared while others are editing.");
+    assert_eq!(said, ["Pasted as text: pictures can't be shared while others are editing."], "one notice, for the picture only");
     settle(&relay, &mut [&mut a, &mut b]);
     assert_eq!(objects(&b.s.doc), 0, "no picture reached Bob");
-    assert_eq!(tables(&b.s.doc), 0, "nor a table");
+    assert_eq!(tables(&b.s.doc), 1, "the table did");
     let all = texts(&b.s.doc).join("\n");
     assert!(all.contains("HelloBefore"), "the text around them did: {all:?}");
-    assert!(all.contains("Cell"), "and the table's text: {all:?}");
+    assert_eq!(cell_texts(&b.s.doc), ["Cell", ""], "with its text in its cells");
     assert!(!all.contains(wordcraft_doc::para::OBJ), "{all:?}");
     assert_eq!(a.s.doc.media.len(), b.s.doc.media.len(), "no picture data came in");
-    assert_converged(&a, &b, "after a paste made text");
+    assert_converged(&a, &b, "after a paste with a table");
     // Undo takes the whole paste back, on both.
     assert!(a.run("edit.undo", json!({})));
     settle(&relay, &mut [&mut a, &mut b]);
     assert_eq!(texts(&b.s.doc), ["Hello", "World"]);
-    assert_converged(&a, &b, "after undoing a paste made text");
+    assert_eq!(tables(&b.s.doc), 0);
+    assert_converged(&a, &b, "after undoing a paste with a table");
 }
 
 #[test]
@@ -381,36 +409,33 @@ fn a_picture_alone_pastes_nothing_and_says_so() {
     assert_converged(&a, &b, "after a paste of a picture alone");
 }
 
-/// A table pastes as tab-separated rows, a row to a paragraph (review I3), as a spreadsheet's
-/// own text would.
+/// A table pastes as a table (owner D3), not as tab-separated rows: Bob gets the same table,
+/// with the cells' formatting, and no notice is given.
 #[test]
-fn a_table_pastes_as_tab_separated_rows() {
+fn a_table_pastes_as_a_table() {
     let (relay, mut a, mut b) = two(&["Hello", "World"]);
     let html =
         "<table><tr><td>a</td><td><b>b</b></td><td>c</td></tr><tr><td>d</td><td>e</td><td>f</td></tr><tr><td>g</td><td></td><td>i</td></tr></table>";
     a.end_of(1);
     assert!(a.run("edit.paste", json!({"text": "a\tb\tc\nd\te\tf\ng\t\ti", "html": html})));
-    assert_eq!(a.le.take_notices(), ["Pasted as text: tables can't be shared while others are editing."]);
+    assert_eq!(a.le.take_notices(), Vec::<String>::new(), "nothing left out");
     settle(&relay, &mut [&mut a, &mut b]);
-    let t = texts(&b.s.doc);
-    for row in ["a\tb\tc", "d\te\tf", "g\t\ti"] {
-        assert!(t.iter().any(|p| p.ends_with(row) || p == row), "{row:?} is a paragraph on Bob: {t:?}");
-    }
-    assert_eq!(tables(&b.s.doc), 0);
-    assert_eq!(bold_text(&b.s.doc), "b", "the cells keep their formatting");
+    assert_eq!(tables(&b.s.doc), 1);
+    assert_eq!(cell_texts(&b.s.doc), ["a", "b", "c", "d", "e", "f", "g", "", "i"]);
+    assert!(texts(&b.s.doc).iter().all(|t| !t.contains('\t')), "no tab-separated rows");
+    assert_eq!(table_bold(&b.s.doc), "b", "the cells keep their formatting");
     assert_converged(&a, &b, "after pasting a table");
 }
 
-/// A cell's own paragraphs join with line breaks inside its row.
+/// A cell's own paragraphs stay its paragraphs.
 #[test]
-fn a_cell_of_several_paragraphs_stays_in_its_row() {
+fn a_cell_of_several_paragraphs_stays_in_its_cell() {
     let (relay, mut a, mut b) = two(&["Hello"]);
     let html = "<table><tr><td><p>one</p><p>two</p></td><td>x</td></tr></table>";
     a.end_of(0);
     assert!(a.run("edit.paste", json!({"text": "one two\tx", "html": html})));
     settle(&relay, &mut [&mut a, &mut b]);
-    let all = texts(&b.s.doc).join("|");
-    assert!(all.contains("one\ntwo\tx"), "{all:?}");
+    assert_eq!(cell_texts(&b.s.doc), ["one", "two", "x"]);
     assert_converged(&a, &b, "after pasting a cell of two paragraphs");
 }
 
@@ -824,4 +849,256 @@ fn text_box_text_comes_in_as_text() {
     assert!(all.contains("Box words"), "{all:?}");
     assert_eq!(objects(&b.s.doc), 0);
     assert_converged(&a, &b, "after pasting a text box");
+}
+
+// Lists, styles and tables pasted live (CP1 W-3, owner decisions D3 and D4): lists and styles
+// land on the document's own definitions, a table comes in as one table, every peer ends with
+// the same document, and one Undo takes the paste back on both.
+
+/// The file's bytes: a list per `kinds` entry (`bullet` or a numbering kind), each a one-item
+/// list ("Own <kind>") with a plain paragraph after it, and an empty last paragraph.
+fn file_with_lists(kinds: &[&str]) -> Vec<u8> {
+    let mut lines = Vec::new();
+    for (i, k) in kinds.iter().enumerate() {
+        lines.push(format!("Own {k}"));
+        lines.push(format!("Gap {i}"));
+    }
+    lines.push(String::new());
+    let mut s = Session::new(Document::from_text(&lines.join("\n")));
+    for (i, k) in kinds.iter().enumerate() {
+        s.sel = Selection::caret(Pos::body(i * 2, 0));
+        match *k {
+            "bullet" => s.run("para.bullets", &json!({})),
+            k => s.run("para.numbering", &json!({"kind": k})),
+        }
+        .unwrap();
+    }
+    save_bytes("plan.docx", &s.doc).unwrap()
+}
+
+/// Two editors on `bytes`; Alice pastes `html` (with `text`) at the end of the last paragraph.
+/// Both converge, and neither document gained a list or style definition. Returns the room, the
+/// editors, the document before the paste and Alice's notices.
+fn paste_live(bytes: &[u8], text: &str, html: &str) -> (Shared, Ed, Ed, Document, Vec<String>) {
+    let relay = relay(None);
+    let mut a = Ed::open(&relay, "alice", Access::Edit, bytes);
+    let mut b = Ed::open(&relay, "bob", Access::Edit, bytes);
+    settle(&relay, &mut [&mut a, &mut b]);
+    let start = a.s.doc.clone();
+    a.end_of(a.s.doc.body.len() - 1);
+    assert!(a.run("edit.paste", json!({"text": text, "html": html, "privateClipboard": false})), "the paste ran");
+    let said = a.le.take_notices();
+    settle(&relay, &mut [&mut a, &mut b]);
+    assert_converged(&a, &b, "after the paste");
+    for e in [&a, &b] {
+        assert!(e.s.doc.numbering == start.numbering, "no list definition came in");
+        assert!(e.s.doc.styles == start.styles, "no style definition came in");
+    }
+    (relay, a, b, start, said)
+}
+
+/// One Undo takes the paste back on both editors, and Redo brings it back.
+fn undo_and_redo(relay: &Shared, a: &mut Ed, b: &mut Ed, start: &Document) {
+    let pasted = a.s.doc.clone();
+    assert!(a.run("edit.undo", json!({})), "one Undo");
+    settle(relay, &mut [&mut *a, &mut *b]);
+    assert!(start.same_content(&b.s.doc), "takes the whole paste back for Bob: {:?}", texts(&b.s.doc));
+    assert_converged(a, b, "after Undo");
+    assert!(a.run("edit.redo", json!({})));
+    settle(relay, &mut [&mut *a, &mut *b]);
+    assert!(pasted.same_content(&b.s.doc), "Redo brings it back: {:?}", texts(&b.s.doc));
+    assert_converged(a, b, "after Redo");
+}
+
+/// The paragraph whose text is `text`.
+fn para_of<'a>(d: &'a Document, text: &str) -> &'a Paragraph {
+    d.body.iter().filter_map(|b| b.as_para()).find(|p| p.text == text).unwrap_or_else(|| panic!("no {text:?}: {:?}", texts(d)))
+}
+
+/// The list and level of paragraph `text`.
+fn list_of(d: &Document, text: &str) -> Option<(u32, u8)> {
+    para_of(d, text).props.numbering.filter(|n| n.num != 0).map(|n| (n.num, n.level))
+}
+
+/// The document's own list of the "Own <kind>" paragraph.
+fn own(d: &Document, kind: &str) -> u32 {
+    list_of(d, &format!("Own {kind}")).expect("a list").0
+}
+
+/// Bob shows each pasted item on his document's own list, at the given level.
+fn on_lists(b: &Ed, want: &[(&str, &str, u8)]) {
+    for (text, kind, level) in want {
+        assert_eq!(list_of(&b.s.doc, text), Some((own(&b.s.doc, kind), *level)), "{text} on Bob's {kind} list");
+    }
+}
+
+#[test]
+fn word_lists_paste_live_on_both_editors() {
+    let html = "<html><head><style><!--\n@list l0:level1 {mso-level-tab-stop:none;}\n\
+        @list l0:level2 {mso-level-number-format:alpha-lower;}\n\
+        @list l1:level1 {mso-level-number-format:bullet; mso-level-text:\\F0B7; font-family:Symbol;}\n--></style></head><body><!--StartFragment-->\
+        <p class=MsoListParagraphCxSpFirst style='mso-list:l0 level1 lfo1'><![if !supportLists]><span style='mso-list:Ignore'>1.<span>&nbsp; </span></span><![endif]>Word one</p>\
+        <p class=MsoListParagraphCxSpLast style='mso-list:l0 level2 lfo1'><![if !supportLists]><span style='mso-list:Ignore'>a.<span>&nbsp; </span></span><![endif]>Word sub</p>\
+        <p class=MsoListParagraph style='mso-list:l1 level1 lfo2'><![if !supportLists]><span style='font-family:Symbol;mso-list:Ignore'>·<span>&nbsp; </span></span><![endif]>Word dot</p>\
+        <!--EndFragment--></body></html>";
+    let (relay, mut a, mut b, start, said) = paste_live(&file_with_lists(&["bullet", "numbered"]), "1.\tWord one\na.\tWord sub\n·\tWord dot", html);
+    assert!(said.is_empty(), "nothing left out: {said:?}");
+    on_lists(&b, &[("Word one", "numbered", 0), ("Word sub", "numbered", 1), ("Word dot", "bullet", 0)]);
+    undo_and_redo(&relay, &mut a, &mut b, &start);
+}
+
+#[test]
+fn onlyoffice_lists_paste_live_on_both_editors() {
+    let html = "<ul style=\"padding-left:35pt\"><li style=\"list-style-type: disc\"><p><span>Office dot</span></p>\
+        <ul><li style=\"list-style-type: circle\"><p><span>Office ring</span></p></li></ul></li></ul>\
+        <ol><li style=\"list-style-type: decimal\"><p><span>Office first</span></p></li></ol>";
+    let (relay, mut a, mut b, start, said) = paste_live(&file_with_lists(&["bullet", "numbered"]), "Office dot\nOffice ring\nOffice first", html);
+    assert!(said.is_empty(), "nothing left out: {said:?}");
+    on_lists(&b, &[("Office dot", "bullet", 0), ("Office ring", "bullet", 1), ("Office first", "numbered", 0)]);
+    undo_and_redo(&relay, &mut a, &mut b, &start);
+}
+
+#[test]
+fn google_docs_lists_paste_live_on_both_editors() {
+    let html = "<meta charset=\"utf-8\"><b style=\"font-weight:normal;\" id=\"docs-internal-guid-2\"><ul>\
+        <li aria-level=\"1\" style=\"list-style-type:disc\"><p dir=\"ltr\"><span>Docs top</span></p></li>\
+        <ul><li aria-level=\"2\" style=\"list-style-type:circle\"><p dir=\"ltr\"><span>Docs nested</span></p></li></ul></ul>\
+        <ol><li aria-level=\"1\" style=\"list-style-type:decimal\"><p dir=\"ltr\"><span>Docs step</span></p></li></ol></b>";
+    let (relay, mut a, mut b, start, said) = paste_live(&file_with_lists(&["bullet", "numbered"]), "Docs top\nDocs nested\nDocs step", html);
+    assert!(said.is_empty(), "nothing left out: {said:?}");
+    on_lists(&b, &[("Docs top", "bullet", 0), ("Docs nested", "bullet", 1), ("Docs step", "numbered", 0)]);
+    undo_and_redo(&relay, &mut a, &mut b, &start);
+}
+
+/// WordCraft's copy in another window arrives as its HTML.
+#[test]
+fn wordcraft_lists_from_another_window_paste_live_on_both_editors() {
+    let mut other = Session::new(Document::from_text("Craft dot\nCraft step\nCraft sub\nAfter"));
+    other.sel = Selection::caret(Pos::body(0, 0));
+    other.run("para.bullets", &json!({})).unwrap();
+    other.sel = Selection { anchor: Pos::body(1, 0), focus: Pos::body(2, 3) };
+    other.run("para.numbering", &json!({})).unwrap();
+    other.sel = Selection::caret(Pos::body(2, 0));
+    other.run("para.listLevel", &json!({"level": 1})).unwrap();
+    other.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(3, 0) };
+    let copy = other.run("edit.copy", &json!({})).unwrap();
+    let (relay, mut a, mut b, start, said) =
+        paste_live(&file_with_lists(&["bullet", "numbered"]), copy["text"].as_str().unwrap(), copy["html"].as_str().unwrap());
+    assert!(said.is_empty(), "nothing left out: {said:?}");
+    on_lists(&b, &[("Craft dot", "bullet", 0), ("Craft step", "numbered", 0), ("Craft sub", "numbered", 1)]);
+    undo_and_redo(&relay, &mut a, &mut b, &start);
+}
+
+/// Word's letters and roman numerals land on the lists that show them.
+#[test]
+fn word_number_formats_paste_live_on_the_lists_that_show_them() {
+    let html = "<style>@list l0:level1 {mso-level-number-format:alpha-lower; mso-level-text:\"%1\\)\";}\n\
+        @list l1:level1 {mso-level-number-format:roman-lower; mso-level-text:\"%1\\.\";}</style>\
+        <p style='mso-list:l0 level1 lfo1'><![if !supportLists]><span style='mso-list:Ignore'>a)</span><![endif]>Letter item</p><p>between</p>\
+        <p style='mso-list:l1 level1 lfo2'><![if !supportLists]><span style='mso-list:Ignore'>i.</span><![endif]>Roman item</p>";
+    let (relay, mut a, mut b, start, said) =
+        paste_live(&file_with_lists(&["numbered", "lowerLetter", "lowerRoman"]), "a)\tLetter item\nbetween\ni.\tRoman item", html);
+    assert!(said.is_empty(), "nothing left out: {said:?}");
+    on_lists(&b, &[("Letter item", "lowerLetter", 0), ("Roman item", "lowerRoman", 0)]);
+    undo_and_redo(&relay, &mut a, &mut b, &start);
+}
+
+/// Nothing like it in the document: the first list of its kind.
+#[test]
+fn an_unmatched_list_pastes_live_on_the_first_list_of_its_kind() {
+    let html = "<ol style=\"list-style-type:upper-roman\"><li>Big one</li><li>Big two</li></ol>";
+    let (relay, mut a, mut b, start, said) = paste_live(&file_with_lists(&["bullet", "numbered"]), "Big one\nBig two", html);
+    assert!(said.is_empty(), "nothing left out: {said:?}");
+    on_lists(&b, &[("Big one", "numbered", 0), ("Big two", "numbered", 0)]);
+    undo_and_redo(&relay, &mut a, &mut b, &start);
+}
+
+/// No list of its kind in the document: the labels come in as text, the same for both, and the
+/// notice says some formatting was left out.
+#[test]
+fn with_no_list_in_the_document_the_labels_paste_live_as_text() {
+    let html = "<ul><li>Dot one</li></ul><ol><li>Step one</li><li>Step two</li></ol>";
+    let (relay, mut a, mut b, start, said) = paste_live(&file(&["Hello", ""]), "Dot one\nStep one\nStep two", html);
+    assert_eq!(said, [PASTED_WITHOUT_FORMATTING]);
+    for t in ["•\tDot one", "1.\tStep one", "2.\tStep two"] {
+        assert_eq!(list_of(&b.s.doc, t), None, "{t} is text on Bob's side");
+    }
+    undo_and_redo(&relay, &mut a, &mut b, &start);
+}
+
+/// A style is matched by name: Bob's `Kop1` (named heading 1) for a pasted `<h1>`.
+#[test]
+fn a_pasted_style_maps_live_by_name_on_both_editors() {
+    let mut doc = plain(&["Hello", ""]);
+    let styles = std::sync::Arc::make_mut(&mut doc.styles);
+    let mut h1 = styles.get("Heading1").expect("Heading 1").clone();
+    styles.remove("Heading1");
+    h1.id = "Kop1".into();
+    h1.name = "heading 1".into();
+    styles.upsert(h1);
+    let (relay, mut a, mut b, start, said) = paste_live(&save_bytes("plan.docx", &doc).unwrap(), "Title\nBody", "<h1>Title</h1><p>Body</p>");
+    assert!(said.is_empty(), "nothing left out: {said:?}");
+    assert_eq!(para_of(&b.s.doc, "Title").props.style.as_deref(), Some("Kop1"));
+    undo_and_redo(&relay, &mut a, &mut b, &start);
+}
+
+/// A style the document has nothing by that name for: Normal, with its look applied directly.
+#[test]
+fn a_style_the_document_lacks_pastes_live_as_its_formatting() {
+    let mut doc = plain(&["Hello", ""]);
+    std::sync::Arc::make_mut(&mut doc.styles).remove("Heading1");
+    let (relay, mut a, mut b, start, said) = paste_live(&save_bytes("plan.docx", &doc).unwrap(), "Title\nBody", "<h1>Title</h1><p>Body</p>");
+    assert!(said.is_empty(), "nothing left out: {said:?}");
+    let title = para_of(&b.s.doc, "Title");
+    let body = para_of(&b.s.doc, "Body");
+    assert!(title.props.style.is_none(), "{:?}", title.props.style);
+    let size = |p: &Paragraph| p.runs.first().and_then(|r| r.props.size);
+    assert!(size(title).unwrap_or(0.0) > size(body).unwrap_or(12.0), "the title keeps its bigger text: {:?} {:?}", size(title), size(body));
+    undo_and_redo(&relay, &mut a, &mut b, &start);
+}
+
+/// A pasted table is one shared block: Bob typing elsewhere at the same time is kept, and his
+/// later typing in the table reaches Alice (the last writer wins the whole table).
+#[test]
+fn a_pasted_table_is_one_block_for_both_editors() {
+    let relay = relay(None);
+    let bytes = file(&["Hello", "World"]);
+    let mut a = Ed::open(&relay, "alice", Access::Edit, &bytes);
+    let mut b = Ed::open(&relay, "bob", Access::Edit, &bytes);
+    settle(&relay, &mut [&mut a, &mut b]);
+    let start = a.s.doc.clone();
+    a.end_of(1);
+    let html = "<table><tr><td>a</td><td><b>b</b></td></tr><tr><td>c</td><td>d</td></tr></table>";
+    assert!(a.run("edit.paste", json!({"text": "a\tb\nc\td", "html": html})));
+    // Bob types in the first paragraph before he has Alice's paste.
+    b.end_of(0);
+    assert!(b.run("text.insert", json!({"text": "!"})));
+    settle(&relay, &mut [&mut a, &mut b]);
+    assert_eq!(tables(&b.s.doc), 1, "Bob has the table");
+    assert_eq!(cell_texts(&b.s.doc), ["a", "b", "c", "d"]);
+    assert_eq!(texts(&a.s.doc).first().map(String::as_str), Some("Hello!"), "Alice has Bob's typing");
+    assert_converged(&a, &b, "after a table paste and typing elsewhere");
+    // Bob types in the pasted table: the whole table is his edit.
+    let at = b.s.doc.body.iter().position(|x| x.as_table().is_some()).unwrap();
+    b.s.sel = Selection::caret(Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![at as u32, 1, 1, 0]), off: 1 });
+    assert!(b.run("text.insert", json!({"text": "x"})));
+    settle(&relay, &mut [&mut a, &mut b]);
+    assert_eq!(cell_texts(&a.s.doc), ["a", "b", "c", "dx"], "Alice has Bob's typing in the table");
+    assert_converged(&a, &b, "after typing in the pasted table");
+    // Alice's Undo of her paste would take Bob's typing in the table with it: whatever it does,
+    // both editors end with the same document.
+    let _ = a.run("edit.undo", json!({}));
+    settle(&relay, &mut [&mut a, &mut b]);
+    assert_converged(&a, &b, "after Alice's Undo");
+    let _ = start;
+}
+
+/// Without anyone else's edit, one Undo takes a pasted table back on both.
+#[test]
+fn undo_of_a_pasted_table_restores_both_editors() {
+    let html = "<table><tr><td>a</td><td>b</td></tr></table>";
+    let (relay, mut a, mut b, start, said) = paste_live(&file(&["Hello", ""]), "a\tb", html);
+    assert!(said.is_empty(), "nothing left out: {said:?}");
+    assert_eq!(tables(&b.s.doc), 1);
+    undo_and_redo(&relay, &mut a, &mut b, &start);
 }

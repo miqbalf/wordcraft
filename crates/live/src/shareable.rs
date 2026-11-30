@@ -4,10 +4,11 @@
 /// and joining paragraphs, character formatting, paragraph styles and paragraph formatting,
 /// moving paragraphs, cut and paste, and Undo and Redo (which the live layer owns while live).
 ///
-/// A paste keeps to what the body shares on its own: while live, the engine pastes pictures,
-/// tables, fields, notes, comments, lists and styles the document lacks as their text
-/// (`wordcraft_engine::cmd::paste::live_text`), and the window says so
-/// ([`crate::PASTED_AS_TEXT`]). A cut is a copy and a delete.
+/// A paste keeps to what the body shares on its own: while live, the engine maps a pasted list
+/// or paragraph style onto the document's own (by kind and number format, by name), pastes a
+/// table as one table (shared whole, the last writer wins it), and pastes pictures, fields,
+/// notes and comments as their text (`wordcraft_engine::cmd::paste::live_text`), and the window
+/// says what was left out ([`crate::PASTED_ITEMS`]). A cut is a copy and a delete.
 ///
 /// Left out, because what they change is not shared in phase 1: inline objects (pictures,
 /// shapes, fields, equations, bookmarks, note and comment marks), media, numbering definitions

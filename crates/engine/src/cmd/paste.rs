@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
-use wordcraft_doc::{Block, Document, Paragraph};
+use wordcraft_doc::{Block, CharProps, Document, Paragraph};
 
 use super::{delete_selection, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
@@ -604,7 +604,8 @@ pub fn insert(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError> {
 pub struct Lost {
     /// Pictures, charts, shapes, text boxes (their text is kept) and groups.
     pub pictures: bool,
-    /// Tables (their text is kept, a row to a line).
+    /// Tables nested past [`MAX_DEPTH`] in a pasted table (their text is kept, a row to a line);
+    /// a table itself comes in whole.
     pub tables: bool,
     /// Fields and equations (their result or text is kept).
     pub fields: bool,
@@ -642,10 +643,12 @@ impl Lost {
 
 /// What of a pasted fragment live co-editing can share, and what was taken out.
 ///
-/// Live editing shares the body's paragraphs: their text, character formatting and paragraph
-/// formatting. A paste must not bring what lives outside the body or is not shared, so here:
-/// - a table becomes one paragraph a row, its cells' text joined by tabs and a cell's own
-///   paragraphs by line breaks (a nested table the same way, inside its cell);
+/// Live editing shares the body's paragraphs (their text, character formatting and paragraph
+/// formatting) and each table as one block. A paste must not bring what lives outside the body
+/// or is not shared, so here:
+/// - a table stays a table, its cells' paragraphs kept to what is shared like the body's below
+///   (its style, tracked format changes, content controls and background pictures go); a table
+///   nested past [`MAX_DEPTH`] becomes one paragraph a row, its cells' text joined by tabs;
 /// - an inline object becomes its text: a field its result, an equation its linear text, a
 ///   text box the text inside it, a picture, shape, note mark, bookmark or comment anchor none;
 /// - a paragraph or character style `doc` lacks, a list `doc` lacks, a section break, and
@@ -662,9 +665,11 @@ pub fn live_text(doc: &Document, frag: Fragment) -> (Fragment, Lost) {
     for b in source {
         match b {
             Block::Para(_) => blocks.push(b),
-            Block::Table(t) => {
-                lost.tables = true;
-                blocks.extend(table_rows(t, 0).into_iter().map(Block::Para));
+            // A table is one shared block, and the last editor to change it wins it whole
+            // (owner decision D3): it comes in as a table, kept to what the body holds.
+            Block::Table(mut t) => {
+                keep_table(doc, &parts, &mut t, 0, &mut lost);
+                blocks.push(Block::Table(t));
             }
         }
     }
@@ -684,9 +689,61 @@ pub fn live_text(doc: &Document, frag: Fragment) -> (Fragment, Lost) {
             Some(b)
         })
         .collect();
-    let text_left = blocks.iter().any(|b| b.as_para().is_some_and(|p| !p.text.is_empty()));
+    // A table is content of its own, even one with empty cells.
+    let text_left = blocks.iter().any(|b| b.as_para().is_none_or(|p| !p.text.is_empty()));
     lost.nothing_left = lost.content() && !text_left;
     (Fragment { blocks, parts: Default::default(), media: Default::default() }, lost)
+}
+
+/// [`live_text`] for a table: what of it is not shared goes, and its cells' paragraphs keep to
+/// what is (see [`keep_shared`]). The cells' lists were mapped onto the document's when it was
+/// adopted ([`live_definitions`]).
+fn keep_table(
+    doc: &Document,
+    parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+    t: &mut wordcraft_doc::Table,
+    depth: usize,
+    lost: &mut Lost,
+) {
+    let gone = |cond: bool, lost: &mut Lost| lost.formatting |= cond;
+    if let Some(id) = t.props.style.clone().filter(|id| doc.styles.get(id).is_none()) {
+        t.props.style = None;
+        gone(!id.is_empty(), lost);
+    }
+    gone(t.props.fmt_change.take().is_some(), lost);
+    gone(!std::mem::take(&mut t.controls).is_empty(), lost);
+    for row in &mut t.rows {
+        gone(row.props.fmt_change.take().is_some(), lost);
+        gone(!std::mem::take(&mut row.controls).is_empty(), lost);
+        for cell in &mut row.cells {
+            gone(cell.props.fmt_change.take().is_some(), lost);
+            gone(!std::mem::take(&mut cell.controls).is_empty(), lost);
+            // A background picture is media, which is not shared.
+            lost.pictures |= cell.props.picture.take().is_some();
+            let mut kept: wordcraft_doc::Blocks = Vec::with_capacity(cell.blocks.len());
+            for cb in std::mem::take(&mut cell.blocks) {
+                match Arc::unwrap_or_clone(cb) {
+                    Block::Para(mut p) => {
+                        keep_shared(doc, parts, &mut p, lost);
+                        kept.push(Arc::new(Block::Para(p)));
+                    }
+                    Block::Table(mut inner) if depth < MAX_DEPTH => {
+                        keep_table(doc, parts, &mut inner, depth + 1, lost);
+                        kept.push(Arc::new(Block::Table(inner)));
+                    }
+                    Block::Table(inner) => {
+                        lost.tables = true;
+                        kept.extend(table_rows(inner, depth + 1).into_iter().map(|p| Arc::new(Block::Para(p))));
+                    }
+                }
+            }
+            // A cell ends with a paragraph.
+            if !kept.last().is_some_and(|b| b.as_para().is_some()) {
+                kept.push(Arc::new(Block::Para(Paragraph::new())));
+            }
+            cell.blocks = kept;
+        }
+    }
 }
 
 /// A table's rows as paragraphs (see [`live_text`]). Each row takes the formatting of its first
@@ -877,8 +934,18 @@ pub(crate) fn unlink_sections(blocks: &mut [Block]) {
 /// lists and styles it refers to (renumbered so they can't collide with ours).
 fn adopt(s: &mut Session, src: Document) -> Fragment {
     // While editing live the document's styles, lists and media must not change: adopt into a
-    // copy, and `insert` keeps to what the document has (`live_text`).
-    let mut frag = if s.editing_live() { s.doc.clone().adopt(src) } else { s.doc.adopt(src) };
+    // copy, map the lists and styles onto the document's own (`live_definitions`), and `insert`
+    // keeps to what the document has (`live_text`).
+    let mut frag = if s.editing_live() {
+        let mut copy = s.doc.clone();
+        let mut f = copy.adopt(src);
+        let at = s.sel.ordered().0;
+        let here = s.doc.para(at.story, &at.path).and_then(|p| p.props.numbering).filter(|n| n.num != 0).map(|n| n.num);
+        live_definitions(&s.doc, &copy, here, &mut f.blocks);
+        f
+    } else {
+        s.doc.adopt(src)
+    };
     // Pasted pictures fit our text width, like Insert › Pictures (layout keeps their size).
     let max_w = crate::io::text_width(&s.doc);
     for b in &mut frag.blocks {
@@ -886,4 +953,168 @@ fn adopt(s: &mut Session, src: Document) -> Fragment {
     }
     unlink_sections(&mut frag.blocks);
     frag
+}
+
+/// While editing live, a paste's lists and styles mapped onto `doc`'s own (CP1 W-3, owner
+/// decision D4), because live editing shares only the body and can't add a definition. `from` is
+/// the copy of `doc` the paste was adopted into, which holds the definitions it brought:
+///
+/// - a paragraph or character style `doc` lacks takes the style of the same name in `doc`
+///   (`Heading 1`, whatever its id); with none, the paragraph is Normal (the run unstyled) and
+///   gets the style's own formatting directly, so it looks the same;
+/// - a list `doc` lacks goes on `doc`'s list that best shows it: bulleted or numbered alike at
+///   every level it uses, then the same number format and label text (`a)`), then the list at
+///   the caret, then the first such list (the document's default of that kind). All of a list's
+///   items go on the same list;
+/// - with no list of its kind in `doc`, its labels become text at the level's indents; the list
+///   itself is left for [`live_text`] to take out, which reports the formatting lost.
+fn live_definitions(doc: &Document, from: &Document, here: Option<u32>, blocks: &mut [Block]) {
+    // Styles first: a style that becomes direct formatting may bring its list along.
+    for b in blocks.iter_mut() {
+        each_para(b, 0, &mut |p| live_styles(doc, from, p));
+    }
+    let mut used: std::collections::BTreeMap<u32, std::collections::BTreeSet<u8>> = Default::default();
+    for b in blocks.iter_mut() {
+        each_para(b, 0, &mut |p| {
+            if let Some(n) = missing_list(doc, p) {
+                used.entry(n.num).or_default().insert(n.level.min(8));
+            }
+        });
+    }
+    let targets: std::collections::BTreeMap<u32, Option<u32>> =
+        used.iter().map(|(src, levels)| (*src, list_target(doc, from, *src, levels, here))).collect();
+    let mut counters = wordcraft_doc::numbering::Counters::default();
+    for b in blocks.iter_mut() {
+        each_para(b, 0, &mut |p| {
+            let Some(n) = missing_list(doc, p) else { return };
+            match targets.get(&n.num).copied().flatten() {
+                Some(num) => {
+                    p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: n.level });
+                    p.touch();
+                }
+                None => label_as_text(from, &mut counters, p, n),
+            }
+        });
+    }
+}
+
+/// The list of `p` when `doc` doesn't have it.
+fn missing_list(doc: &Document, p: &Paragraph) -> Option<wordcraft_doc::props::NumRef> {
+    p.props.numbering.filter(|n| n.num != 0 && doc.numbering.num(n.num).is_none())
+}
+
+/// `doc`'s list that best shows list `src` of `from` at `levels` (see [`live_definitions`]).
+fn list_target(doc: &Document, from: &Document, src: u32, levels: &std::collections::BTreeSet<u8>, here: Option<u32>) -> Option<u32> {
+    use wordcraft_doc::section::NumFormat;
+    let bullet = |l: &wordcraft_doc::numbering::Level| l.format == NumFormat::Bullet;
+    let want: Vec<(u8, &wordcraft_doc::numbering::Level)> = levels.iter().filter_map(|l| Some((*l, from.numbering.level(src, *l)?))).collect();
+    if want.is_empty() {
+        return None;
+    }
+    let mut best: Option<((u32, bool), u32)> = None;
+    for n in &doc.numbering.nums {
+        let mut score = 0u32;
+        // A level linked to a style (outline numbering of headings) isn't a list to paste into.
+        let fits = want.iter().all(|(lv, w)| match doc.numbering.level(n.id, *lv) {
+            Some(have) if bullet(have) == bullet(w) && have.style.is_none() => {
+                score += 2 * u32::from(have.format == w.format) + u32::from(have.text == w.text);
+                true
+            }
+            _ => false,
+        });
+        let key = (score, here == Some(n.id));
+        if fits && best.is_none_or(|(k, _)| key > k) {
+            best = Some((key, n.id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// List `n`'s label at the start of `p`'s text, with the level's separator, at the level's
+/// indents (where `p` doesn't set its own): the list's look kept as text.
+fn label_as_text(from: &Document, counters: &mut wordcraft_doc::numbering::Counters, p: &mut Paragraph, n: wordcraft_doc::props::NumRef) {
+    use wordcraft_doc::numbering::LevelSuffix;
+    let Some((label, level)) = counters.next_label(&from.numbering, n.num, n.level) else { return };
+    let sep = match level.suffix {
+        LevelSuffix::Tab => "\t",
+        LevelSuffix::Space => " ",
+        LevelSuffix::Nothing => "",
+    };
+    let mut props = if p.text.is_empty() { p.mark.clone() } else { p.props_of_char(0).clone() };
+    // The label's own font (a bullet's) is the level's.
+    if level.chr.font.is_some() {
+        props.font = level.chr.font.clone();
+    }
+    if p.insert_text(0, &format!("{label}{sep}"), &props).is_ok() {
+        p.props.indent_left.get_or_insert(level.indent);
+        p.props.indent_first.get_or_insert(-level.hanging);
+        p.touch();
+    }
+}
+
+/// [`live_definitions`] for one paragraph's styles.
+fn live_styles(doc: &Document, from: &Document, p: &mut Paragraph) {
+    let mut changed = false;
+    if let Some(id) = p.props.style.clone().filter(|id| doc.styles.get(id).is_none()) {
+        match from.styles.get(&id).and_then(|st| same_style(doc, st)) {
+            Some(to) => p.props.style = Some(to),
+            None => {
+                let (para, chr) = style_formatting(doc, from, &id);
+                let mut props = para;
+                props.overlay(&p.props);
+                props.style = None;
+                p.props = props;
+                for c in p.runs.iter_mut().map(|r| &mut r.props).chain(std::iter::once(&mut p.mark)) {
+                    let mut base = chr.clone();
+                    base.overlay(c);
+                    *c = base;
+                }
+            }
+        }
+        changed = true;
+    }
+    for c in p.runs.iter_mut().map(|r| &mut r.props).chain(std::iter::once(&mut p.mark)) {
+        let Some(id) = c.style.clone().filter(|id| doc.styles.get(id).is_none()) else { continue };
+        match from.styles.get(&id).and_then(|st| same_style(doc, st)) {
+            Some(to) => c.style = Some(to),
+            None => {
+                let (_, chr) = style_formatting(doc, from, &id);
+                let mut base = chr;
+                base.overlay(c);
+                base.style = None;
+                *c = base;
+            }
+        }
+        changed = true;
+    }
+    if changed {
+        p.normalize();
+        p.touch();
+    }
+}
+
+/// The id of `doc`'s style of `st`'s kind with `st`'s name (letters and digits only, any case:
+/// `heading 1` is `Heading 1`), else with its id.
+fn same_style(doc: &Document, st: &wordcraft_doc::styles::Style) -> Option<String> {
+    let key = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let (name, id) = (key(&st.name), key(&st.id));
+    let same_kind = || doc.styles.styles.iter().filter(|d| d.kind == st.kind);
+    same_kind()
+        .find(|d| !name.is_empty() && key(&d.name) == name)
+        .or_else(|| same_kind().find(|d| !id.is_empty() && (key(&d.id) == id || key(&d.name) == id)))
+        .map(|d| d.id.clone())
+}
+
+/// The formatting style `id` of `from` gives beyond the styles `doc` has: the styles of its
+/// `based_on` chain that `doc` lacks, the base first.
+fn style_formatting(doc: &Document, from: &Document, id: &str) -> (wordcraft_doc::props::ParaProps, CharProps) {
+    let mut para = wordcraft_doc::props::ParaProps::default();
+    let mut chr = CharProps::default();
+    for st in from.styles.chain(id).into_iter().filter(|st| doc.styles.get(&st.id).is_none()) {
+        para.overlay(&st.para);
+        chr.overlay(&st.chr);
+    }
+    para.style = None;
+    chr.style = None;
+    (para, chr)
 }
