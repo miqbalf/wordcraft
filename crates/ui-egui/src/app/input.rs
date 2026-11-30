@@ -10,6 +10,8 @@ impl WordApp {
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // A press that arrives with the pointer over a replayed part waits one frame (LI3).
         crate::frame_cache::hold_presses(ctx, raw);
+        // Web: the browser's newest paste, with its HTML and pictures, as egui's paste event.
+        self.take_browser_paste(ctx, raw);
         // Capture the surface from the raw input itself. `InputState::viewport_rect` and the
         // last painted screen rect are stale in a hidden `run_logic` tick; RawInput is the host's
         // current answer, including minimized/occluded and a Wayland `inner_rect: None`.

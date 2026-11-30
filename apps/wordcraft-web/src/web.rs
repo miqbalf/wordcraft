@@ -8,6 +8,7 @@ use wasm_bindgen::JsCast as _;
 use wordcraft_engine::Session;
 use wordcraft_ui_egui::async_saves::{AsyncSaves, SaveOutcome};
 use wordcraft_ui_egui::browser_saves::{self, BrowserHost, CopyHook, DownloadHook};
+use wordcraft_ui_egui::system_clipboard::BrowserPaste;
 use wordcraft_ui_egui::{Inbox, Services, WordApp};
 
 const DOC_EXTS: &[&str] =
@@ -36,6 +37,7 @@ pub fn start() {
         // on the canvas (`host`). That page guards leaving it, so this one doesn't; a framing
         // page can't see the frame's unsaved changes, so a framed window guards itself.
         let bridge = crate::host::Bridge::detect(&canvas);
+        let page_canvas = canvas.clone();
         let app_bridge = bridge.clone();
         let dirty = Rc::new(Cell::new(false));
         let saves = AsyncSaves::default();
@@ -66,8 +68,11 @@ pub fn start() {
                     }
                     let inbox: Inbox = Inbox::default();
                     let pasted: Inbox = Inbox::default();
-                    if let Err(e) = listen_for_pasted_pictures(pasted.clone(), cc.egui_ctx.clone()) {
-                        log::error!("pasting pictures is unavailable: {e}");
+                    // Ctrl+C / Ctrl+V with the formatting and pictures: the page reads and writes
+                    // the browser's clipboard events itself (eframe's carry text only).
+                    let browser_paste = BrowserPaste::default();
+                    if let Err(e) = crate::clipboard::listen(page_canvas.clone(), browser_paste.clone(), cc.egui_ctx.clone()) {
+                        log::error!("formatted copy and paste is unavailable: {e}");
                     }
                     // The browser's locale picks the new document's paper, the units and the
                     // decimal separator (#838).
@@ -79,6 +84,7 @@ pub fn start() {
                     session.system_region = region;
                     let messages = Rc::new(RefCell::new(Vec::new()));
                     let mut services = services(inbox.clone(), cc.egui_ctx.clone(), dirty.clone(), saves.clone(), messages.clone());
+                    crate::clipboard::wire(&mut services, browser_paste);
                     let live_events = crate::host::LiveEvents::default();
                     let live = crate::host::Live::default();
                     let host_events = crate::host::HostEvents::default();
@@ -245,53 +251,6 @@ impl eframe::App for WebShell {
         self.app.ui(ui);
         wordcraft_ui_egui::slow_graphics::show(ui.ctx());
     }
-}
-
-/// Largest picture pasted from the browser's clipboard (as `insert.picture` allows).
-const MAX_PASTED_BYTES: f64 = (200u32 << 20) as f64;
-/// Most pictures one paste inserts.
-const MAX_PASTED_PICTURES: u32 = 20;
-
-/// Pasting a picture (#45): eframe's paste handler only reads text, so a clipboard holding just
-/// pictures (a screenshot, a browser's Copy Image) is read here and the pictures arrive through
-/// the app's `pasted` queue, which inserts them only when the page is the edit target (#1349). A clipboard with text is left to eframe.
-fn listen_for_pasted_pictures(inbox: Inbox, ctx: egui::Context) -> Result<(), String> {
-    let document = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
-    let on_paste = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::ClipboardEvent)>::new(move |e: web_sys::ClipboardEvent| {
-        // The target is always eframe's hidden text input while the page has focus; the app decides (#1349).
-        let Some(data) = e.clipboard_data() else { return };
-        if !data.get_data("text").unwrap_or_default().is_empty() {
-            return;
-        }
-        let Some(files) = data.files() else { return };
-        for i in 0..files.length().min(MAX_PASTED_PICTURES) {
-            let Some(file) = files.get(i) else { continue };
-            if !file.type_().starts_with("image/") {
-                continue;
-            }
-            if file.size() > MAX_PASTED_BYTES {
-                log::warn!("pasted picture is larger than 200 MB; not inserted");
-                continue;
-            }
-            let inbox = inbox.clone();
-            let ctx = ctx.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                match wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await {
-                    Ok(buf) => {
-                        let bytes = js_sys::Uint8Array::new(&buf).to_vec();
-                        // The engine reads the format from the bytes; the name is ignored.
-                        inbox.lock().unwrap_or_else(|e| e.into_inner()).push(("pasted.png".into(), bytes));
-                        ctx.request_repaint();
-                    }
-                    Err(e) => log::error!("couldn't read the pasted picture: {e:?}"),
-                }
-            });
-        }
-    });
-    document.add_event_listener_with_callback("paste", on_paste.as_ref().unchecked_ref()).map_err(|e| format!("{e:?}"))?;
-    // The listener lives as long as the page.
-    on_paste.forget();
-    Ok(())
 }
 
 /// `dirty` is the flag the `beforeunload` guard reads ([`guard_unload`]).

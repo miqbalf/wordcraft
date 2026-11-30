@@ -7,11 +7,40 @@ use wordcraft_doc::{Path, Pos, StoryRef};
 use super::{delete_selection, find_pattern, pos_json, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
-/// Browsers reserve Mod+Shift+C for their inspector. Keep the desktop binding, but
-/// advertise a web alternative through the same registry/keymap as every other command.
-/// Mod+Alt+C already inserts copyright, and Mod+Alt+Shift+V is Keep Text Only.
-fn copy_format_shortcut(web: bool) -> &'static str {
-    if web { "Mod+Alt+Shift+C / Mod+Shift+C" } else { "Mod+Shift+C" }
+/// Whether this build runs in a browser, where the copy and paste shortcuts follow the web
+/// editors people know (see [`clipboard_shortcut`]).
+pub(crate) const WEB: bool = cfg!(target_arch = "wasm32");
+
+/// The keys of the formatting and plain-text clipboard commands, which differ between the desktop
+/// and the browser (`None` for the other commands):
+///
+/// - Desktop, as in Word: Mod+Shift+C copies formatting and Mod+Shift+V pastes it (text only when
+///   no formatting was copied), Mod+Alt+V is Paste Special, Mod+Alt+Shift+V Keep Text Only and
+///   Mod+Alt+C the copyright sign.
+/// - Browser, as in web editors: Mod+Shift+V pastes text only (it is the browser's own "paste as
+///   plain text" key), Mod+Alt+C copies formatting and Mod+Alt+V pastes it; Paste Special and the
+///   copyright sign are on the ribbon. Browsers keep Mod+Shift+C for their inspector, so it is an
+///   extra key there, after Mod+Alt+Shift+C. Customize Keyboard (`tools.customizeKeyboard`)
+///   sets other keys, as for any command.
+pub fn clipboard_shortcut(id: &str, web: bool) -> Option<&'static str> {
+    Some(match (id, web) {
+        ("edit.copyFormat", false) => "Mod+Shift+C",
+        ("edit.copyFormat", true) => "Mod+Alt+C / Mod+Alt+Shift+C / Mod+Shift+C",
+        ("edit.pasteFormat", false) => "Mod+Shift+V",
+        ("edit.pasteFormat", true) => "Mod+Alt+V",
+        ("edit.pasteText", false) => "Mod+Alt+Shift+V",
+        ("edit.pasteText", true) => "Mod+Shift+V / Mod+Alt+Shift+V",
+        ("edit.pasteSpecial", false) => "Mod+Alt+V",
+        ("edit.pasteSpecial", true) => "",
+        ("text.copyright", false) => super::non_mac("Mod+Alt+C"),
+        ("text.copyright", true) => "",
+        _ => return None,
+    })
+}
+
+/// [`clipboard_shortcut`] for this build.
+pub(crate) fn clip_key(id: &str) -> &'static str {
+    clipboard_shortcut(id, WEB).unwrap_or("")
 }
 
 /// Undo several steps at once: the Undo button's list (#701). `count` is validated here and
@@ -94,7 +123,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"text"?: string, "html"?: string, "rtf"?: string, "privateClipboard"?: bool}"#),
         CommandSpec::new("edit.pasteText", "Paste: Keep Text Only", "Home › Clipboard › Paste", paste_text)
             .params(r#"{"text"?: string}"#)
-            .key("Mod+Shift+Alt+V"),
+            .key(clip_key("edit.pasteText")),
         CommandSpec::new("edit.pasteMerge", "Paste: Merge Formatting", "Home › Clipboard › Paste", paste_merge)
             .params(r#"{"text"?: string, "html"?: string, "rtf"?: string, "privateClipboard"?: bool}"#),
         CommandSpec::new("edit.clipboardPane", "Clipboard Pane", "Home › Clipboard", |s, v| {
@@ -182,9 +211,9 @@ pub fn specs() -> Vec<CommandSpec> {
             s.copied_format = Some(picked_format(s));
             sel_result(s)
         })
-        .key(copy_format_shortcut(cfg!(target_arch = "wasm32")))
+        .key(clip_key("edit.copyFormat"))
         .pure(),
-        CommandSpec::new("edit.pasteFormat", "Paste Formatting", "Home › Clipboard", paste_format).key("Mod+Shift+V"),
+        CommandSpec::new("edit.pasteFormat", "Paste Formatting", "Home › Clipboard", paste_format).key(clip_key("edit.pasteFormat")),
     ]
 }
 
@@ -224,7 +253,7 @@ pub(crate) fn copy_result(s: &mut Session) -> Value {
             if d.media.is_empty() {
                 d.media = s.doc.media.clone();
             }
-            (wordcraft_formats::html::export_fragment(&d), wordcraft_formats::rtf::export(&d))
+            (html_pictures_as_png(wordcraft_formats::html::export_fragment(&d)), wordcraft_formats::rtf::export(&d))
         }
         None => (String::new(), String::new()),
     };
@@ -242,6 +271,69 @@ pub(crate) fn copy_result(s: &mut Session) -> Value {
         r["mathml"] = json!(wordcraft_formats::mathml::linear_to_mathml(linear, display));
     }
     r
+}
+
+/// Picture formats every program that reads pasted HTML shows (browsers, mail, office suites).
+const HTML_PICTURE_TYPES: [&str; 3] = ["image/png", "image/jpeg", "image/gif"];
+/// Most pixels a picture is decoded to when it is turned into PNG for the clipboard.
+const CLIP_PICTURE_PIXELS: u64 = 40_000_000;
+/// Longest side, in pixels, of a picture turned into PNG for the clipboard.
+const CLIP_PICTURE_SIDE: u32 = 8192;
+
+/// The copy's HTML with its pictures as PNG data where they are in a format other programs
+/// can't show (a Windows metafile, TIFF, BMP, WebP): a picture pasted into a browser editor,
+/// mail or another office suite then shows. A picture that can't be converted stays as it was.
+pub(crate) fn html_pictures_as_png(html: String) -> String {
+    const SRC: &str = "src=\"data:";
+    if !html.contains(SRC) {
+        return html;
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html.as_str();
+    while let Some(i) = rest.find(SRC) {
+        let (head, tail) = rest.split_at(i + SRC.len());
+        out.push_str(head);
+        let end = tail.find('"').unwrap_or(tail.len());
+        let uri = tail.get(..end).unwrap_or("");
+        let png = match uri.split_once(";base64,") {
+            Some((mime, data)) if !HTML_PICTURE_TYPES.contains(&mime) => super::insert::base64_decode(data).and_then(|b| picture_png(&b)),
+            _ => None,
+        };
+        match png {
+            Some(png) => {
+                out.push_str("image/png;base64,");
+                out.push_str(&super::insert::base64_encode(&png));
+            }
+            None => out.push_str(uri),
+        }
+        rest = tail.get(end..).unwrap_or("");
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A picture's bytes as PNG: a metafile drawn at 96 dpi, any other picture decoded (bounded).
+fn picture_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    let image = match wordcraft_render::metafile_size(bytes) {
+        Some((w, h, _)) => {
+            let mut d = wordcraft_doc::Document::new();
+            d.media.insert("picture".into(), std::sync::Arc::new(bytes.to_vec()));
+            let rect = wordcraft_geom::Rect::new(0.0, 0.0, w, h);
+            let items = [wordcraft_layout::display::Draw::Image {
+                rect,
+                media: "picture".into(),
+                crop: [0.0; 4],
+                alpha: 1.0,
+                alt: String::new(),
+                fx: Default::default(),
+                decorative: false,
+            }];
+            let r = wordcraft_render::render_items(&d, &items, rect, 96.0 / 72.0, &Default::default());
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(r.width, r.height, r.to_straight())?)
+        }
+        None => wordcraft_geom::picture::decode_for_drawing(bytes, CLIP_PICTURE_PIXELS.saturating_mul(4), CLIP_PICTURE_SIDE).ok()?,
+    };
+    wordcraft_geom::picture::encode_png(&image).ok()
 }
 
 /// Why a cut is refused while editing live: tables are not shared edits, so a cut that would
@@ -327,22 +419,45 @@ fn insert_spike(s: &mut Session, _: &Value) -> CmdResult {
 /// else another program's HTML or RTF (#687). The system clipboard's text has none, so it pastes
 /// as Keep Text Only does.
 fn paste(s: &mut Session, v: &Value) -> CmdResult {
-    let lost = match super::paste::paste_content(s, v)? {
-        super::paste::Pasted::Fragment(frag) => super::paste::insert_pasted(s, frag)?,
-        super::paste::Pasted::Text(text) => {
-            super::paste::insert_text(s, &text)?;
-            super::paste::Lost::default()
+    use super::paste::{self as paste, PasteHow};
+    let start = s.sel.ordered().0;
+    let destination = paste::destination(s);
+    s.last_paste = None;
+    let lost = match paste::paste_content(s, v)? {
+        paste::Pasted::Fragment(frag) => {
+            let source = frag.clone();
+            let lost = paste::insert_pasted(s, frag)?;
+            // Formatting came with it: its paste options can change how it was pasted.
+            if !lost.nothing_left {
+                paste::remember(s, start, destination, source, p::str(v, "text").map(str::to_string), PasteHow::Keep);
+            }
+            lost
+        }
+        paste::Pasted::Text(text) => {
+            paste::insert_text(s, &text)?;
+            paste::Lost::default()
         }
     };
-    super::paste::pasted_result(s, lost)
+    paste::pasted_result(s, lost)
 }
 
 /// Merge Formatting: the pasted text takes the destination's formatting, keeping its emphasis.
 fn paste_merge(s: &mut Session, v: &Value) -> CmdResult {
-    let mut frag = super::paste::paste_fragment(s, v)?;
-    super::paste::merge_formatting(s, &mut frag);
-    let lost = super::paste::insert_pasted(s, frag)?;
-    super::paste::pasted_result(s, lost)
+    use super::paste::{self as paste, PasteHow};
+    let start = s.sel.ordered().0;
+    let destination = paste::destination(s);
+    s.last_paste = None;
+    let (mut frag, rich) = match paste::paste_content(s, v)? {
+        paste::Pasted::Fragment(f) => (f, true),
+        paste::Pasted::Text(t) => (Fragment::from_text(&t), false),
+    };
+    let source = frag.clone();
+    paste::merge_formatting(s, &mut frag);
+    let lost = paste::insert_pasted(s, frag)?;
+    if rich && !lost.nothing_left {
+        paste::remember(s, start, destination, source, p::str(v, "text").map(str::to_string), PasteHow::Merge);
+    }
+    paste::pasted_result(s, lost)
 }
 
 /// Most items the Clipboard pane keeps.
@@ -941,43 +1056,82 @@ mod shortcut_tests {
     use super::*;
     use crate::{KeyMap, Registry};
 
+    /// The registry as the desktop (`web` false) or the browser build has it.
+    fn registry_for(web: bool) -> Registry {
+        let mut commands = super::super::registry().all().to_vec();
+        for c in &mut commands {
+            if let Some(key) = clipboard_shortcut(c.id, web) {
+                c.shortcut = key;
+            }
+        }
+        Registry::new(commands)
+    }
+
+    /// Every built-in key runs one command, on the desktop and in a browser.
     #[test]
-    fn copy_format_web_alias_is_unique_and_keeps_existing_shortcuts() {
+    fn clipboard_shortcuts_are_unique_on_the_desktop_and_the_web() {
         for web in [false, true] {
-            let mut commands = super::super::registry().all().to_vec();
-            let copy = commands.iter_mut().find(|c| c.id == "edit.copyFormat").unwrap();
-            copy.shortcut = copy_format_shortcut(web);
-            let registry = Registry::new(commands);
-            let mut seen = std::collections::BTreeSet::new();
+            let registry = registry_for(web);
+            let mut seen = std::collections::BTreeMap::new();
             for command in registry.all() {
                 for key in command.shortcut.split(" / ").filter_map(crate::keymap::normalize) {
-                    assert!(seen.insert(key.clone()), "duplicate binding: {key}");
+                    if let Some(other) = seen.insert(key.clone(), command.id) {
+                        panic!("web={web}: {key} runs both {other} and {}", command.id);
+                    }
                 }
             }
+        }
+    }
+
+    /// Desktop keys follow Word; browser keys follow web editors (Mod+Shift+V text only,
+    /// Mod+Alt+C / Mod+Alt+V formatting). Copy, cut and paste are the same on both.
+    #[test]
+    fn copy_and_paste_shortcuts_follow_word_on_the_desktop_and_web_editors_in_a_browser() {
+        for web in [false, true] {
+            let registry = registry_for(web);
             let keys = KeyMap::default();
             let resolve = |key| keys.resolve(&registry, key).map(|c| c.id);
-            assert_eq!(resolve("Mod+Shift+C"), Some("edit.copyFormat"));
-            assert_eq!(resolve("Mod+Alt+Shift+C"), web.then_some("edit.copyFormat"));
-            assert_eq!(resolve("Mod+Shift+V"), Some("edit.pasteFormat"));
-            assert_eq!(resolve("Mod+Alt+Shift+V"), Some("edit.pasteText"));
-            if !cfg!(target_os = "macos") {
-                assert_eq!(resolve("Mod+Alt+C"), Some("text.copyright"));
+            assert_eq!(resolve("Mod+C"), Some("edit.copy"), "web={web}");
+            assert_eq!(resolve("Mod+X"), Some("edit.cut"), "web={web}");
+            assert_eq!(resolve("Mod+V"), Some("edit.paste"), "web={web}");
+            assert_eq!(resolve("Mod+Shift+C"), Some("edit.copyFormat"), "web={web}");
+            assert_eq!(resolve("Mod+Alt+Shift+V"), Some("edit.pasteText"), "web={web}");
+            if web {
+                assert_eq!(resolve("Mod+Shift+V"), Some("edit.pasteText"));
+                assert_eq!(resolve("Mod+Alt+C"), Some("edit.copyFormat"));
+                assert_eq!(resolve("Mod+Alt+Shift+C"), Some("edit.copyFormat"));
+                assert_eq!(resolve("Mod+Alt+V"), Some("edit.pasteFormat"));
+            } else {
+                assert_eq!(resolve("Mod+Shift+V"), Some("edit.pasteFormat"));
+                assert_eq!(resolve("Mod+Alt+V"), Some("edit.pasteSpecial"));
+                assert_eq!(resolve("Mod+Alt+Shift+C"), None);
+                if !cfg!(target_os = "macos") {
+                    assert_eq!(resolve("Mod+Alt+C"), Some("text.copyright"));
+                }
             }
         }
     }
 
     #[test]
     fn copy_format_web_alias_respects_user_removal_and_reassignment() {
-        let mut commands = super::super::registry().all().to_vec();
-        commands.iter_mut().find(|c| c.id == "edit.copyFormat").unwrap().shortcut = copy_format_shortcut(true);
-        let registry = Registry::new(commands);
+        let registry = registry_for(true);
         let mut keys = KeyMap::default();
-        assert_eq!(keys.keys_for(&registry, "edit.copyFormat").first().map(String::as_str), Some("Mod+Alt+Shift+C"));
+        assert_eq!(keys.keys_for(&registry, "edit.copyFormat").first().map(String::as_str), Some("Mod+Alt+C"));
         assert!(keys.remove(&registry, "edit.copyFormat", "Mod+Alt+Shift+C").unwrap());
         assert!(keys.resolve(&registry, "Mod+Alt+Shift+C").is_none());
         keys.assign(&registry, "format.bold", "Mod+Alt+Shift+C").unwrap();
         let restored = KeyMap::from_value(&serde_json::to_value(&keys).unwrap());
         assert_eq!(restored.resolve(&registry, "Mod+Alt+Shift+C").map(|c| c.id), Some("format.bold"));
-        assert_eq!(restored.resolve(&registry, "Mod+Shift+C").map(|c| c.id), Some("edit.copyFormat"));
+        assert_eq!(restored.resolve(&registry, "Mod+Alt+C").map(|c| c.id), Some("edit.copyFormat"));
+    }
+
+    /// A user who wants Word's keys in the browser can set them: Mod+Shift+V moved to Paste
+    /// Formatting no longer pastes text only.
+    #[test]
+    fn word_keys_can_be_set_in_the_browser() {
+        let registry = registry_for(true);
+        let mut keys = KeyMap::default();
+        keys.assign(&registry, "edit.pasteFormat", "Mod+Shift+V").unwrap();
+        assert_eq!(keys.resolve(&registry, "Mod+Shift+V").map(|c| c.id), Some("edit.pasteFormat"));
     }
 }

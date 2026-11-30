@@ -94,6 +94,9 @@ pub struct Session {
     /// as asked, as in Word, until the next Copy Formatting. A Format Painter pick is stored here
     /// as well.
     pub copied_format: Option<(CharProps, wordcraft_doc::props::ParaProps)>,
+    /// The newest paste that brought formatting, for its paste options (`edit.pasteOptions`;
+    /// valid only while the document is as it left it, see [`crate::cmd::paste::last_paste`]).
+    pub last_paste: Option<crate::cmd::paste::LastPaste>,
     /// Last message for the status bar / agents.
     pub status: String,
     /// Headers/footers `insert.createHeader`/`insert.createFooter` made for a page that had none

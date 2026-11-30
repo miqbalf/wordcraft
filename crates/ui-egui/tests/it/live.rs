@@ -1134,3 +1134,78 @@ fn a_viewer_is_not_offered_improve_and_sends_nothing() {
     let copy = h.query_all_by_label("Copy").find(|n| n.accesskit_node().role() == Role::Button && !n.accesskit_node().is_disabled());
     assert!(copy.is_some(), "but can copy");
 }
+
+/// Bob's formatting of the first character of `word`.
+fn bob_props(bob: &Bob, word: &str) -> wordcraft_doc::CharProps {
+    for b in &bob.s.doc.body {
+        if let Some(p) = b.as_para()
+            && let Some(off) = p.text.find(word)
+        {
+            return p.props_of_char(off).clone();
+        }
+    }
+    panic!("{word:?} isn't in Bob's {:?}", bob.text());
+}
+
+/// Another program's formatted copy (CP-W12): red, bold Courier New, then plain text.
+const FORMATTED: &str =
+    "<p><span style=\"font-family:'Courier New';font-size:14pt;color:#ff0000;font-weight:bold;font-style:italic\">Styled</span> plain</p>";
+
+/// CP-W12: Ctrl+V of another program's formatted copy while live shares its character
+/// formatting; its paste options change it for everyone; each is one undo step.
+#[test]
+fn a_formatted_paste_is_shared_with_its_formatting_and_its_options() {
+    let relay = MemRelay::new();
+    let mut bob = Bob::join(&relay);
+    let (mut h, _hub) = alice(&relay, Access::Edit, true);
+    settle(&relay, &mut h, &mut bob);
+    let before = bob.text();
+    h.state_mut().session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 0));
+    // What the browser's paste event hands the paste (`system_clipboard::fill`).
+    h.state_mut().run("edit.paste", json!({"text": "Styled plain", "html": FORMATTED})).unwrap();
+    settle(&relay, &mut h, &mut bob);
+    assert!(bob.text().starts_with("Styled plain"), "{:?}", bob.text());
+    let styled = bob_props(&bob, "Styled");
+    assert!(styled.bold == Some(true) && styled.italic == Some(true), "{styled:?}");
+    assert!(styled.color.is_some() && styled.font.as_deref() == Some("Courier New") && styled.size == Some(14.0), "{styled:?}");
+    assert!(bob_props(&bob, "plain").bold != Some(true));
+    // Paste Options › Keep Text Only, shared.
+    h.state_mut().run("edit.pasteOptions", json!({"as": "text"})).unwrap();
+    settle(&relay, &mut h, &mut bob);
+    assert!(bob.text().starts_with("Styled plain"), "{:?}", bob.text());
+    let plain = bob_props(&bob, "Styled");
+    assert!(plain.bold != Some(true) && plain.color.is_none(), "{plain:?}");
+    // One undo step each: the choice, then the paste.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    settle(&relay, &mut h, &mut bob);
+    assert!(bob_props(&bob, "Styled").bold == Some(true), "undo took back the choice only");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    settle(&relay, &mut h, &mut bob);
+    assert_eq!(bob.text(), before, "and one more undo took the whole paste back");
+}
+
+/// CP-W12: a pasted picture can't be shared while live: the paste says so instead of failing
+/// silently, and nothing reaches the room.
+#[test]
+fn a_pasted_picture_while_live_says_it_cant_be_shared() {
+    let relay = MemRelay::new();
+    let mut bob = Bob::join(&relay);
+    let (mut h, _hub) = alice(&relay, Access::Edit, true);
+    settle(&relay, &mut h, &mut bob);
+    let before = bob.text();
+    let png = wordcraft_ui_egui::paste_picture::png_from_rgba(2, 2, vec![255; 16]).unwrap();
+    // A browser screenshot paste reaches the app as `insert.picture` (`WordApp::drain_pasted`).
+    let r = h.state_mut().run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png)}));
+    assert!(r.is_err(), "{r:?}");
+    settle(&relay, &mut h, &mut bob);
+    let status = h.state().status_msg.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+    assert!(status.contains("Images can't be added while others are editing"), "{status:?}");
+    assert_eq!(bob.text(), before);
+    // HTML with a picture and text pastes its text and names what was left out.
+    let html = format!("<p>caption <img src=\"data:image/png;base64,{}\"></p>", wordcraft_engine::cmd::insert::base64_encode(&png));
+    h.state_mut().run("edit.paste", json!({"text": "caption", "html": html})).unwrap();
+    settle(&relay, &mut h, &mut bob);
+    assert!(bob.text().contains("caption"), "{:?}", bob.text());
+    let status = h.state().status_msg.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+    assert!(status.contains("pictures"), "{status:?}");
+}

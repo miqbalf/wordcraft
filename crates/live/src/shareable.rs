@@ -108,6 +108,10 @@ pub const SHAREABLE: &[&str] = &[
     "edit.pasteText",
     "edit.pasteMerge",
     "edit.pasteSpecial",
+    // A paste's options paste it again (through the same live filter); Paste Formatting applies
+    // character and paragraph formatting picked up in this document.
+    "edit.pasteOptions",
+    "edit.pasteFormat",
     // History, owned by the live layer while live.
     "edit.undo",
     "edit.redo",

@@ -110,6 +110,7 @@ impl Session {
             initials: String::new(),
             painter: None,
             copied_format: None,
+            last_paste: None,
             status: String::new(),
             new_header_parts,
             hf_return,

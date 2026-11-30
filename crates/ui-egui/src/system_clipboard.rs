@@ -55,14 +55,236 @@ impl WordApp {
         }
         let Some(text) = clipboard.answer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else { return };
         let Some((id, mut params)) = clipboard.waiting.take() else { return };
+        let read_text = !text.is_empty() && text.len() <= MAX_PASTE_BYTES;
         if let Some(o) = params.as_object_mut() {
             o.insert(BROWSER_READ.into(), Value::Bool(true));
-            if !text.is_empty() && text.len() <= MAX_PASTE_BYTES {
+            if read_text {
                 o.insert("text".into(), Value::String(text));
             }
         }
-        let _ = self.run(&id, params);
+        let r = self.run(&id, params);
+        // The browser gives a button only the clipboard's text; its paste key carries the rest.
+        if read_text && r.is_ok() && matches!(id.as_str(), "edit.paste" | "edit.pasteMerge") {
+            self.status(ribbon_paste_hint(&crate::widgets::key_text("Mod+V")));
+        }
     }
+}
+
+/// Web: what one browser paste event carried (`ClipboardEvent.clipboardData`, read in the event
+/// itself, as browsers allow without asking): its text, the HTML and RTF beside it, and the
+/// pictures among its files (their encoded bytes). eframe's own paste event carries the text only.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PastePayload {
+    pub text: String,
+    pub html: Option<String>,
+    pub rtf: Option<String>,
+    pub pictures: Vec<Vec<u8>>,
+}
+
+/// Most browser pastes that wait for the next frame; more are dropped (a held Ctrl+V).
+const MAX_QUEUED_PASTES: usize = 8;
+
+/// Web: the browser's paste events, read by the page's own listener and handed to the app's next
+/// frame as egui's paste event, with the HTML, RTF and pictures that came with it for that paste
+/// only (`WordApp::take_browser_paste`). It also keeps the mark put on this window's last copy,
+/// so the window's own copy pastes back whole, not through its HTML.
+#[derive(Clone, Default)]
+pub struct BrowserPaste(std::rc::Rc<std::cell::RefCell<BrowserPasteState>>);
+
+#[derive(Default)]
+struct BrowserPasteState {
+    queue: std::collections::VecDeque<PastePayload>,
+    /// The paste the current frame's paste event came with.
+    active: Option<PastePayload>,
+    /// Pictures that came with text but no HTML: inserted the frame after the text.
+    pictures_next: Vec<Vec<u8>>,
+    /// The mark on this window's last copy ([`marked_html`]).
+    copy_mark: Option<String>,
+}
+
+impl BrowserPaste {
+    /// A paste event's clipboard, for the next frame.
+    pub fn push(&self, paste: PastePayload) {
+        let mut st = self.0.borrow_mut();
+        if st.queue.len() < MAX_QUEUED_PASTES {
+            st.queue.push_back(paste);
+        }
+    }
+
+    /// `html` marked as this window's newest copy (`mark` must be new for each copy).
+    pub fn mark_copy(&self, html: &str, mark: &str) -> String {
+        self.0.borrow_mut().copy_mark = Some(mark.to_owned());
+        marked_html(html, mark)
+    }
+
+    /// Whether `html` is this window's newest copy.
+    fn is_own(&self, html: &str) -> bool {
+        let st = self.0.borrow();
+        st.copy_mark.as_deref().is_some_and(|m| copy_mark_of(html) == Some(m))
+    }
+
+    fn active(&self) -> Option<PastePayload> {
+        self.0.borrow().active.clone()
+    }
+}
+
+/// The name of the `<meta>` that marks a WordCraft copy's HTML with the copy's mark.
+const COPY_MARK: &str = "wordcraft-copy";
+
+/// `html` with `mark` in a `<meta>` at its start, which pasting ignores.
+pub fn marked_html(html: &str, mark: &str) -> String {
+    let mark: String = mark.chars().filter(char::is_ascii_alphanumeric).collect();
+    format!("<meta name=\"{COPY_MARK}\" content=\"{mark}\">{html}")
+}
+
+/// The mark [`marked_html`] put on `html`, if it has one.
+pub fn copy_mark_of(html: &str) -> Option<&str> {
+    let head = html.get(..html.len().min(4096))?;
+    let at = head.find(&format!("<meta name=\"{COPY_MARK}\" content=\""))?;
+    let rest = head.get(at..)?.split_once("content=\"")?.1;
+    rest.split_once('"').map(|(m, _)| m)
+}
+
+/// Most `<img>` tags looked at in pasted HTML.
+const MAX_IMG_TAGS: usize = 256;
+
+/// The `src` values of the `<img>` tags in `html` (byte ranges of the value), in order.
+fn img_sources(html: &str) -> Vec<std::ops::Range<usize>> {
+    let lower = html.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while out.len() < MAX_IMG_TAGS
+        && let Some(i) = lower.get(from..).and_then(|r| r.find("<img"))
+    {
+        let start = from + i;
+        let end = lower.get(start..).and_then(|r| r.find('>')).map_or(lower.len(), |e| start + e);
+        from = end;
+        let Some(tag) = lower.get(start..end) else { break };
+        // ` src=` (not `data-src=`): the attribute itself.
+        let Some(a) = tag.find(" src=").or_else(|| tag.find("\tsrc=")).or_else(|| tag.find("\nsrc=")) else { continue };
+        let v = start + a + " src=".len();
+        let (open, close) = match lower.as_bytes().get(v) {
+            Some(b'"') => (v + 1, '"'),
+            Some(b'\'') => (v + 1, '\''),
+            _ => (v, ' '),
+        };
+        let stop = lower.get(open..end).and_then(|r| r.find([close, '>'])).map_or(end, |e| open + e);
+        out.push(open..stop);
+    }
+    out
+}
+
+/// The MIME type of a picture's bytes, for a data URI (`None` when it isn't one browsers show).
+fn picture_mime(bytes: &[u8]) -> Option<&'static str> {
+    Some(match bytes {
+        [0x89, b'P', b'N', b'G', ..] => "image/png",
+        [0xFF, 0xD8, 0xFF, ..] => "image/jpeg",
+        [b'G', b'I', b'F', b'8', ..] => "image/gif",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "image/webp",
+        [b'B', b'M', ..] => "image/bmp",
+        _ => return None,
+    })
+}
+
+/// Pasted HTML with the pictures it names but doesn't carry (a file or web address the page
+/// can't read: Word's `file:///…/clip_image001.png`) filled from the paste's picture files, when
+/// there is one file for each, in order. `None` when they don't pair up.
+pub fn fill_html_pictures(html: &str, pictures: &[Vec<u8>]) -> Option<String> {
+    // A `data:` picture is carried already, and a web address is one a host may load (a
+    // browser's Copy Image gives its picture as the file anyway): only names the page can't read
+    // (`file:`, a relative path) are the files'.
+    let readable = |v: &str| {
+        let v = v.trim_start().to_ascii_lowercase();
+        v.starts_with("data:") || v.starts_with("http:") || v.starts_with("https:")
+    };
+    let missing: Vec<_> = img_sources(html).into_iter().filter(|r| !html.get(r.clone()).is_some_and(readable)).collect();
+    if missing.is_empty() || missing.len() != pictures.len() {
+        return None;
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut at = 0;
+    for (r, bytes) in missing.iter().zip(pictures) {
+        let mime = picture_mime(bytes)?;
+        out.push_str(html.get(at..r.start)?);
+        out.push_str(&format!("data:{mime};base64,{}", wordcraft_engine::cmd::insert::base64_encode(bytes)));
+        at = r.end;
+    }
+    out.push_str(html.get(at..)?);
+    Some(out)
+}
+
+/// Settle a browser paste's picture files against its HTML, as web editors do: pictures the HTML
+/// names go into it; HTML with content of its own is the paste (a word processor's copy also
+/// offers a picture of the whole selection, which mustn't be pasted beside it); HTML with nothing
+/// to paste (a browser's Copy Image: an `<img>` naming a web address) gives way to its pictures.
+/// Returns the pictures to insert on their own.
+pub fn settle_pictures(paste: &mut PastePayload) -> Vec<Vec<u8>> {
+    if paste.pictures.is_empty() {
+        return Vec::new();
+    }
+    let Some(html) = paste.html.as_deref() else { return std::mem::take(&mut paste.pictures) };
+    if let Some(filled) = fill_html_pictures(html, &paste.pictures) {
+        paste.html = Some(filled);
+        paste.pictures.clear();
+        return Vec::new();
+    }
+    if wordcraft_engine::cmd::paste::html_has_content(html) {
+        paste.pictures.clear();
+        return Vec::new();
+    }
+    paste.html = None;
+    std::mem::take(&mut paste.pictures)
+}
+
+impl WordApp {
+    /// Web, at the start of each frame: the next browser paste becomes egui's paste event, its
+    /// HTML and RTF serving that paste ([`fill`]); its pictures go to the `pasted` queue (with
+    /// text beside them, the frame after the text, so they land after it).
+    pub fn take_browser_paste(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let Some(bp) = self.services.browser_paste.clone() else { return };
+        let (next, later) = {
+            let mut st = bp.0.borrow_mut();
+            st.active = None;
+            (st.queue.pop_front(), std::mem::take(&mut st.pictures_next))
+        };
+        self.queue_pasted_pictures(later);
+        let Some(mut paste) = next else { return };
+        if !bp.0.borrow().queue.is_empty() {
+            ctx.request_repaint();
+        }
+        let pictures = settle_pictures(&mut paste);
+        let rich = || paste.rtf.is_some() || paste.html.as_deref().is_some_and(wordcraft_engine::cmd::paste::html_has_content);
+        if paste.text.is_empty() && !rich() {
+            self.queue_pasted_pictures(pictures);
+            return;
+        }
+        raw.events.push(egui::Event::Paste(paste.text.clone()));
+        let mut st = bp.0.borrow_mut();
+        st.active = Some(paste);
+        st.pictures_next = pictures;
+        if !st.pictures_next.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Pictures for the `pasted` queue, inserted where the page is the edit target.
+    fn queue_pasted_pictures(&mut self, pictures: Vec<Vec<u8>>) {
+        if pictures.is_empty() {
+            return;
+        }
+        if let Some(pasted) = &self.services.pasted {
+            pasted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(pictures.into_iter().map(|b| ("pasted.png".to_owned(), b)));
+        }
+    }
+}
+
+/// The English key of the line a browser's Paste button leaves: the browser lets a button read
+/// only text, so it says which key keeps the formatting.
+pub const RIBBON_PASTE_HINT: &str = "Pasted as text. To keep the formatting, paste with {key}.";
+
+/// [`RIBBON_PASTE_HINT`] in the interface language, naming `key` (`Ctrl+V`, `⌘V`).
+pub fn ribbon_paste_hint(key: &str) -> String {
+    crate::i18n::fmt(crate::i18n::t(RIBBON_PASTE_HINT), &[("key", key)])
 }
 
 /// The commands that paste the clipboard.
@@ -96,7 +318,16 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> Option<Re
         (clipboard.read)(clipboard.answer.clone());
         return Some(Ok(serde_json::json!({"pending": "clipboard"})));
     }
+    // Web: the HTML and RTF that came with this frame's paste event (not a ribbon Paste's read).
+    let web = if read { None } else { app.services.browser_paste.as_ref().and_then(BrowserPaste::active) };
     let o = params.as_object_mut()?;
+    // This window's own copy (its mark on the HTML) pastes back whole; another window's or
+    // program's HTML pastes as HTML.
+    if let (Some(bp), Some(html)) = (&app.services.browser_paste, web.as_ref().and_then(|w| w.html.as_deref()))
+        && !o.contains_key("privateClipboard")
+    {
+        o.insert("privateClipboard".into(), Value::Bool(bp.is_own(html)));
+    }
     // A caller that captured ownership already (Paste Special's dialog) keeps that value.
     if app.services.clipboard_is_own.is_some() && !o.contains_key("privateClipboard") {
         let own = app.clipboard_published && app.services.clipboard_is_own.as_ref().is_some_and(|f| f());
@@ -127,6 +358,15 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> Option<Re
     }
     if let Some(rtf) = app.services.clipboard_rtf.as_ref().and_then(|f| f()).filter(fits) {
         o.insert("rtf".into(), Value::String(rtf));
+    }
+    if let Some(web) = web {
+        for (k, v) in [("html", web.html), ("rtf", web.rtf)] {
+            if let Some(v) = v.filter(fits)
+                && !o.contains_key(k)
+            {
+                o.insert(k.into(), Value::String(v));
+            }
+        }
     }
     // Native bitmap/image formats are for other programs. Our own paste keeps the original
     // fragment (size, cropping and floating-picture properties), while its owner mark lasts.
@@ -626,5 +866,151 @@ mod tests {
         let empty_r2 = a2.run("edit.copy", json!({})).unwrap();
         put_result(&mut a2, &ctx, &empty_r2);
         assert!(!a2.clipboard_published, "empty copy must not change published-copy state when false");
+    }
+
+    /// A web window: its browser paste queue, and a copy hook that marks copies as the page does.
+    fn web_app() -> (WordApp, BrowserPaste, std::rc::Rc<std::cell::RefCell<String>>) {
+        let bp = BrowserPaste::default();
+        let copied = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let (marks, sink) = (bp.clone(), copied.clone());
+        let n = std::cell::Cell::new(0);
+        let services = Services {
+            set_clipboard_rich: Some(Box::new(move |_t, h, _r, _m| {
+                n.set(n.get() + 1);
+                *sink.borrow_mut() = marks.mark_copy(h, &format!("tab1copy{}", n.get()));
+                true
+            })),
+            browser_paste: Some(bp.clone()),
+            pasted: Some(Default::default()),
+            ..Default::default()
+        };
+        (app(services), bp, copied)
+    }
+
+    /// One frame's browser paste: the paste event it makes, run as Ctrl+V runs it.
+    fn browser_frame(a: &mut WordApp) -> Vec<egui::Event> {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        a.take_browser_paste(&ctx, &mut raw);
+        for e in &raw.events {
+            if let egui::Event::Paste(t) = e {
+                a.run("edit.paste", json!({"text": t})).unwrap();
+            }
+        }
+        raw.events
+    }
+
+    fn pasted_pictures(a: &WordApp) -> usize {
+        a.services.pasted.as_ref().map_or(0, |p| p.lock().unwrap().len())
+    }
+
+    const OTHER_HTML: &str = "<p><span style=\"color:#ff0000\">red</span> <b>strong</b></p>";
+
+    /// CP-W12: Ctrl+V in a browser keeps another program's formatting: the page's paste listener
+    /// hands the HTML with the text, for that paste only.
+    #[test]
+    fn a_browser_paste_keeps_the_html_formatting_for_that_paste_only() {
+        let (mut a, bp, _) = web_app();
+        bp.push(PastePayload { text: "red strong".into(), html: Some(OTHER_HTML.into()), ..Default::default() });
+        let events = browser_frame(&mut a);
+        assert_eq!(events.len(), 1, "one paste event");
+        assert_eq!(first_para(&a), "red strong");
+        assert!(bold_at(&a, 4), "the HTML's bold came with it");
+        // The next frame has no paste: a later Paste doesn't find that HTML.
+        assert!(browser_frame(&mut a).is_empty());
+        a.run("select.all", json!({})).unwrap();
+        a.run("edit.paste", json!({"text": "red strong"})).unwrap();
+        assert!(!bold_at(&a, 4), "the HTML served one paste");
+    }
+
+    /// CP-W12: the window's own copy pastes back whole (its mark), another tab's through its HTML.
+    #[test]
+    fn a_browser_paste_of_this_windows_copy_is_its_own() {
+        let (mut a, bp, copied) = web_app();
+        a.run("text.insert", json!({"text": "mine"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        let ctx = egui::Context::default();
+        let r = a.run("edit.copy", json!({})).unwrap();
+        put_result(&mut a, &ctx, &r);
+        let own_html = copied.borrow().clone();
+        assert!(copy_mark_of(&own_html).is_some(), "the copy is marked");
+        let own = |a: &mut WordApp, html: &str| {
+            bp.push(PastePayload { text: "mine".into(), html: Some(html.into()), ..Default::default() });
+            let mut raw = egui::RawInput::default();
+            a.take_browser_paste(&ctx, &mut raw);
+            let mut params = json!({"text": "mine"});
+            fill(a, "edit.paste", &mut params);
+            params["privateClipboard"].clone()
+        };
+        assert_eq!(own(&mut a, &own_html), json!(true));
+        assert_eq!(own(&mut a, &marked_html("<p>mine</p>", "othertab1")), json!(false), "another tab's copy");
+        assert_eq!(own(&mut a, "<p>mine</p>"), json!(false), "another program's");
+    }
+
+    /// CP-W12: picture files beside the HTML are settled as web editors do.
+    #[test]
+    fn browser_paste_pictures_settle_against_the_html() {
+        let png = paste_picture::png_from_rgba(2, 2, vec![255; 16]).unwrap();
+        // Word names its pictures as files the page can't read: the files fill them in, in order.
+        let mut word = PastePayload {
+            text: "a b".into(),
+            html: Some("<p>a <img width=2 src=\"file:///C:/clip_image001.png\"> b</p>".into()),
+            pictures: vec![png.clone()],
+            ..Default::default()
+        };
+        assert!(settle_pictures(&mut word).is_empty());
+        assert!(word.html.as_deref().is_some_and(|h| h.contains("src=\"data:image/png;base64,") && !h.contains("file:")), "{word:?}");
+        // A copy with text and a picture of the whole selection beside it: the HTML is the paste.
+        let mut snapshot =
+            PastePayload { text: "a b".into(), html: Some("<p>a <b>b</b></p>".into()), pictures: vec![png.clone()], ..Default::default() };
+        assert!(settle_pictures(&mut snapshot).is_empty() && snapshot.pictures.is_empty() && snapshot.html.is_some());
+        // A browser's Copy Image: an `<img>` naming a web address, and the picture itself.
+        let mut copy_image =
+            PastePayload { html: Some("<img src=\"https://example.org/p.png\">".into()), pictures: vec![png.clone()], ..Default::default() };
+        assert_eq!(settle_pictures(&mut copy_image).len(), 1);
+        assert!(copy_image.html.is_none());
+        // Text and a picture with no HTML: both.
+        let mut both = PastePayload { text: "caption".into(), pictures: vec![png.clone()], ..Default::default() };
+        assert_eq!(settle_pictures(&mut both).len(), 1);
+        // Two named pictures and one file don't pair up: the HTML stays as it was.
+        let two = "<p>x<img src=\"file:///a.png\"><img src=\"file:///b.png\"></p>";
+        assert!(fill_html_pictures(two, std::slice::from_ref(&png)).is_none());
+        // A data picture already carried is not one to fill; `data-src` is not `src`.
+        assert!(fill_html_pictures("<img data-src=\"x\" src=\"data:image/png;base64,AA\">", std::slice::from_ref(&png)).is_none());
+    }
+
+    /// CP-W12: a paste of text and a screenshot keeps both: the text, then the picture after it.
+    #[test]
+    fn a_browser_paste_of_text_and_a_picture_keeps_both() {
+        let (mut a, bp, _) = web_app();
+        let png = paste_picture::png_from_rgba(2, 2, vec![255; 16]).unwrap();
+        bp.push(PastePayload { text: "caption".into(), pictures: vec![png.clone()], ..Default::default() });
+        assert_eq!(browser_frame(&mut a).len(), 1);
+        assert_eq!(first_para(&a), "caption");
+        assert_eq!(pasted_pictures(&a), 0, "the picture waits for the frame after the text");
+        browser_frame(&mut a);
+        assert_eq!(pasted_pictures(&a), 1, "then goes where pasted pictures go");
+        // A picture alone makes no paste event.
+        bp.push(PastePayload { pictures: vec![png], ..Default::default() });
+        assert!(browser_frame(&mut a).is_empty());
+        assert_eq!(pasted_pictures(&a), 2);
+    }
+
+    /// CP-W12: the ribbon's Paste in a browser reads only text (the browser asks before more), so
+    /// it says which key keeps the formatting; it never takes a paste event's HTML.
+    #[test]
+    fn a_browser_ribbon_paste_is_text_only_and_says_how_to_keep_formatting() {
+        let (mut a, bp, _) = web_app();
+        a.services.browser_clipboard = Some(BrowserClipboard::new(Box::new(|answer: ClipboardAnswer| {
+            *answer.lock().unwrap() = Some("red strong".into());
+        })));
+        bp.0.borrow_mut().active = Some(PastePayload { text: "red strong".into(), html: Some(OTHER_HTML.into()), ..Default::default() });
+        assert_eq!(a.run("edit.paste", json!({})).unwrap()["pending"], "clipboard");
+        a.drain_browser_clipboard();
+        assert_eq!(first_para(&a), "red strong");
+        assert!(!bold_at(&a, 4), "text only");
+        let status = a.status_msg.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+        assert_eq!(status, ribbon_paste_hint(&crate::widgets::key_text("Mod+V")));
+        assert!(status.contains("V"), "{status}");
     }
 }

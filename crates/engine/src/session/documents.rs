@@ -260,6 +260,8 @@ impl Session {
             initials: _,
             painter: _,
             copied_format: _,
+            // Names its document; it stands only there (`paste::last_paste`).
+            last_paste: _,
             // What the drawn window knows of the others: its front end sets it as it draws.
             windows: _,
             status: _,

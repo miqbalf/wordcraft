@@ -36,9 +36,137 @@ pub const FORMATS: [(&str, &str); 5] = [
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("edit.pasteSpecial", "Paste Special", "Home › Clipboard › Paste", paste_special)
-            .key("Mod+Alt+V")
+            .key(super::edit::clip_key("edit.pasteSpecial"))
             .params(r#"{"as"?: "formatted"|"rtf"|"html"|"picture"|"text", "text"?: string, "html"?: string, "rtf"?: string, "picture"?: base64, "privateClipboard"?: bool}"#),
+        // The choices offered after a paste: paste the same thing again over what it pasted,
+        // keeping its formatting, merging it, or as text only. One undo step, like any paste.
+        CommandSpec::new("edit.pasteOptions", "Paste Options", "Home › Clipboard › Paste", paste_options)
+            .params(r#"{"as": "keep"|"merge"|"text"} — redo the newest Paste (or Merge Formatting paste) over what it pasted, while nothing changed since"#)
+            .when(|s| if last_paste(s).is_some() { None } else { Some("there is no paste to change") }),
     ]
+}
+
+/// How a paste was made: the choices offered after it (Keep Source Formatting, Merge Formatting,
+/// Keep Text Only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteHow {
+    Keep,
+    Merge,
+    Text,
+}
+
+impl PasteHow {
+    /// Every choice, in the order they are offered.
+    pub const ALL: [PasteHow; 3] = [PasteHow::Keep, PasteHow::Merge, PasteHow::Text];
+
+    /// The `as` param that names it.
+    pub fn id(self) -> &'static str {
+        match self {
+            PasteHow::Keep => "keep",
+            PasteHow::Merge => "merge",
+            PasteHow::Text => "text",
+        }
+    }
+
+    /// Its label (English; front ends translate it).
+    pub fn label(self) -> &'static str {
+        match self {
+            PasteHow::Keep => "Keep Source Formatting",
+            PasteHow::Merge => "Merge Formatting",
+            PasteHow::Text => "Keep Text Only",
+        }
+    }
+
+    fn parse(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|h| h.id() == id.to_ascii_lowercase())
+    }
+}
+
+/// The newest paste that brought formatting, for its paste options: what it pasted (the
+/// fragment with its own formatting, and the text) and where it put it. It stands only while
+/// the document is as the paste left it ([`last_paste`]).
+#[derive(Clone, Debug)]
+pub struct LastPaste {
+    /// How it was pasted.
+    pub how: PasteHow,
+    /// The pasted content with its own formatting (before Merge Formatting or a live filter).
+    source: Fragment,
+    /// Its text, for Keep Text Only.
+    text: String,
+    /// The range it fills.
+    start: wordcraft_doc::Pos,
+    end: wordcraft_doc::Pos,
+    document: u64,
+    /// The story's blocks right after it: any later edit there (or a co-author's) replaces one.
+    blocks: wordcraft_doc::Blocks,
+    /// The formatting where it landed, before it: what Merge Formatting and Keep Text Only take.
+    destination: Destination,
+}
+
+/// The formatting a paste lands in: the caret's and the paragraph's.
+#[derive(Clone, Debug, Default)]
+pub struct Destination {
+    chars: wordcraft_doc::CharProps,
+    para: wordcraft_doc::ParaProps,
+}
+
+/// The formatting at the selection, which a paste there replaces: call it before pasting.
+pub fn destination(s: &Session) -> Destination {
+    let mut chars = s.typing_props();
+    chars.ins = None;
+    chars.del = None;
+    chars.fmt_change = None;
+    let (start, _) = s.sel.ordered();
+    Destination { chars, para: s.doc.para_at(&start).map(|p| p.props.clone()).unwrap_or_default() }
+}
+
+/// Note a paste of `source` that started at `start` and left the caret at its end.
+pub(crate) fn remember(s: &mut Session, start: wordcraft_doc::Pos, destination: Destination, source: Fragment, text: Option<String>, how: PasteHow) {
+    let end = s.sel.focus.clone();
+    s.last_paste = match s.doc.story(end.story) {
+        Some(blocks) if start.story == end.story && start <= end => {
+            let text = text.filter(|t| !t.is_empty()).unwrap_or_else(|| source.plain_text());
+            Some(LastPaste { how, source, text, start, end, document: s.document_id(), blocks: blocks.clone(), destination })
+        }
+        _ => None,
+    };
+}
+
+/// The newest paste, while the document is still as it left it (the same blocks in its story):
+/// what its paste options change. `None` after any edit, an undo or another document.
+pub fn last_paste(s: &Session) -> Option<&LastPaste> {
+    let last = s.last_paste.as_ref()?;
+    let blocks = s.doc.story(last.end.story)?;
+    let same =
+        last.document == s.document_id() && blocks.len() == last.blocks.len() && blocks.iter().zip(&last.blocks).all(|(a, b)| Arc::ptr_eq(a, b));
+    same.then_some(last)
+}
+
+/// `edit.pasteOptions`: paste the newest paste's content again over the range it filled, as asked.
+fn paste_options(s: &mut Session, v: &Value) -> CmdResult {
+    let how = p::str(v, "as").and_then(PasteHow::parse).ok_or_else(|| CmdError::Params("`as` is keep, merge or text".into()))?;
+    let last = last_paste(s).cloned().ok_or_else(|| CmdError::Failed("there is no paste to change".into()))?;
+    s.sel = Selection { anchor: last.start.clone(), focus: last.end.clone() };
+    // Merged or as text only, it takes the formatting where it landed before the first paste
+    // (deleting it would leave its own formatting at the caret).
+    let start = delete_selection(s)?;
+    let lost = match how {
+        PasteHow::Keep => insert_pasted(s, last.source.clone())?,
+        PasteHow::Merge => {
+            let mut frag = last.source.clone();
+            merge_onto(&last.destination, &mut frag, true);
+            insert_pasted(s, frag)?
+        }
+        PasteHow::Text => {
+            let mut frag = Fragment::from_text(&last.text);
+            merge_onto(&last.destination, &mut frag, false);
+            insert_pasted(s, frag)?
+        }
+    };
+    remember(s, start, last.destination, last.source, Some(last.text), how);
+    let mut r = pasted_result(s, lost)?;
+    r["pastedAs"] = json!(how.id());
+    Ok(r)
 }
 
 /// Clipboard text from the params (system clipboard), else WordCraft's own copy.
@@ -175,7 +303,7 @@ const BLOCKQUOTE_INDENT: f32 = 36.0;
 /// an inch each side, rather than in the (centred, italic) Quote style. Opening an .html file keeps
 /// `<blockquote>` as Quote, so HTML round-trips.
 fn import_html(html: &str) -> Document {
-    let mut doc = wordcraft_formats::html::import(html_fragment(html));
+    let mut doc = wordcraft_formats::html::import(&with_styles(html));
     let (left, right) = blockquote_margins(html);
     for b in &mut doc.body {
         each_para(Arc::make_mut(b), 0, &mut |p| {
@@ -231,6 +359,37 @@ fn blockquote_margins(html: &str) -> (f32, f32) {
     (left, right)
 }
 
+/// Most bytes of `<style>` sheets kept from outside a CF_HTML fragment.
+const MAX_FRAGMENT_STYLES: usize = 1 << 20;
+
+/// [`html_fragment`] with the payload's `<style>` sheets before it: Word's fragment is only the
+/// selected paragraphs, and its class rules (`p.MsoNormal`, `MsoQuote`) and list levels
+/// (`@list l0:level1 { mso-level-number-format: … }`, whether a list is numbered) are in the
+/// head, outside the fragment.
+fn with_styles(html: &str) -> std::borrow::Cow<'_, str> {
+    let frag = html_fragment(html);
+    if frag.len() == html.len() {
+        return std::borrow::Cow::Borrowed(frag);
+    }
+    let lower = html.to_ascii_lowercase();
+    let mut styles = String::new();
+    let mut from = 0;
+    while let Some(at) = lower.get(from..).and_then(|r| r.find("<style")).map(|i| i + from) {
+        let Some(end) = lower.get(at..).and_then(|r| r.find("</style")).map(|i| i + at) else { break };
+        let close = lower.get(end..).and_then(|r| r.find('>')).map_or(lower.len(), |i| i + end + 1);
+        if styles.len() + (close - at) > MAX_FRAGMENT_STYLES {
+            break;
+        }
+        styles.push_str(html.get(at..close).unwrap_or(""));
+        from = close;
+    }
+    if styles.is_empty() {
+        return std::borrow::Cow::Borrowed(frag);
+    }
+    styles.push_str(frag);
+    std::borrow::Cow::Owned(styles)
+}
+
 /// The HTML itself from a Windows "HTML Format" (CF_HTML) clipboard payload — a `Version:` header
 /// giving byte offsets — or the text unchanged. Hostile offsets fall back to the text after the
 /// header.
@@ -257,6 +416,12 @@ fn has_content(d: &Document) -> bool {
         Block::Para(p) => !p.text.trim().is_empty() || (!p.objects.is_empty() && !d.media.is_empty()),
         Block::Table(_) => true,
     })
+}
+
+/// Whether another program's HTML clipboard payload holds anything Paste would insert (text, a
+/// table, a picture it carries as data), as opposed to, say, a lone `<img>` naming a web address.
+pub fn html_has_content(html: &str) -> bool {
+    !html.trim().is_empty() && html.len() <= MAX_PASTE_BYTES && has_content(&import_html(html))
 }
 
 /// Another program's formatted copy, from the system clipboard's HTML, else its RTF (#687), as a
@@ -326,30 +491,32 @@ pub fn insert_text(s: &mut Session, text: &str) -> Result<(), CmdError> {
 /// Merge Formatting (#687): the pasted text takes the formatting where it lands — the paragraph's
 /// and the caret's — keeping only its emphasis (bold, italic, underline, strikethrough).
 pub fn merge_formatting(s: &Session, frag: &mut Fragment) {
-    let mut base = s.typing_props();
-    base.ins = None;
-    base.del = None;
-    base.fmt_change = None;
-    let (start, _) = s.sel.ordered();
-    let para = s.doc.para_at(&start).map(|p| p.props.clone()).unwrap_or_default();
+    merge_onto(&destination(s), frag, true);
+}
+
+/// `frag` in `dest`'s formatting; with `emphasis`, its bold, italic, underline, strikethrough and
+/// links stay.
+fn merge_onto(dest: &Destination, frag: &mut Fragment, emphasis: bool) {
     for b in &mut frag.blocks {
         each_para(b, 0, &mut |p| {
-            p.props = para.clone();
+            p.props = dest.para.clone();
             for run in &mut p.runs {
-                let src = std::mem::replace(&mut run.props, base.clone());
-                if src.bold == Some(true) {
-                    run.props.bold = Some(true);
+                let src = std::mem::replace(&mut run.props, dest.chars.clone());
+                if emphasis {
+                    if src.bold == Some(true) {
+                        run.props.bold = Some(true);
+                    }
+                    if src.italic == Some(true) {
+                        run.props.italic = Some(true);
+                    }
+                    if src.underline.is_some_and(|u| u != wordcraft_doc::props::Underline::None) {
+                        run.props.underline = src.underline;
+                    }
+                    if src.strike == Some(true) {
+                        run.props.strike = Some(true);
+                    }
+                    run.props.link = src.link;
                 }
-                if src.italic == Some(true) {
-                    run.props.italic = Some(true);
-                }
-                if src.underline.is_some_and(|u| u != wordcraft_doc::props::Underline::None) {
-                    run.props.underline = src.underline;
-                }
-                if src.strike == Some(true) {
-                    run.props.strike = Some(true);
-                }
-                run.props.link = src.link;
                 // Tracked changes are not formatting: text deleted in the source stays deleted.
                 run.props.ins = src.ins;
                 run.props.del = src.del;

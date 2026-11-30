@@ -154,6 +154,13 @@ pub(super) fn dispatch(app: &mut WordApp, key: Key, m: Modifiers) -> bool {
                 return true;
             }
             if !formatting && chord { "edit.pasteText" } else { spec.id }
+        } else if spec.id == "edit.pasteText" && key == Key::V && m.command && m.shift && !m.alt && app.canvas.paste_event_follows_chord {
+            // In a browser Mod+Shift+V is Keep Text Only (web editors' key): the browser's own
+            // paste event that follows carries the clipboard and pastes it as text, once.
+            if app.canvas.focused {
+                app.canvas.pasted = true;
+            }
+            return true;
         } else {
             spec.id
         };

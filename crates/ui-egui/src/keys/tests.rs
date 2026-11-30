@@ -1974,3 +1974,80 @@ fn a_browser_shift_delete_in_an_equation_runs_once() {
         assert_eq!(linear(&mut a), want, "cut event: {events_with_cut}");
     }
 }
+
+/// The browser build's clipboard keys (CP-W12), whatever this build is.
+fn web_keys(a: &mut WordApp) {
+    let mut commands = a.session.registry.all().to_vec();
+    for c in &mut commands {
+        if let Some(k) = wordcraft_engine::cmd::edit::clipboard_shortcut(c.id, true) {
+            c.shortcut = k;
+        }
+    }
+    a.session.registry = std::sync::Arc::new(wordcraft_engine::Registry::new(commands));
+    a.canvas.paste_event_follows_chord = true;
+}
+
+/// CP-W12: in a browser Mod+Shift+V pastes text only, once, as web editors do, even with
+/// formatting picked up: its key leaves the paste to the browser's paste event.
+#[test]
+fn web_mod_shift_v_pastes_text_only_once() {
+    for picked_up in [false, true] {
+        let services = crate::Services { clipboard_html: Some(Box::new(|| Some("<p><b>external</b></p>".into()))), ..Default::default() };
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), services);
+        web_keys(&mut a);
+        if picked_up {
+            a.run("text.insert", json!({"text": "x"})).unwrap();
+            a.run("select.all", json!({})).unwrap();
+            a.run("format.italic", json!({})).unwrap();
+            a.run("edit.copyFormat", json!({})).unwrap();
+            a.run("document.setText", json!({"text": ""})).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let chord = Modifiers::COMMAND | Modifiers::SHIFT;
+        mods_frame(&ctx, &mut a, chord, vec![key_event(Key::V, true, chord), egui::Event::Paste("external".into())]);
+        assert_eq!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "external", "picked_up={picked_up}: pasted once");
+        let state = a.session.run("format.state", &json!({})).unwrap();
+        assert_ne!(state.get("bold").and_then(serde_json::Value::as_bool), Some(true), "picked_up={picked_up}: text only: {state}");
+    }
+}
+
+/// CP-W12: in a browser Mod+Alt+C copies formatting and Mod+Alt+V pastes it (web editors' keys);
+/// the text stays as it was.
+#[test]
+fn web_mod_alt_c_and_v_copy_and_paste_formatting() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    web_keys(&mut a);
+    a.run("text.insert", json!({"text": "source target"})).unwrap();
+    a.run("select.text", json!({"text": "source"})).unwrap();
+    a.run("format.bold", json!({})).unwrap();
+    let ctx = egui::Context::default();
+    let chord = Modifiers::COMMAND | Modifiers::ALT;
+    mods_frame(&ctx, &mut a, chord, vec![key_event(Key::C, true, chord)]);
+    assert!(a.session.copied_format.is_some(), "Mod+Alt+C picked the formatting up");
+    a.run("select.text", json!({"text": "target"})).unwrap();
+    mods_frame(&ctx, &mut a, chord, vec![key_event(Key::V, true, chord)]);
+    assert_eq!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "source target");
+    let bold = a.session.run("format.state", &json!({})).unwrap().get("bold").and_then(serde_json::Value::as_bool);
+    assert_eq!(bold, Some(true), "Mod+Alt+V pasted it");
+    // Mod+Alt+C no longer types the copyright sign there.
+    assert!(!a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains('©'));
+}
+
+/// CP-W12: on the desktop the keys stay Word's: Mod+Shift+C and Mod+Shift+V copy and paste
+/// formatting, and Mod+Alt+V opens Paste Special.
+#[test]
+fn desktop_clipboard_keys_follow_word() {
+    if cfg!(target_arch = "wasm32") {
+        return;
+    }
+    let mut a = copied_bold_app();
+    a.canvas.paste_event_follows_chord = false;
+    let ctx = egui::Context::default();
+    let chord = Modifiers::COMMAND | Modifiers::SHIFT;
+    mods_frame(&ctx, &mut a, chord, vec![key_event(Key::V, true, chord)]);
+    let bold = a.session.run("format.state", &json!({})).unwrap().get("bold").and_then(serde_json::Value::as_bool);
+    assert_eq!(bold, Some(true), "Mod+Shift+V pasted the formatting");
+    let resolve = |k: &str| a.session.keymap.resolve(&a.session.registry, k).map(|c| c.id);
+    assert_eq!(resolve("Mod+Shift+C"), Some("edit.copyFormat"));
+    assert_eq!(resolve("Mod+Alt+V"), Some("edit.pasteSpecial"));
+}

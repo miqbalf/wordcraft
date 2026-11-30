@@ -97,6 +97,7 @@ impl Session {
             initials: _,
             painter: _,
             copied_format: _,
+            last_paste: _,
             status: _,
             // Headers just created to edit: closing checks they still exist and are empty.
             new_header_parts: _,

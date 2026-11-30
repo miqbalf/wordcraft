@@ -111,6 +111,10 @@ pub struct Services {
     /// Web: the browser's clipboard, read for the ribbon and context-menu Paste (WA F7), which
     /// answers later ([`system_clipboard::BrowserClipboard`]). Unused where `clipboard_text` is set.
     pub browser_clipboard: Option<system_clipboard::BrowserClipboard>,
+    /// Web: the browser's paste events with everything they carried (HTML, RTF, pictures), and
+    /// the mark on this window's copies ([`system_clipboard::BrowserPaste`]); the page's own
+    /// listener fills it. Ctrl+V then pastes another program's formatting, as on the desktop.
+    pub browser_paste: Option<system_clipboard::BrowserPaste>,
     /// Desktop: the HTML on the system clipboard — another program's formatted copy (a Word
     /// document, a web page) — if any. Paste keeps its formatting (#687); see [`system_clipboard`].
     pub clipboard_html: Option<Box<dyn Fn() -> Option<String>>>,

@@ -29,6 +29,8 @@ mod api;
 #[cfg(target_arch = "wasm32")]
 mod assist;
 #[cfg(target_arch = "wasm32")]
+mod clipboard;
+#[cfg(target_arch = "wasm32")]
 mod host;
 #[cfg(target_arch = "wasm32")]
 mod web;
