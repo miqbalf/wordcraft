@@ -13,6 +13,7 @@ use crate::{Session, cmd};
 
 mod bidi;
 mod clipboard_sources;
+mod copy_across_tables;
 mod documents;
 mod find_apostrophes;
 mod fit_one_page;

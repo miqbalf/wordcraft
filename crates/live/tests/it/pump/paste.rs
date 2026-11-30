@@ -1102,3 +1102,25 @@ fn undo_of_a_pasted_table_restores_both_editors() {
     assert_eq!(tables(&b.s.doc), 1);
     undo_and_redo(&relay, &mut a, &mut b, &start);
 }
+
+/// A copy whose selection runs from a heading into a table (W11), pasted live: the rows it
+/// reaches come in as a table for both editors, not as the cells' bare paragraphs.
+#[test]
+fn a_copy_from_a_heading_into_a_table_pastes_the_table_live() {
+    let (relay, mut a, mut b) = two(&["Hello", ""]);
+    let html = "<h1>Title</h1><table><tr><td>a1</td><td>b1</td></tr><tr><td>a2</td><td>b2</td></tr></table><p>After</p>";
+    a.end_of(1);
+    assert!(a.run("edit.paste", json!({"text": "x", "html": html})));
+    settle(&relay, &mut [&mut a, &mut b]);
+    let t = a.s.doc.body.iter().position(|b| b.as_table().is_some()).expect("a table") as u32;
+    let title = t as usize - 1;
+    a.s.sel = Selection { anchor: Pos::body(title, 0), focus: Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![t, 1, 0, 0]), off: 1 } };
+    assert!(a.run("edit.copy", json!({})));
+    let text = a.s.clipboard_text.clone();
+    let end = a.s.doc.body.len() - 1;
+    a.end_of(end);
+    assert!(a.run("edit.paste", json!({"text": text, "privateClipboard": true})));
+    settle(&relay, &mut [&mut a, &mut b]);
+    assert_eq!(tables(&b.s.doc), 2, "Bob has the pasted table: {:?}", texts(&b.s.doc));
+    assert_converged(&a, &b, "after pasting a copy that ran into a table");
+}
