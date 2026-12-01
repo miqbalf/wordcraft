@@ -228,6 +228,7 @@ impl LiveMap {
         for (i, id) in at {
             let Some(seed) = live.block(id) else { return false };
             let b = map::seed_block(&seed);
+            map::take_media(&seed, doc);
             recovered |= b.as_para().is_some_and(|p| p.props.style.as_deref() == Some(RECOVERED_STYLE_ID));
             if let Some(slot) = doc.body.get_mut(i) {
                 *slot = b;
@@ -284,6 +285,7 @@ impl LiveMap {
                 None => {
                     let Some(seed) = live.block(id) else { continue };
                     let b = map::seed_block(&seed);
+                    map::take_media(&seed, doc);
                     recovered |= b.as_para().is_some_and(|p| p.props.style.as_deref() == Some(RECOVERED_STYLE_ID));
                     b
                 }

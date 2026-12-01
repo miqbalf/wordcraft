@@ -117,6 +117,9 @@ fn place_picture(s: &mut Session, bytes: Vec<u8>, width: Option<f32>, alt: &str)
             None => return Err(CmdError::Failed("not a supported image (PNG, JPEG, GIF, WebP, BMP, WMF, EMF)".into())),
         },
     };
+    // While live (W12) the picture travels to the other editors in the document itself: it is
+    // made to fit what one picture and the room may take (see [`super::live_pictures`]).
+    let (bytes, ext, shrunk) = if s.editing_live() { fit_live(s, bytes, ext)? } else { (bytes, ext, false) };
     let key = s.doc.add_media(bytes, ext);
     // Fitted to the text width.
     let max_w = s.doc.sections().first().map(|(_, sp)| sp.text_width()).unwrap_or(468.0);
@@ -149,7 +152,39 @@ fn place_picture(s: &mut Session, bytes: Vec<u8>, width: Option<f32>, alt: &str)
     let at = delete_selection(s)?;
     let end = s.doc.insert_object(&at, obj, &props)?;
     s.sel = Selection::caret(end);
-    Ok(json!({"media": key, "width": w, "height": h}))
+    let mut r = json!({"media": key, "width": w, "height": h});
+    if shrunk {
+        r["shrunk"] = json!(true);
+    }
+    Ok(r)
+}
+
+/// The refusal when the pictures added while live would take more than the room allows.
+pub const LIVE_ROOM_FULL: &str = "There is no room for more pictures while others are editing.";
+
+/// The refusal when a picture can't be made small enough to share while live.
+pub const LIVE_PICTURE_TOO_BIG: &str = "This picture is too big to share while others are editing.";
+
+/// [`place_picture`]'s bytes while live: fitted to one picture's cap and the room's
+/// ([`super::live_pictures`]), and whether they were made smaller.
+fn fit_live(s: &Session, bytes: Vec<u8>, ext: &'static str) -> Result<(Vec<u8>, &'static str, bool), CmdError> {
+    use super::live_pictures::{Fit, LIVE_ROOM_BYTES, fit_for_live, live_has, live_room_used};
+    // The same picture was added live already: it costs nothing.
+    if live_has(&s.doc, &bytes) {
+        return Ok((bytes, ext, false));
+    }
+    let (bytes, ext, shrunk) = match fit_for_live(bytes) {
+        Fit::Kept(b) => (b, ext, false),
+        Fit::Shrunk(b) => {
+            let ext = image_ext(&b);
+            (b, ext, true)
+        }
+        Fit::TooBig => return Err(CmdError::Failed(LIVE_PICTURE_TOO_BIG.into())),
+    };
+    if live_room_used(&s.doc).saturating_add(bytes.len()) > LIVE_ROOM_BYTES {
+        return Err(CmdError::Failed(LIVE_ROOM_FULL.into()));
+    }
+    Ok((bytes, ext, shrunk))
 }
 
 /// Insert › Icons: a library icon (original artwork drawn in code, `wordcraft_render::icon_lib`)

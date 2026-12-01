@@ -640,7 +640,7 @@ fn a_non_shareable_edit_is_put_back_with_a_notice() {
     let mut a = Ed::open(&relay, "alice", Access::Edit, &bytes);
     let mut b = Ed::open(&relay, "bob", Access::Edit, &bytes);
     settle(&relay, &mut [&mut a, &mut b]);
-    assert!(a.le.allows("text.insert") && !a.le.allows("insert.picture"));
+    assert!(a.le.allows("text.insert") && !a.le.allows("insert.shape"));
     a.end_of(0);
     assert!(!a.run("layout.orientation", json!({"value": "landscape"})), "the pump refuses it");
     let said = a.le.take_notices();

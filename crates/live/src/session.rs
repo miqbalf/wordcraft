@@ -142,6 +142,10 @@ pub fn paste_notice(result: &Value) -> Option<PasteNotice> {
     Some(PasteNotice { template: PASTED_ITEMS, items })
 }
 
+/// The notice after a picture was made smaller to share it while live (W12: one picture is at
+/// most 1.5 MB while others are editing).
+pub const PICTURE_SHRUNK: &str = "The picture was made smaller so it can be shared while others are editing.";
+
 /// The notice when a paste still could not be shared: nothing of it was applied.
 pub const PASTE_REFUSED: &str = "This paste can't be shared while others are editing, so nothing was pasted.";
 
@@ -370,7 +374,9 @@ impl<H: Hub> LiveEditing<H> {
 
     /// [`LiveEditing::start`] with the ticket's access.
     pub fn start_as(hub: H, room: &str, file_bytes: &[u8], file_name: &str, session: &mut Session, access: Access) -> Result<Self, LiveFail> {
-        let doc = wordcraft_engine::io::open_bytes(file_name, file_bytes).map_err(LiveFail::Open)?;
+        let mut doc = wordcraft_engine::io::open_bytes(file_name, file_bytes).map_err(LiveFail::Open)?;
+        // Pictures added while live are named by their bytes, the same on every editor (W12).
+        doc.set_media_keyer(Some(crate::map::live_media_key));
         // Hooks left from an earlier link would keep their binding to the old document.
         session.set_observer(None);
         session.live_undo_hook(None);
@@ -554,9 +560,13 @@ impl<H: Hub> LiveEditing<H> {
         // A refused edit was put back, with its own notice.
         if !self.refused
             && let Ok(v) = &result
-            && let Some(notice) = paste_notice(v)
         {
-            self.pastes.push(notice);
+            if let Some(notice) = paste_notice(v) {
+                self.pastes.push(notice);
+            }
+            if v.get("shrunk").and_then(Value::as_bool) == Some(true) {
+                self.core.push_notice(PICTURE_SHRUNK.to_owned());
+            }
         }
         result
     }
@@ -783,6 +793,9 @@ impl<H: Hub> LiveEditing<H> {
         self.keep_unconfirmed();
         session.set_observer(None);
         session.live_undo_hook(None);
+        if session.document_id() == self.document {
+            session.doc.set_media_keyer(None);
+        }
         self.take_unmerged()
     }
 

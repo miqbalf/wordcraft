@@ -487,7 +487,7 @@ fn a_command_is_reported_once_and_put_back_whole() {
 
 #[test]
 fn objects_are_not_shared() {
-    assert!(!is_shareable("insert.picture"), "pictures are not shared");
+    assert!(is_shareable("insert.picture"), "pictures are shared, with their bytes (W12)");
     // Paste and cut are shared: what a paste brings that is not (pictures, tables, new styles…)
     // comes in as text, and the safety net below still refuses what slips through.
     assert!(is_shareable("edit.paste") && is_shareable("edit.cut"), "paste and cut are shared");

@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::{Block, CharProps, Document, Paragraph};
 
+use super::insert::live_pictures::{Fit, LIVE_MEDIA_PREFIX, LIVE_ROOM_BYTES, fit_for_live, live_has, live_room_used};
 use super::{delete_selection, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
@@ -216,8 +217,7 @@ fn source(s: &Session, v: &Value, fmt: &str) -> Option<String> {
 
 /// Formats the clipboard can be pasted as, best first.
 pub fn available(s: &Session, v: &Value) -> Vec<&'static str> {
-    // While live a picture can't be shared, so the dialog doesn't offer it.
-    FORMATS.iter().map(|(id, _)| *id).filter(|id| !(*id == "picture" && s.editing_live())).filter(|id| source(s, v, id).is_some()).collect()
+    FORMATS.iter().map(|(id, _)| *id).filter(|id| source(s, v, id).is_some()).collect()
 }
 
 fn formats_json(ids: &[&str]) -> Value {
@@ -270,12 +270,6 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         "text" => {
             super::paste_text(s, &src.replace("\r\n", "\r").replace('\n', "\r"))?;
             let mut r = sel_result(s)?;
-            r["pastedAs"] = json!(fmt);
-            return Ok(r);
-        }
-        // A picture is not shared while live: nothing is pasted, and the result says why.
-        "picture" if s.editing_live() => {
-            let mut r = pasted_result(s, Lost { pictures: true, nothing_left: true, ..Lost::default() })?;
             r["pastedAs"] = json!(fmt);
             return Ok(r);
         }
@@ -551,6 +545,9 @@ pub fn pasted_result(s: &Session, lost: Lost) -> CmdResult {
     if lost.nothing_left {
         r["pasted"] = json!(false);
     }
+    if lost.shrunk {
+        r["shrunk"] = json!(true);
+    }
     Ok(r)
 }
 
@@ -616,6 +613,9 @@ pub struct Lost {
     pub formatting: bool,
     /// Something visible was taken out and no text is left: nothing is pasted.
     pub nothing_left: bool,
+    /// Not a loss: a picture came in made smaller, to fit what live editing shares
+    /// ([`LIVE_PICTURE_BYTES`](super::insert::live_pictures::LIVE_PICTURE_BYTES)).
+    pub shrunk: bool,
 }
 
 impl Lost {
@@ -649,18 +649,23 @@ impl Lost {
 /// - a table stays a table, its cells' paragraphs kept to what is shared like the body's below
 ///   (its style, tracked format changes, content controls and background pictures go); a table
 ///   nested past [`MAX_DEPTH`] becomes one paragraph a row, its cells' text joined by tabs;
-/// - an inline object becomes its text: a field its result, an equation its linear text, a
-///   text box the text inside it, a picture, shape, note mark, bookmark or comment anchor none;
+/// - a picture in a body paragraph comes in with its bytes (W12), made to fit
+///   [`LIVE_PICTURE_BYTES`](super::insert::live_pictures::LIVE_PICTURE_BYTES) ([`Lost::shrunk`])
+///   and while the pictures added live stay within
+///   [`LIVE_ROOM_BYTES`]; one past that, a picture in a table cell, and any other inline object
+///   become their text: a field its result, an equation its linear text, a text box the text
+///   inside it, a picture, chart, shape, note mark, bookmark or comment anchor none;
 /// - a paragraph or character style `doc` lacks, a list `doc` lacks, a section break, and
 ///   every tracked mark are dropped (text a tracked change deleted goes); a paragraph that held
 ///   only objects leaves no empty paragraph;
-/// - media and text box stories stay behind.
+/// - text box stories stay behind, and media but the kept pictures'.
 ///
-/// What is left only refers to what `doc` already has. [`Lost`] records each kind taken out,
-/// as it is taken out.
+/// What is left only refers to what `doc` already has, and the kept pictures' media. [`Lost`]
+/// records each kind taken out, as it is taken out.
 pub fn live_text(doc: &Document, frag: Fragment) -> (Fragment, Lost) {
     let mut lost = Lost::default();
-    let Fragment { blocks: source, parts, .. } = frag;
+    let Fragment { blocks: source, parts, media } = frag;
+    let mut pics = LivePics::new(doc, &media);
     let mut blocks = Vec::with_capacity(source.len());
     for b in source {
         match b {
@@ -681,7 +686,7 @@ pub fn live_text(doc: &Document, frag: Fragment) -> (Fragment, Lost) {
         .filter_map(|mut b| {
             let was_objects = only_objects(&b);
             if let Block::Para(p) = &mut b {
-                keep_shared(doc, &parts, p, &mut lost);
+                keep_shared(doc, &parts, p, Some(&mut pics), &mut lost);
                 if was_objects && p.text.is_empty() {
                     return None;
                 }
@@ -692,7 +697,77 @@ pub fn live_text(doc: &Document, frag: Fragment) -> (Fragment, Lost) {
     // A table is content of its own, even one with empty cells.
     let text_left = blocks.iter().any(|b| b.as_para().is_none_or(|p| !p.text.is_empty()));
     lost.nothing_left = lost.content() && !text_left;
-    (Fragment { blocks, parts: Default::default(), media: Default::default() }, lost)
+    lost.shrunk = pics.shrunk;
+    (Fragment { blocks, parts: Default::default(), media: pics.kept }, lost)
+}
+
+/// The pictures a live paste keeps (W12): a body paragraph's pictures come in with their bytes,
+/// each made to fit [`LIVE_PICTURE_BYTES`](super::insert::live_pictures::LIVE_PICTURE_BYTES)
+/// and all within what is left of [`LIVE_ROOM_BYTES`].
+/// One that does not fit becomes its text, as a chart or shape does.
+struct LivePics<'a> {
+    doc: &'a Document,
+    /// The fragment's media.
+    from: &'a std::collections::BTreeMap<String, Arc<Vec<u8>>>,
+    /// The media the kept pictures use.
+    kept: std::collections::BTreeMap<String, Arc<Vec<u8>>>,
+    /// Each fragment media key seen: the key its picture uses now, or `None` when it is not kept.
+    seen: std::collections::BTreeMap<String, Option<String>>,
+    /// Bytes still free for pictures added while live.
+    room: usize,
+    /// A picture was made smaller to fit.
+    shrunk: bool,
+}
+
+impl<'a> LivePics<'a> {
+    fn new(doc: &'a Document, from: &'a std::collections::BTreeMap<String, Arc<Vec<u8>>>) -> Self {
+        let room = LIVE_ROOM_BYTES.saturating_sub(live_room_used(doc));
+        Self { doc, from, kept: Default::default(), seen: Default::default(), room, shrunk: false }
+    }
+
+    /// The media key a pasted picture of `key` uses, or `None` when it can't come in live.
+    fn keep(&mut self, key: &str) -> Option<String> {
+        if let Some(done) = self.seen.get(key) {
+            return done.clone();
+        }
+        let kept = self.fit(key);
+        self.seen.insert(key.to_owned(), kept.clone());
+        kept
+    }
+
+    fn fit(&mut self, key: &str) -> Option<String> {
+        let Some(bytes) = self.from.get(key) else {
+            // A picture added live already (a copy from this document): nothing new.
+            return (key.starts_with(LIVE_MEDIA_PREFIX) && self.doc.media.contains_key(key)).then(|| key.to_owned());
+        };
+        // The same picture was added live already: it costs nothing.
+        if live_has(self.doc, bytes) {
+            self.kept.insert(key.to_owned(), bytes.clone());
+            return Some(key.to_owned());
+        }
+        let (bytes, key) = match fit_for_live(bytes.to_vec()) {
+            Fit::Kept(b) => (b, key.to_owned()),
+            Fit::Shrunk(b) => {
+                self.shrunk = true;
+                let ext = super::insert::image_ext(&b);
+                let stem = key.rsplit_once('.').map_or(key, |(stem, _)| stem);
+                let mut new_key = format!("{stem}-shared.{ext}");
+                let mut n = 1;
+                while self.from.contains_key(&new_key) || self.kept.contains_key(&new_key) {
+                    n += 1;
+                    new_key = format!("{stem}-shared{n}.{ext}");
+                }
+                (b, new_key)
+            }
+            Fit::TooBig => return None,
+        };
+        if bytes.len() > self.room {
+            return None;
+        }
+        self.room -= bytes.len();
+        self.kept.insert(key.clone(), Arc::new(bytes));
+        Some(key)
+    }
 }
 
 /// [`live_text`] for a table: what of it is not shared goes, and its cells' paragraphs keep to
@@ -724,7 +799,7 @@ fn keep_table(
             for cb in std::mem::take(&mut cell.blocks) {
                 match Arc::unwrap_or_clone(cb) {
                     Block::Para(mut p) => {
-                        keep_shared(doc, parts, &mut p, lost);
+                        keep_shared(doc, parts, &mut p, None, lost);
                         kept.push(Arc::new(Block::Para(p)));
                     }
                     Block::Table(mut inner) if depth < MAX_DEPTH => {
@@ -831,7 +906,13 @@ fn object_text(o: &wordcraft_doc::InlineObject, parts: &std::collections::BTreeM
 }
 
 /// [`live_text`] for one paragraph.
-fn keep_shared(doc: &Document, parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, p: &mut Paragraph, lost: &mut Lost) {
+fn keep_shared(
+    doc: &Document,
+    parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+    p: &mut Paragraph,
+    mut pics: Option<&mut LivePics<'_>>,
+    lost: &mut Lost,
+) {
     use wordcraft_doc::para::OBJ;
     let mut changed = false;
     // Tracked changes are off while live: no tracked mark comes in, even one naming a revision
@@ -843,8 +924,28 @@ fn keep_shared(doc: &Document, parts: &std::collections::BTreeMap<u32, wordcraft
             lost.formatting = true;
         }
     }
-    // Objects become their text, in the formatting they had.
-    let objects: Vec<(usize, String)> = p.objects_with_offsets().map(|(off, o)| (off, object_text(o, parts, lost))).collect();
+    // A body paragraph's pictures come in, with their bytes (W12); other objects become their
+    // text, in the formatting they had.
+    if let Some(pics) = pics.as_deref_mut() {
+        for o in &mut p.objects {
+            if let wordcraft_doc::InlineObject::Image { media, ole: None, .. } = o
+                && let Some(key) = pics.keep(media)
+                && key != *media
+            {
+                *media = key;
+                changed = true;
+            }
+        }
+    }
+    let kept = |o: &wordcraft_doc::InlineObject| match (&pics, o) {
+        (Some(pics), wordcraft_doc::InlineObject::Image { media, ole: None, .. }) => {
+            pics.kept.contains_key(media)
+                || (media.starts_with(LIVE_MEDIA_PREFIX) && pics.doc.media.contains_key(media) && !pics.from.contains_key(media))
+        }
+        _ => false,
+    };
+    let objects: Vec<(usize, String)> =
+        p.objects_with_offsets().filter(|(_, o)| !kept(o)).map(|(off, o)| (off, object_text(o, parts, lost))).collect();
     for (off, text) in objects.into_iter().rev() {
         let props = p.props_of_char(off).clone();
         if p.delete(off, off + OBJ.len_utf8()).is_ok() {

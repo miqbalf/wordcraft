@@ -8,20 +8,78 @@
 //!   `"opaque"`: the whole [`Block`] as serde JSON. Its id lives in [`crate::LiveMap`]'s table
 //!   list, because a table has no id field of its own.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_collab::{Attributes, SeedBlock};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use wordcraft_doc::{Block, CharProps, Document, Paragraph, Run, SectionProps, Style, StyleKind};
+use wordcraft_doc::{Block, CharProps, Document, InlineObject, Paragraph, Run, SectionProps, Style, StyleKind};
 
 pub(crate) const PROPS: &str = "p";
 pub(crate) const MARK: &str = "m";
 pub(crate) const OBJECTS: &str = "o";
 pub(crate) const SECTION: &str = "s";
 pub(crate) const OPAQUE: &str = "opaque";
+/// The bytes of the pictures a paragraph shows that did not come in the file (W12): an object
+/// of media key to base64. Every editor and the saver put them in [`Document::media`].
+///
+/// Interim: the bytes ride in the shared document. A later step (W-4) moves them to the blob
+/// store and leaves only their sha256 here.
+pub(crate) const MEDIA: &str = "md";
+
+/// The media a paragraph's pictures read, and the keys the opened file already had (whose bytes
+/// every editor has from the file, so they are never shared).
+#[derive(Clone, Copy)]
+pub(crate) struct Pics<'a> {
+    pub media: &'a BTreeMap<String, Arc<Vec<u8>>>,
+    pub file: &'a HashSet<String>,
+}
+
+/// The key of media added while live (W12): `live-` and the first 12 bytes of its sha256 in hex,
+/// with its extension. Every editor names the same picture the same, and two pictures never
+/// share a name, whoever adds them.
+pub fn live_media_key(bytes: &[u8], ext: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(bytes);
+    let hex: String = hash.iter().take(12).map(|b| format!("{b:02x}")).collect();
+    let ext: String = ext.chars().filter(char::is_ascii_alphanumeric).take(5).collect::<String>().to_ascii_lowercase();
+    format!("live-{hex}.{}", if ext.is_empty() { "png" } else { ext.as_str() })
+}
+
+/// Add [`MEDIA`] to `attrs`: the bytes of `p`'s pictures that are not the file's.
+fn put_media(attrs: &mut Attributes, p: &Paragraph, pics: Pics<'_>) {
+    let mut out = serde_json::Map::new();
+    for o in &p.objects {
+        if let InlineObject::Image { media, .. } = o
+            && !pics.file.contains(media)
+            && let Some(bytes) = pics.media.get(media)
+        {
+            out.insert(media.clone(), Value::String(wordcraft_engine::cmd::insert::base64_encode(bytes)));
+        }
+    }
+    if !out.is_empty() {
+        attrs.insert(MEDIA.to_owned(), Value::Object(out));
+    }
+}
+
+/// Put the picture bytes a shared block carries ([`MEDIA`]) in `doc`'s media, keeping what is
+/// there already.
+pub(crate) fn take_media(seed: &SeedBlock, doc: &mut Document) {
+    let Some(Value::Object(m)) = seed.attrs.get(MEDIA) else { return };
+    for (key, v) in m {
+        if doc.media.contains_key(key) {
+            continue;
+        }
+        match v.as_str().and_then(wordcraft_engine::cmd::insert::base64_decode) {
+            Some(bytes) => {
+                doc.media.insert(key.clone(), Arc::new(bytes));
+            }
+            None => log::warn!("live: a shared picture's bytes did not read"),
+        }
+    }
+}
 
 /// The display name of the paragraph style a recovered paragraph gets.
 ///
@@ -91,6 +149,26 @@ fn parse<T: DeserializeOwned>(v: &Value, what: &str) -> Option<T> {
 
 fn get<T: DeserializeOwned + Default>(attrs: &Attributes, key: &str) -> T {
     attrs.get(key).and_then(|v| parse(v, key)).unwrap_or_default()
+}
+
+/// The block attributes of a paragraph, with the bytes of its pictures that are not the file's.
+pub(crate) fn para_attrs_with(p: &Paragraph, pics: Pics<'_>) -> Attributes {
+    let mut attrs = para_attrs(p);
+    put_media(&mut attrs, p, pics);
+    attrs
+}
+
+/// [`para_seed`] with the bytes of the paragraph's pictures that are not the file's.
+pub(crate) fn para_seed_with(id: u64, p: &Paragraph, pics: Pics<'_>) -> SeedBlock {
+    SeedBlock { id, text: p.text.clone(), attrs: para_attrs_with(p, pics), runs: para_runs(p) }
+}
+
+/// [`block_seed`] with the bytes of a paragraph's pictures that are not the file's.
+pub(crate) fn block_seed_with(id: u64, b: &Block, pics: Pics<'_>) -> SeedBlock {
+    match b {
+        Block::Para(p) => para_seed_with(id, p, pics),
+        Block::Table(_) => block_seed(id, b),
+    }
 }
 
 /// The block attributes of a paragraph.

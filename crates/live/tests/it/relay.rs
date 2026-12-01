@@ -529,3 +529,89 @@ async fn a_desktop_window_joins_from_its_session_file_and_outlives_its_first_tic
     let text = texts(&cs[0].s.doc).concat();
     assert!(text.contains("<after0>") && text.contains("<after1>"), "both editors' marks are in: {text}");
 }
+
+/// The pictures in the body and the bytes each one shows (0 when its data is missing).
+fn picture_bytes(d: &Document) -> Vec<usize> {
+    d.body
+        .iter()
+        .filter_map(|b| b.as_para())
+        .flat_map(|p| &p.objects)
+        .filter_map(|o| match o {
+            wordcraft_doc::InlineObject::Image { media, .. } => Some(d.media.get(media).map_or(0, |m| m.len())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// W12: a picture inserted and one pasted while live (their bytes in the paragraph's `md`
+/// attribute) go through a real relay to the other editor and to a late joiner, in a room that
+/// names no replica schema (as WordCraft-web joins) and in one pinned to `wordcraft/1` (the
+/// relay's typed copy judges each op).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs relay"]
+async fn pictures_go_through_the_relay() {
+    // About 1 MB a picture, as a phone photo after its shrink.
+    let mut x = 0x9E37_79B9u32;
+    let noise: Vec<u8> = (0..1_000_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        })
+        .collect();
+    // A 1-pixel PNG carrying `noise` in a private ancillary chunk, so it is big and still a PNG.
+    let pic = |tag: u8| {
+        let mut png = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+            .unwrap();
+        let iend = png.len() - 12;
+        let mut body = b"zzZz".to_vec();
+        body.push(tag);
+        body.extend(&noise);
+        let mut chunk = ((body.len() - 4) as u32).to_be_bytes().to_vec();
+        let crc = {
+            let mut c = !0u32;
+            for b in &body {
+                c ^= u32::from(*b);
+                for _ in 0..8 {
+                    c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+                }
+            }
+            !c
+        };
+        chunk.extend(&body);
+        chunk.extend(crc.to_be_bytes());
+        png.splice(iend..iend, chunk);
+        base64::engine::general_purpose::STANDARD.encode(png)
+    };
+    for schema in [None, Some("wordcraft/1")] {
+        let (relay, secret, room, file) = setup();
+        let join = |uid: &'static str| {
+            let (relay, secret, room, file) = (relay.clone(), secret.clone(), room.clone(), file.clone());
+            async move {
+                let token = ticket(&secret, &room, uid, &format!("{uid}-{}", now()));
+                let hub = NativeHub::connect_as(&relay, &token, None, schema).await.expect("connect");
+                Client::start(uid, AnyHub(Box::new(hub)), &format!("doc:{room}"), &file, "plan.docx")
+            }
+        };
+        let mut cs = vec![join("alice").await, join("bob").await];
+        until(&mut cs, 20, "both Live", all_live).await;
+        cs[0].end_of(0);
+        assert!(cs[0].run("insert.picture", json!({"data": pic(1)})), "{schema:?}: the insert ran");
+        let html = format!("<p>Pasted <img src=\"data:image/png;base64,{}\"></p>", pic(2));
+        cs[1].end_of(1);
+        assert!(cs[1].run("edit.paste", json!({"text": "Pasted ", "html": html, "privateClipboard": false})), "{schema:?}: the paste ran");
+        converge(&mut cs, "after the pictures").await;
+        let want = picture_bytes(&cs[0].s.doc);
+        assert_eq!(want.len(), 2, "{schema:?}: both pictures are in");
+        assert!(want.iter().all(|n| *n > 1_000_000), "{schema:?}: with their bytes: {want:?}");
+        assert_eq!(picture_bytes(&cs[1].s.doc), want, "{schema:?}: Bob has them");
+        assert!(cs.iter().all(|c| c.le.editable()), "{schema:?}: still editable");
+        let late = join("carol").await;
+        cs.push(late);
+        until(&mut cs, 30, "the late joiner Live", all_live).await;
+        converge(&mut cs, "with the late joiner").await;
+        assert_eq!(picture_bytes(&cs[2].s.doc), want, "{schema:?}: a late joiner gets them");
+    }
+}

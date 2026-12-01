@@ -19,6 +19,11 @@ pub(crate) struct MediaIndex {
     len: usize,
     /// The number after the last generated `image{n}` key, so taken names are probed once.
     next: usize,
+    /// While editing live (W12): names new media by its bytes, so every editor that adds the same
+    /// picture gives it the same key and no two editors give one key to different pictures. Set
+    /// by [`Document::set_media_keyer`]; kept when the index is rebuilt and when the document is
+    /// cloned.
+    keyer: Option<fn(&[u8], &str) -> String>,
 }
 
 impl MediaIndex {
@@ -856,11 +861,34 @@ impl Document {
         self.para_paths(StoryRef::Body).len()
     }
 
+    /// Name media added from now on with `keyer` (its bytes and extension to a key), or as
+    /// `image{n}` again with `None`. Live editing names new pictures by content (W12).
+    pub fn set_media_keyer(&mut self, keyer: Option<fn(&[u8], &str) -> String>) {
+        self.media_index.keyer = keyer;
+    }
+
+    /// Whether media added now is named by content ([`Document::set_media_keyer`]).
+    pub fn media_keyed_by_content(&self) -> bool {
+        self.media_index.keyer.is_some()
+    }
+
     /// Add a media item; returns its key (deduplicated by content).
     pub fn add_media(&mut self, bytes: Vec<u8>, ext: &str) -> String {
         let ix = &mut self.media_index;
         if ix.len != self.media.len() {
             ix.rebuild(&self.media);
+        }
+        // By content: the same bytes have the same key on every editor, even when the file holds
+        // them under a name of its own (that copy is not the shared one).
+        if let Some(keyer) = ix.keyer {
+            let key = keyer(&bytes, ext);
+            if !self.media.contains_key(&key) {
+                let bytes = Arc::new(bytes);
+                self.media.insert(key.clone(), bytes.clone());
+                ix.by_bytes.insert(bytes, key.clone());
+                ix.len = self.media.len();
+            }
+            return key;
         }
         if let Some(k) = ix.find(&self.media, &bytes) {
             return k;

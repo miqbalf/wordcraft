@@ -6,12 +6,13 @@
 ///
 /// A paste keeps to what the body shares on its own: while live, the engine maps a pasted list
 /// or paragraph style onto the document's own (by kind and number format, by name), pastes a
-/// table as one table (shared whole, the last writer wins it), and pastes pictures, fields,
-/// notes and comments as their text (`wordcraft_engine::cmd::paste::live_text`), and the window
+/// table as one table (shared whole, the last writer wins it), keeps body pictures (W12: their
+/// bytes ride in the paragraph, made smaller past 1.5 MB), and pastes fields, notes, comments
+/// and pictures in table cells as their text (`wordcraft_engine::cmd::paste::live_text`), and the window
 /// says what was left out ([`crate::PASTED_ITEMS`]). A cut is a copy and a delete.
 ///
-/// Left out, because what they change is not shared in phase 1: inline objects (pictures,
-/// shapes, fields, equations, bookmarks, note and comment marks), media, numbering definitions
+/// Left out, because what they change is not shared in phase 1: inline objects other than body
+/// pictures (shapes, fields, equations, bookmarks, note and comment marks), media, numbering definitions
 /// (bullets and numbering), notes, comments, tracked changes, headers and footers, character
 /// styles (they may add a style definition), the Clipboard pane's pastes, Paste Formatting, and
 /// any table edit.
@@ -106,6 +107,9 @@ pub const SHAREABLE: &[&str] = &[
     // Clipboard. Copy changes nothing, so it needs no entry.
     "edit.cut",
     "edit.paste",
+    // A picture (a screenshot pasted, Insert › Pictures): shared with its bytes in its
+    // paragraph (W12; at most 1.5 MB each and 6 MB a room, made smaller past that).
+    "insert.picture",
     "edit.pasteText",
     "edit.pasteMerge",
     "edit.pasteSpecial",

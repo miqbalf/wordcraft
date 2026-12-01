@@ -40,28 +40,59 @@ pub(crate) fn outside_body_change(a: &Document, b: &Document) -> Option<&'static
     a.changed_outside_body(b)
 }
 
-/// The inline objects of the body blocks not in `other`, in order.
-fn objects_off<'a>(doc: &'a Document, other: &Document) -> Vec<&'a InlineObject> {
+/// Whether `o` is a picture added since the file was opened (W12): live editing shares those,
+/// their bytes in the paragraph's [`map::MEDIA`] attribute. A copy of one of the file's pictures
+/// pasted while live is such a picture too (its media gets a content key of its own).
+fn live_picture(o: &InlineObject, file: &HashSet<String>) -> bool {
+    matches!(o, InlineObject::Image { media, .. } if !file.contains(media))
+}
+
+/// The inline objects of the body blocks not in `other`, in order, but for live pictures.
+fn objects_off<'a>(doc: &'a Document, other: &Document, file: &HashSet<String>) -> Vec<&'a InlineObject> {
     let there: HashSet<*const Block> = other.body.iter().map(Arc::as_ptr).collect();
-    doc.body.iter().filter(|b| !there.contains(&Arc::as_ptr(b))).filter_map(|b| b.as_para()).flat_map(|p| &p.objects).collect()
+    doc.body
+        .iter()
+        .filter(|b| !there.contains(&Arc::as_ptr(b)))
+        .filter_map(|b| b.as_para())
+        .flat_map(|p| &p.objects)
+        .filter(|o| !live_picture(o, file))
+        .collect()
+}
+
+/// What changed outside the body, but for media the file did not have (live pictures come and
+/// go with their paragraphs, Undo included).
+fn outside_body_but_live_media(before: &Document, after: &Document, file: &HashSet<String>) -> Option<&'static str> {
+    match outside_body_change(before, after) {
+        Some("media") => {
+            let file_only = |d: &Document| d.media.iter().filter(|(k, _)| file.contains(*k)).map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
+            if file_only(before) != file_only(after) {
+                return Some("media");
+            }
+            let mut same = after.clone();
+            same.media = before.media.clone();
+            outside_body_change(before, &same)
+        }
+        other => other,
+    }
 }
 
 /// Refuse an edit that changes what live editing does not share: anything outside the body, or
 /// the body's inline objects (moving them between paragraphs, as Enter and Delete do, is fine).
-pub(crate) fn check_shareable(before: &Document, after: &Document, command: &str) -> Result<(), MapError> {
+/// Pictures added since the file was opened are shared (W12), with their media.
+pub(crate) fn check_shareable(before: &Document, after: &Document, command: &str, file: &HashSet<String>) -> Result<(), MapError> {
     let objects_kept = match in_place(before, after) {
-        Some(changed) => changed.iter().all(|i| objects_at(before, *i) == objects_at(after, *i)),
-        None => objects_off(before, after) == objects_off(after, before),
+        Some(changed) => changed.iter().all(|i| objects_at(before, *i, file) == objects_at(after, *i, file)),
+        None => objects_off(before, after, file) == objects_off(after, before, file),
     };
-    let reason = if objects_kept { outside_body_change(before, after).map(Refusal::OutsideBody) } else { Some(Refusal::InlineObject) };
+    let reason = if objects_kept { outside_body_but_live_media(before, after, file).map(Refusal::OutsideBody) } else { Some(Refusal::InlineObject) };
     match reason {
         Some(reason) => Err(MapError::NotShareable { command: command.to_owned(), reason }),
         None => Ok(()),
     }
 }
 
-fn objects_at(d: &Document, i: usize) -> Option<&[InlineObject]> {
-    d.body.get(i).and_then(|b| b.as_para()).map(|p| p.objects.as_slice())
+fn objects_at<'a>(d: &'a Document, i: usize, file: &HashSet<String>) -> Option<Vec<&'a InlineObject>> {
+    d.body.get(i).and_then(|b| b.as_para()).map(|p| p.objects.iter().filter(|o| !live_picture(o, file)).collect())
 }
 
 /// The body indices of the paragraphs an edit changed in place, when that is all it did: the
@@ -97,7 +128,7 @@ impl LiveMap {
 
     /// [`LiveMap::local_updates`] once a space is known.
     pub(crate) fn diff(&mut self, live: &mut LiveDoc, before: &Document, after: &Document, command: &str) -> Result<LocalEdit, MapError> {
-        check_shareable(before, after, command)?;
+        check_shareable(before, after, command, &self.file_media)?;
         if same_body(before, after) {
             return Ok(LocalEdit::default());
         }
@@ -106,7 +137,7 @@ impl LiveMap {
             let mut ops = Ops::in_place(live);
             for p in changed.iter().filter_map(|i| after.body.get(*i)?.as_para()) {
                 if let Some(have) = ops.live.block(p.pid) {
-                    ops.reconcile(&have, &map::para_seed(p.pid, p));
+                    ops.reconcile(&have, &map::para_seed_with(p.pid, p, map::Pics { media: &after.media, file: &self.file_media }));
                 }
             }
             return Ok(ops.out);
@@ -119,7 +150,7 @@ impl LiveMap {
         self.remove_gone(&mut ops, &old, after, &want, &mut dirty);
         let mut want = self.fix_order(&mut ops, &old, after, want);
         let fresh = self.insert_new(&mut ops, &old, after, &mut want, &mut dirty);
-        Self::update_kept(&mut ops, &old, after, &want, &fresh, &dirty);
+        Self::update_kept(&mut ops, &old, after, &want, &fresh, &dirty, &self.file_media);
         self.tables = after.body.iter().zip(&want).filter(|(b, _)| b.as_table().is_some()).map(|(_, id)| *id).collect();
         Ok(ops.out)
     }
@@ -231,7 +262,11 @@ impl LiveMap {
                 ops.out.pids.push((*i, id));
                 let (from_text, from_runs, from_attrs) = match src {
                     Some(b) => (b.text, b.runs, b.attrs),
-                    None => (old.para(&was).map_or_else(|| p.text.clone(), |q| q.text.clone()), Vec::new(), map::para_attrs(p)),
+                    None => (
+                        old.para(&was).map_or_else(|| p.text.clone(), |q| q.text.clone()),
+                        Vec::new(),
+                        map::para_attrs_with(p, map::Pics { media: &after.media, file: &self.file_media }),
+                    ),
                 };
                 let parts = vec![Part { start: 0, to: id, to_text: p.text.clone() }];
                 self.moved.insert(was, Moved { from_text, from_runs, from_attrs, parts });
@@ -269,6 +304,15 @@ impl LiveMap {
                         ops.out.pids.push((j, head));
                         dirty.insert(head);
                     }
+                    // A split copies the paragraph's attributes into the new one, a live
+                    // picture's bytes too (W12): a new paragraph after one that holds them is
+                    // added as its own block instead, and the bytes stay where they are.
+                    None if ops.live.block(p).is_some_and(|b| b.attrs.contains_key(map::MEDIA)) && !moves_text => {
+                        let at = ops.at(p).map_or(0, |j| j + 1);
+                        ops.insert(at, &map::block_seed_with(id, block, map::Pics { media: &after.media, file: &self.file_media }));
+                        fresh.insert(id);
+                        continue;
+                    }
                     None => {
                         ops.split(p, k, id);
                         dirty.insert(p);
@@ -278,7 +322,7 @@ impl LiveMap {
                 continue;
             }
             let at = prev.and_then(|(_, p)| ops.at(p)).map_or(0, |j| j + 1);
-            ops.insert(at, &map::block_seed(id, block));
+            ops.insert(at, &map::block_seed_with(id, block, map::Pics { media: &after.media, file: &self.file_media }));
             fresh.insert(id);
         }
         fresh
@@ -295,10 +339,15 @@ impl LiveMap {
             return None;
         }
         let head = self.mint(ops.live, taken);
+        // Live pictures' bytes (W12) are not copied into both parts: each part gets those of
+        // its own pictures when it is brought to its content (`update_kept`), so they are sent
+        // once.
+        let mut attrs = src.attrs.clone();
+        attrs.remove(map::MEDIA);
         let part = |id: u64, from: usize, to: usize| SeedBlock {
             id,
             text: src.text.chars().skip(from).take(to - from).collect(),
-            attrs: src.attrs.clone(),
+            attrs: attrs.clone(),
             runs: diff::slice_runs(&src.runs, from, to),
         };
         let (h, t) = (part(head, 0, k), part(tail, k, n));
@@ -330,7 +379,15 @@ impl LiveMap {
 
     /// Bring every kept block that changed to its content in `after`. A block still the same
     /// `Arc` as in `before` is skipped without looking inside it.
-    fn update_kept(ops: &mut Ops, old: &Ids, after: &Document, want: &[u64], fresh: &HashSet<u64>, dirty: &HashSet<u64>) {
+    fn update_kept(
+        ops: &mut Ops,
+        old: &Ids,
+        after: &Document,
+        want: &[u64],
+        fresh: &HashSet<u64>,
+        dirty: &HashSet<u64>,
+        file_media: &HashSet<String>,
+    ) {
         for (b, id) in after.body.iter().zip(want) {
             if fresh.contains(id) {
                 continue;
@@ -346,7 +403,7 @@ impl LiveMap {
             match &**b {
                 Block::Para(p) => {
                     if let Some(have) = ops.live.block(*id) {
-                        ops.reconcile(&have, &map::para_seed(*id, p));
+                        ops.reconcile(&have, &map::para_seed_with(*id, p, map::Pics { media: &after.media, file: file_media }));
                     }
                 }
                 Block::Table(_) => {

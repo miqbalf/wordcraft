@@ -1548,8 +1548,16 @@ impl Document {
     /// Insert a fragment at `pos`; returns the position after the pasted content.
     pub fn insert_fragment(&mut self, pos: &Pos, frag: &Fragment) -> Result<Pos> {
         let mut media_remap = BTreeMap::new();
+        let by_content = self.media_keyed_by_content();
         for (k, v) in &frag.media {
-            if let Some(existing) = self.media.get(k) {
+            if by_content {
+                // Live (W12): every pasted picture is named by its bytes, as each editor names it.
+                let ext = k.rsplit_once('.').map_or("png", |(_, ext)| ext);
+                let new_key = self.add_media((**v).clone(), ext);
+                if new_key != *k {
+                    media_remap.insert(k.clone(), new_key);
+                }
+            } else if let Some(existing) = self.media.get(k) {
                 if existing.as_slice() != v.as_slice() {
                     let ext = k.rsplit_once('.').map_or("png", |(_, ext)| ext);
                     let new_key = self.add_media((**v).clone(), ext);

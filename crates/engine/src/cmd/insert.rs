@@ -11,6 +11,7 @@ use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 mod header_footer;
 mod items;
 mod links;
+pub mod live_pictures;
 mod objects;
 
 pub(crate) use header_footer::saved_copy;

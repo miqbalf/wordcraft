@@ -185,30 +185,29 @@ fn copy_with_objects() -> wordcraft_doc::edit::Fragment {
     f
 }
 
-/// The picture comes in as nothing, with a notice; the table comes in as a table (owner D3: one
-/// shared block, the last writer wins it whole).
+/// The picture comes in with its bytes (W12), and the table as a table (owner D3: one shared
+/// block, the last writer wins it whole); nothing to tell.
 #[test]
-fn pasting_a_picture_and_a_table_brings_the_table_and_says_the_picture_was_left_out() {
+fn pasting_a_picture_and_a_table_brings_both() {
     let (relay, mut a, mut b) = two(&["Hello", "World"]);
     a.s.clipboard = Some(copy_with_objects());
     a.end_of(0);
     assert!(a.run("edit.paste", json!({})), "the paste ran");
-    let said = a.le.take_notices();
-    assert_eq!(said, ["Pasted as text: pictures can't be shared while others are editing."], "one notice, for the picture only");
+    assert!(a.le.take_notices().is_empty(), "nothing was left out");
     settle(&relay, &mut [&mut a, &mut b]);
-    assert_eq!(objects(&b.s.doc), 0, "no picture reached Bob");
+    assert_eq!(objects(&b.s.doc), 1, "the picture reached Bob");
     assert_eq!(tables(&b.s.doc), 1, "the table did");
     let all = texts(&b.s.doc).join("\n");
     assert!(all.contains("HelloBefore"), "the text around them did: {all:?}");
     assert_eq!(cell_texts(&b.s.doc), ["Cell", ""], "with its text in its cells");
-    assert!(!all.contains(wordcraft_doc::para::OBJ), "{all:?}");
-    assert_eq!(a.s.doc.media.len(), b.s.doc.media.len(), "no picture data came in");
+    assert_eq!(a.s.doc.media, b.s.doc.media, "the picture's data came with it");
     assert_converged(&a, &b, "after a paste with a table");
     // Undo takes the whole paste back, on both.
     assert!(a.run("edit.undo", json!({})));
     settle(&relay, &mut [&mut a, &mut b]);
     assert_eq!(texts(&b.s.doc), ["Hello", "World"]);
     assert_eq!(tables(&b.s.doc), 0);
+    assert_eq!(objects(&b.s.doc), 0);
     assert_converged(&a, &b, "after undoing a paste with a table");
 }
 
@@ -388,24 +387,20 @@ fn copy_of_a_picture() -> Fragment {
     s.clipboard.clone().unwrap()
 }
 
-/// A picture alone leaves nothing to paste: nothing is applied, and the notice says why
-/// (review I2).
+/// A picture alone pastes, at a caret and over a selection (W12; before, nothing was pasted,
+/// review I2).
 #[test]
-fn a_picture_alone_pastes_nothing_and_says_so() {
+fn a_picture_alone_is_pasted_and_shared() {
     let (relay, mut a, mut b) = two(&["Hello", "World"]);
     a.s.clipboard = Some(copy_of_a_picture());
-    let before = a.s.doc.clone();
-    // At a caret, and over a selection, which stays.
-    for sel in [((0, 5), (0, 5)), ((0, 1), (1, 2))] {
+    // The second over a selection that does not hold the first.
+    for (n, sel) in [((0, 5), (0, 5)), ((1, 1), (1, 3))].into_iter().enumerate() {
         select(&mut a, sel.0, sel.1);
-        let kept = a.s.sel.clone();
         assert!(a.run("edit.paste", json!({})));
-        assert_eq!(a.le.take_notices(), ["Nothing was pasted: pictures can't be shared while others are editing."]);
-        assert!(before.same_content(&a.s.doc), "nothing applied: {:?}", texts(&a.s.doc));
-        assert_eq!(a.s.sel, kept, "the selection stays");
+        assert!(a.le.take_notices().is_empty(), "nothing to tell");
+        settle(&relay, &mut [&mut a, &mut b]);
+        assert_eq!(objects(&b.s.doc), n + 1, "Bob has the picture");
     }
-    settle(&relay, &mut [&mut a, &mut b]);
-    assert_eq!(texts(&b.s.doc), ["Hello", "World"]);
     assert_converged(&a, &b, "after a paste of a picture alone");
 }
 
@@ -681,16 +676,18 @@ fn a_paste_brings_no_tracked_changes() {
     assert_converged(&a, &b, "after a paste with tracked marks");
 }
 
-/// A paragraph that held only a picture leaves no empty paragraph behind (review N3).
+/// A paragraph that held only a picture comes in as that picture's paragraph (W12; before,
+/// it left no empty paragraph behind, review N3).
 #[test]
-fn a_picture_only_paragraph_leaves_no_empty_paragraph() {
+fn a_picture_only_paragraph_comes_in_with_its_picture() {
     let (relay, mut a, mut b) = two(&["Hello", "World"]);
     let html = format!("<p>Before</p><p><img src=\"data:image/png;base64,{PIXEL}\"></p><p>After</p>");
     a.end_of(1);
     assert!(a.run("edit.paste", json!({"text": "Before\n\nAfter", "html": html})));
-    assert_eq!(a.le.take_notices(), ["Pasted as text: pictures can't be shared while others are editing."]);
+    assert!(a.le.take_notices().is_empty());
     settle(&relay, &mut [&mut a, &mut b]);
-    assert_eq!(texts(&b.s.doc), ["Hello", "WorldBefore", "After"]);
+    assert_eq!(texts(&b.s.doc), ["Hello", "WorldBefore", &wordcraft_doc::para::OBJ.to_string(), "After"]);
+    assert_eq!(objects(&b.s.doc), 1);
     assert_converged(&a, &b, "after pasting around a picture");
 }
 
@@ -802,15 +799,14 @@ fn paste_merge_and_paste_special_run_live() {
         assert!(texts(&b.s.doc).join("\n").contains(want), "{fmt}: {:?}", texts(&b.s.doc));
         assert_converged(&a, &b, fmt);
     }
-    // A picture is not offered, and pasting one as a picture pastes nothing, saying so.
-    let before = a.s.doc.clone();
+    // A picture is offered (W12), and pasting one as a picture shares it.
     let offered = a.le.run(&mut a.s, "edit.pasteSpecial", &json!({"picture": PIXEL, "text": "x"})).unwrap();
     let ids: Vec<String> = offered["formats"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap().to_owned()).collect();
-    assert!(!ids.contains(&"picture".to_owned()), "{ids:?}");
+    assert!(ids.contains(&"picture".to_owned()), "{ids:?}");
     assert!(a.run("edit.pasteSpecial", json!({"as": "picture", "picture": PIXEL})));
-    assert_eq!(a.le.take_notices(), ["Nothing was pasted: pictures can't be shared while others are editing."]);
-    assert!(before.same_content(&a.s.doc));
+    assert!(a.le.take_notices().is_empty());
     settle(&relay, &mut [&mut a, &mut b]);
+    assert_eq!(objects(&b.s.doc), 1, "Bob has the picture");
     assert_converged(&a, &b, "after Paste Special");
 }
 

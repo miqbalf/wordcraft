@@ -25,6 +25,8 @@ log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# Content keys of pictures added while live (W12).
+sha2 = { workspace = true }
 # The desktop join's relay link runs on a runtime of its own (feature `native-hub`); already in
 # the build through craft-collab's native hub.
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"], optional = true }
