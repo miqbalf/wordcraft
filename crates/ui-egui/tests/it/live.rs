@@ -1184,28 +1184,26 @@ fn a_formatted_paste_is_shared_with_its_formatting_and_its_options() {
     assert_eq!(bob.text(), before, "and one more undo took the whole paste back");
 }
 
-/// CP-W12: a pasted picture can't be shared while live: the paste says so instead of failing
-/// silently, and nothing reaches the room.
+/// CP-W12: a picture pasted while live (a screenshot, or HTML with a picture) is shared: the other
+/// editor gets the picture with its bytes, and the caption text arrives too.
 #[test]
-fn a_pasted_picture_while_live_says_it_cant_be_shared() {
+fn a_pasted_picture_while_live_reaches_the_other_editor() {
     let relay = MemRelay::new();
     let mut bob = Bob::join(&relay);
     let (mut h, _hub) = alice(&relay, Access::Edit, true);
     settle(&relay, &mut h, &mut bob);
-    let before = bob.text();
+    assert!(bob.s.doc.media.is_empty());
     let png = wordcraft_ui_egui::paste_picture::png_from_rgba(2, 2, vec![255; 16]).unwrap();
     // A browser screenshot paste reaches the app as `insert.picture` (`WordApp::drain_pasted`).
     let r = h.state_mut().run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png)}));
-    assert!(r.is_err(), "{r:?}");
+    assert!(r.is_ok(), "{r:?}");
     settle(&relay, &mut h, &mut bob);
-    let status = h.state().status_msg.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
-    assert!(status.contains("Images can't be added while others are editing"), "{status:?}");
-    assert_eq!(bob.text(), before);
-    // HTML with a picture and text pastes its text and names what was left out.
+    assert_eq!(bob.s.doc.media.len(), 1, "Bob has the pasted picture");
+    assert!(bob.s.doc.media.values().all(|m| !m.is_empty()), "with its bytes");
+    // HTML with a picture and text pastes both.
     let html = format!("<p>caption <img src=\"data:image/png;base64,{}\"></p>", wordcraft_engine::cmd::insert::base64_encode(&png));
     h.state_mut().run("edit.paste", json!({"text": "caption", "html": html})).unwrap();
     settle(&relay, &mut h, &mut bob);
     assert!(bob.text().contains("caption"), "{:?}", bob.text());
-    let status = h.state().status_msg.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
-    assert!(status.contains("pictures"), "{status:?}");
+    assert!(!bob.s.doc.media.is_empty(), "the pasted HTML's picture is there too");
 }
