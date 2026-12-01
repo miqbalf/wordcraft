@@ -17,6 +17,7 @@ use wordcraft_live::{
 use super::{Rng, plain, random_off, texts};
 
 mod paste;
+mod picture;
 
 const ROOM: &str = "doc:inst:42";
 
