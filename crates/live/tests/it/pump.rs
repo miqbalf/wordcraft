@@ -62,6 +62,9 @@ struct Relay {
     lost_history: bool,
     /// The largest edit the relay carries, told on each join (`Joined.text_cap`).
     text_cap: Option<u64>,
+    /// How many of the next edits the relay refuses for now (its bus did not answer: the
+    /// `retry` code), so the client sends them again after its backoff.
+    refuse_retry: usize,
 }
 
 type Shared = Rc<RefCell<Relay>>;
@@ -78,6 +81,7 @@ fn relay(rng: Option<u64>) -> Shared {
         one_per_poll: false,
         lost_history: false,
         text_cap: None,
+        refuse_retry: 0,
     }))
 }
 
@@ -219,6 +223,17 @@ impl Relay {
                 };
                 if let Some(detail) = refusal {
                     self.conns[at].inbox.push_back(ServerMsg::Error { doc: ROOM.into(), detail: detail.into(), local: Some(local), code: None });
+                    return;
+                }
+                if self.refuse_retry > 0 && !is_snap(&params) {
+                    self.refuse_retry -= 1;
+                    let retry = Some(craft_collab::RETRY.into());
+                    self.conns[at].inbox.push_back(ServerMsg::Error {
+                        doc: ROOM.into(),
+                        detail: "the relay's bus did not answer".into(),
+                        local: Some(local),
+                        code: retry,
+                    });
                     return;
                 }
                 self.seq += 1;

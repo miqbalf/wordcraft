@@ -72,3 +72,44 @@ fn a_refused_replace_says_why_and_clears_the_status_line() {
     settle(&relay, &mut [&mut a, &mut b]);
     assert_same(&a, &b, "nothing was shared");
 }
+
+/// The resend hole (collab-craft 12300bd, the hotfix/resend-hole release). Alice types three
+/// words, each after the one before. The relay refuses the first for now, orders the second
+/// alone, and refuses the third for now. The retry sends the first and third again: merged into
+/// one update, they had a hole where the second sits, and every other editor held the second
+/// (it waits on the first) and the merge (it waits on the second) for good. Sent apart, every
+/// editor, and one that joins later, shows all three.
+#[test]
+fn a_retry_across_a_hole_in_own_clocks_reaches_every_editor() {
+    let relay = relay(None);
+    let bytes = file(&["Hello"]);
+    let mut a = Ed::open(&relay, "alice", Access::Edit, &bytes);
+    let mut b = Ed::open(&relay, "bob", Access::Edit, &bytes);
+    let mut c = Ed::open(&relay, "carol", Access::Edit, &bytes);
+    settle(&relay, &mut [&mut a, &mut b, &mut c]);
+    for (k, word) in [" one", " two", " three"].into_iter().enumerate() {
+        if k != 1 {
+            relay.borrow_mut().refuse_retry = 1;
+        }
+        a.end_of(0);
+        assert!(a.run("text.insert", json!({"text": word})));
+        a.pump();
+    }
+    assert_eq!(relay.borrow().refuse_retry, 0, "the first and third were refused for now");
+    let want = ["Hello one two three"];
+    // A refused submit goes again on wall time (collab-craft `RETRY_FIRST`, 250 ms).
+    for _ in 0..40 {
+        settle(&relay, &mut [&mut a, &mut b, &mut c]);
+        if a.le.core().live().unconfirmed_edits() == 0 && texts(&b.s.doc) == want && texts(&c.s.doc) == want {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(a.le.core().live().unconfirmed_edits(), 0, "Alice still owes edits");
+    assert_eq!(texts(&a.s.doc), want);
+    assert_same(&a, &b, "bob after a retry across a hole");
+    assert_same(&a, &c, "carol after a retry across a hole");
+    let mut d = Ed::open(&relay, "dave", Access::Edit, &bytes);
+    settle(&relay, &mut [&mut a, &mut b, &mut c, &mut d]);
+    assert_same(&a, &d, "a later joiner after a retry across a hole");
+}
