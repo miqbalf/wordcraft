@@ -227,17 +227,16 @@ fn language_of_the_selection_is_shared() {
 /// What these commands can also reach outside the body is still refused, put back and not sent.
 #[test]
 fn their_document_wide_options_are_still_refused() {
-    for (id, params, part) in [("para.tabs", json!({"default": 50.0}), "settings")] {
-        let mut a = Peer::join(&fruit(), 1);
-        a.caret(0, 0);
-        let kept = a.s.doc.clone();
-        a.s.run(id, &params).unwrap();
-        let (before, after, command) = a.edits.lock().unwrap().pop().unwrap();
-        let r = a.map.local_updates(&mut a.live, &before, &after, &command);
-        assert!(matches!(&r, Err(MapError::NotShareable { reason: Refusal::OutsideBody(p), .. }) if *p == part), "{id}: {r:?}");
-        a.s.apply_remote(|d| *d = before.clone()).unwrap();
-        assert!(a.s.doc.same_content(&kept), "{id}: put back");
-    }
+    let (id, params) = ("para.tabs", json!({"default": 50.0}));
+    let mut a = Peer::join(&fruit(), 1);
+    a.caret(0, 0);
+    let kept = a.s.doc.clone();
+    a.s.run(id, &params).unwrap();
+    let (before, after, command) = a.edits.lock().unwrap().pop().unwrap();
+    let r = a.map.local_updates(&mut a.live, &before, &after, &command);
+    assert!(matches!(&r, Err(MapError::NotShareable { reason: Refusal::OutsideBody(p), .. }) if *p == "settings"), "{id}: {r:?}");
+    a.s.apply_remote(|d| *d = before.clone()).unwrap();
+    assert!(a.s.doc.same_content(&kept), "{id}: put back");
 }
 
 /// Language's "Set As Default" while live sets the selection's language only: the document's
