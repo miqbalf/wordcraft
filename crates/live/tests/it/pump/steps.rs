@@ -3,11 +3,12 @@
 //! [`MemBlobs`] (lanes R1-R3), the body through the fake relay.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use wordcraft_doc::Document;
-use wordcraft_live::extras::{self, MemBlobs};
+use wordcraft_live::extras::{self, BlobRef, BlobStore, MemBlobs};
 use wordcraft_live::step::{ExtrasReplica, MemExtras, MemStepRoom};
-use wordcraft_live::{Class, StepFailure};
+use wordcraft_live::{Class, LockAnswer, StepFailure, StepLock, is_pending};
 
 use super::*;
 
@@ -27,12 +28,66 @@ impl Room {
 
     /// An editor with steps on.
     fn open(&self, uid: &str) -> Ed {
+        self.open_with(uid, Arc::new(self.blobs.clone()))
+    }
+
+    /// An editor with steps on, reading and writing blobs through `blobs`.
+    fn open_with(&self, uid: &str, blobs: Arc<dyn BlobStore + Send + Sync>) -> Ed {
         let mut e = Ed::open(&self.relay, uid, Access::Edit, &self.bytes);
-        e.le.attach_steps(Box::new(self.steps.join(uid)), Box::new(MemExtras::default()), Arc::new(self.blobs.clone()));
+        e.le.attach_steps(Box::new(self.steps.join(uid)), Box::new(MemExtras::default()), blobs);
         e.le.set_steps_available(true);
         e.le.set_verify_every(0);
         e
     }
+}
+
+/// The room's blob store as one editor reaches it: its reads can lag (not there yet) or come
+/// back wrong, and its uploads can fail.
+#[derive(Clone, Default)]
+struct Flaky {
+    inner: MemBlobs,
+    hidden: Arc<AtomicBool>,
+    corrupt: Arc<AtomicBool>,
+    refuse_puts: Arc<AtomicBool>,
+}
+
+impl BlobStore for Flaky {
+    fn put(&self, bytes: &Arc<Vec<u8>>, mime: &str) -> Result<BlobRef, String> {
+        if self.refuse_puts.load(Ordering::SeqCst) {
+            return Err("the store is unreachable".into());
+        }
+        self.inner.put(bytes, mime)
+    }
+    fn get(&self, blob: &BlobRef) -> Option<Arc<Vec<u8>>> {
+        if self.hidden.load(Ordering::SeqCst) {
+            return None;
+        }
+        if self.corrupt.load(Ordering::SeqCst) {
+            return Some(Arc::new(vec![0; blob.len as usize]));
+        }
+        self.inner.get(blob)
+    }
+}
+
+/// A small picture shared in paragraph 0, then selected, and a large picture's base64 to change
+/// it to (a step whose bytes go through the blob store).
+fn with_picture_selected(a: &mut Ed) -> (Vec<u8>, String) {
+    a.end_of(0);
+    assert!(a.run("insert.picture", json!({"data": PIXEL})));
+    a.pump();
+    let at = a.s.doc.body[0].as_para().unwrap().text.find('\u{FFFC}').unwrap();
+    a.s.sel = Selection { anchor: Pos::body(0, at), focus: Pos::body(0, at + '\u{FFFC}'.len_utf8()) };
+    let mut big = wordcraft_engine::cmd::insert::base64_decode(PIXEL).unwrap();
+    big.resize(300 * 1024, 0);
+    let big64 = wordcraft_engine::cmd::insert::base64_encode(&big);
+    (big, big64)
+}
+
+/// The document outside the body and in it are what they were.
+fn assert_unchanged(e: &Ed, before: &Document, what: &str) {
+    assert_eq!(e.s.doc.changed_outside_body(before), None, "{what}: outside the body");
+    assert_eq!(texts(&e.s.doc), texts(before), "{what}: the body");
+    assert!(e.s.doc.same_content(before), "{what}: the content");
 }
 
 /// Every editor shows the same document, body and everything outside it, and so does the file
@@ -149,17 +204,20 @@ fn two_holders_in_one_pump_both_land_in_one_order() {
     settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
     // Bob's grant is held while Alice asks (as if both asked in one pump): Alice waits.
     let mut held = room.steps.join("holder");
-    let token = wordcraft_live::StepLock::request(&mut held, "layout", false).unwrap();
+    held.request("layout", false);
+    let Some(LockAnswer::Granted { token }) = held.poll() else { panic!("granted") };
     a.caret(0, 0);
     let r = a.le.run(&mut a.s, "layout.margins", &json!({"top": 10, "bottom": 10, "left": 10, "right": 10})).unwrap();
-    assert_eq!(r["step"], "waiting", "Alice waits for the step that runs");
+    assert!(is_pending(&r), "Alice waits for the step that runs: {r}");
     assert_eq!(a.le.step_waiting(), Some("layout.margins"));
-    wordcraft_live::StepLock::release(&mut held, token);
+    held.release(token);
     b.caret(1, 0);
     assert!(b.run("layout.margins", json!({"top": 30, "bottom": 30, "left": 30, "right": 30})), "Bob's step runs");
     // Alice's runs at her next pump, after Bob's: hers is the last word.
     settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
     assert_eq!(a.le.step_waiting(), None, "Alice's step ran");
+    let ran = a.le.take_step_ran();
+    assert!(ran.len() == 1 && ran[0].command == "layout.margins" && ran[0].result.is_ok(), "its result comes later: {ran:?}");
     assert_eq!(b.s.doc.last_section.margin_top, 10.0, "Alice's margins, set last, everywhere");
     assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "two holders");
 }
@@ -251,11 +309,8 @@ fn undo_of_a_step_overwritten_since_is_refused() {
     let _ = a.le.take_notices();
     assert!(!a.run("edit.undo", json!({})), "the Undo is refused");
     assert_eq!(a.le.take_step_failures(), vec![StepFailure::UndoConflict { kind: "layout" }]);
-    let notices = a.le.take_notices();
-    assert!(
-        notices.iter().any(|n| n == "This Undo would change the page layout, which someone else has changed since. It wasn't undone."),
-        "{notices:?}"
-    );
+    // G-7: the failure is the one report; the window renders and translates it.
+    assert_eq!(a.le.take_notices(), Vec::<String>::new(), "no notice of its own");
     assert!(b.run("edit.undo", json!({})), "Bob's Undo of his typing");
     settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
     assert_eq!(texts(&a.s.doc), ["One", "Two"]);
@@ -293,30 +348,100 @@ fn pictures_go_once_large_ones_through_the_blob_store() {
     assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "pictures");
 }
 
-/// W1-3, design 12: a step over the room's cap is never refused for its size: its `extras` go
-/// in parts under one grant, and every editor still ends up the same.
+/// Review G-2: with `steps_multipart` off (until R2 has staging), a step over the room's cap
+/// is refused as too large, and nothing of it is anywhere.
 #[test]
-fn a_step_over_the_cap_goes_in_parts() {
+fn a_step_over_the_cap_is_too_large_while_multipart_is_off() {
     let room = Room::new(&["One", "Two"], 1024);
     let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
     settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
     a.caret(0, 0);
+    let before = a.s.doc.clone();
     // Every style at once: more than 1 KiB of values.
+    assert!(!a.run("design.scaleFontSizes", json!({"percent": 10})));
+    assert_eq!(a.le.take_step_failures(), vec![StepFailure::TooLarge]);
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    assert_unchanged(&a, &before, "the holder");
+    assert_unchanged(&b, &before, "the other editor");
+    assert_eq!((room.steps.ops(), room.steps.held()), (0, false));
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "a step too large");
+}
+
+/// Review G-2: with `steps_multipart` on, a step over the cap goes as staged parts under one
+/// grant and one commit; the room applies nothing before the commit, so no reader (the saver's
+/// checkpoint) can see part of it.
+#[test]
+fn a_step_over_the_cap_goes_in_staged_parts_and_one_commit() {
+    let room = Room::new(&["One", "Two"], 1024);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    a.le.set_steps_multipart(true);
+    a.caret(0, 0);
+    let ordered = room.steps.updates().len();
     assert!(a.run("design.scaleFontSizes", json!({"percent": 10})));
     settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
     assert!(a.le.take_step_failures().is_empty(), "not refused");
     let (parts, largest) = room.steps.parts();
-    assert!(
-        parts + room.steps.states() > 1 && largest <= 1024,
-        "in parts under the cap ({parts} parts, largest {largest}, {} states)",
-        room.steps.states()
-    );
+    assert!(parts > 1 && largest <= 1024, "in parts under the cap ({parts} parts, largest {largest})");
+    assert_eq!(room.steps.ops(), 1, "one commit");
+    assert!(room.steps.seen_at_parts().iter().all(|n| *n == ordered), "nothing of it is in the room before the commit");
+    assert_eq!(room.steps.discarded(), 0);
     assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "a step in parts");
 }
 
-/// Design 12: a single value larger than the cap makes the step a new room state, not a refusal.
+/// Review G-2: part 2 of a staged step fails: the room discards part 1, the holder puts
+/// everything back, and the saver's file never has half the step.
 #[test]
-fn a_value_no_part_holds_makes_a_new_room_state() {
+fn a_staged_step_whose_second_part_fails_leaves_nothing() {
+    let room = Room::new(&["One", "Two"], 1024);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    a.le.set_steps_multipart(true);
+    a.caret(0, 0);
+    let before = a.s.doc.clone();
+    // The calls from now: the request, part 1, part 2.
+    room.steps.fail_call(3, StepFailure::Timeout);
+    assert!(!a.run("design.scaleFontSizes", json!({"percent": 10})));
+    assert_eq!(a.le.take_step_failures(), vec![StepFailure::Timeout]);
+    assert!(room.steps.discarded() >= 1, "the staged part was discarded");
+    assert_eq!((room.steps.ops(), room.steps.updates().len(), room.steps.held()), (0, 0, false));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    assert_unchanged(&a, &before, "the holder");
+    assert_unchanged(&b, &before, "the other editor");
+    let state = saver.le.checkpoint().unwrap();
+    let file = saver.le.document_from_checkpoint(&state).unwrap();
+    assert_eq!(file.changed_outside_body(&before), None, "the saver's file has none of the step");
+    assert_eq!(texts(&file), texts(&before));
+}
+
+/// Review G-2: the holder's link drops between two parts: the grant ends, the room discards
+/// what was staged, and the saver, checkpointing after, has none of it.
+#[test]
+fn a_holder_that_drops_between_parts_leaves_nothing() {
+    let room = Room::new(&["One", "Two"], 1024);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    a.le.set_steps_multipart(true);
+    a.caret(0, 0);
+    let before = a.s.doc.clone();
+    room.steps.drop_after_parts(1);
+    assert!(!a.run("design.scaleFontSizes", json!({"percent": 10})));
+    assert_eq!(a.le.take_step_failures(), vec![StepFailure::LinkLost]);
+    assert_eq!((room.steps.discarded(), room.steps.ops(), room.steps.held()), (1, 0, false));
+    // A checkpoint between the parts: the room's ordered updates did not move.
+    assert_eq!(room.steps.seen_at_parts(), vec![0]);
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    let state = saver.le.checkpoint().unwrap();
+    let file = saver.le.document_from_checkpoint(&state).unwrap();
+    assert_eq!(file.changed_outside_body(&before), None, "the saver's file has none of the step");
+    assert_unchanged(&a, &before, "the holder");
+    assert_unchanged(&b, &before, "the other editor");
+}
+
+/// Design 12, review G-2: a single value no part can hold goes to the blob store whole, and the
+/// step still goes as one op.
+#[test]
+fn a_value_no_part_holds_goes_to_the_blob_store() {
     let room = Room::new(&["One", "Two"], 2 * 1024);
     let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
     settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
@@ -325,8 +450,192 @@ fn a_value_no_part_holds_makes_a_new_room_state() {
     assert!(a.run("file.properties", json!({"title": long})));
     settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
     assert!(a.le.take_step_failures().is_empty(), "not refused");
-    assert_eq!(room.steps.states(), 1, "sent as a new room state");
+    assert_eq!((room.steps.ops(), room.blobs.len()), (1, 1), "one op, the value in the store");
+    assert!(room.steps.parts().1 <= 2 * 1024);
     assert_eq!(b.s.doc.core.title, a.s.doc.core.title);
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "a value in the store");
+}
+
+/// Review G-1: the room does not take the step's op (the second call fails: the request, then
+/// the submit). Nothing of it goes out, the holder's document, replica and values are put back,
+/// and the failure is the only report. The same step then goes through.
+#[test]
+fn a_step_the_room_does_not_take_is_put_back_whole() {
+    let room = Room::new(&["One", "Two"], wordcraft_live::step::MAX_STEP_BYTES);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    a.caret(1, 0);
+    let before = a.s.doc.clone();
+    let _ = a.le.take_notices();
+    room.steps.fail_call(2, StepFailure::LockLost);
+    // Bullets: body attributes and the list definitions outside the body, in one step.
+    assert!(!a.run("para.bullets", json!({})));
+    assert_eq!(a.le.take_step_failures(), vec![StepFailure::LockLost]);
+    assert_eq!(a.le.take_notices(), Vec::<String>::new(), "no notice of its own (G-7)");
+    assert_eq!((room.steps.ops(), room.steps.updates().len(), room.steps.held()), (0, 0, false));
+    assert_unchanged(&a, &before, "the holder");
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    assert_unchanged(&b, &before, "the other editor");
+    assert_eq!(a.le.drift(&a.s), None, "the holder's window is its replica");
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after the refused op");
+    // Typing goes on, and the step works the second time.
+    typing(&mut a, 0, " typed");
+    a.caret(1, 0);
+    assert!(a.run("para.bullets", json!({})));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty());
+    assert!(b.s.doc.numbering.nums.len() > before.numbering.nums.len(), "the list reached Bob");
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after the second try");
+}
+
+/// Review G-1: the same for Undo of a step: its op is not taken, so neither its values nor its
+/// body's undo go out, and it can be undone later.
+#[test]
+fn an_undo_of_a_step_the_room_does_not_take_changes_nothing() {
+    let room = Room::new(&["One", "Two"], wordcraft_live::step::MAX_STEP_BYTES);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    a.caret(1, 0);
+    assert!(a.run("para.bullets", json!({})));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    let stepped = a.s.doc.clone();
+    room.steps.fail_call(2, StepFailure::Timeout);
+    assert_eq!(a.le.class("edit.undo"), Class::Step);
+    assert!(!a.run("edit.undo", json!({})));
+    assert_eq!(a.le.take_step_failures(), vec![StepFailure::Timeout]);
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    assert_unchanged(&a, &stepped, "the holder");
+    assert_unchanged(&b, &stepped, "the other editor");
+    assert_eq!(a.le.class("edit.undo"), Class::Step, "still to undo");
+    assert!(a.run("edit.undo", json!({})));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty());
+    assert_eq!(texts(&b.s.doc), ["One", "Two"]);
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after the Undo");
+}
+
+/// Review G-5: the driver is a state machine over pumps: `run` asks and returns the shared
+/// "not run yet" result; the command runs at the pump the room has drained, and its result
+/// comes then.
+#[test]
+fn a_step_runs_at_the_pump_the_room_has_drained() {
+    let room = Room::new(&["One", "Two"], wordcraft_live::step::MAX_STEP_BYTES);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    room.steps.set_drain_polls(3);
+    a.caret(0, 0);
+    let r = a.le.run(&mut a.s, "layout.orientation", &json!({"value": "landscape"})).unwrap();
+    assert!(is_pending(&r), "{r}");
+    assert!(!a.s.doc.last_section.landscape, "not run yet");
+    assert_eq!(a.le.step_waiting(), Some("layout.orientation"));
+    assert!(room.steps.held(), "granted, draining");
+    let mut pumps = 0;
+    while a.le.step_waiting().is_some() {
+        a.pump();
+        pumps += 1;
+        assert!(pumps < 10);
+    }
+    assert!(pumps >= 2, "it ran at a later pump ({pumps})");
+    assert!(a.s.doc.last_section.landscape);
+    let ran = a.le.take_step_ran();
+    assert!(ran.len() == 1 && ran[0].command == "layout.orientation" && ran[0].result.is_ok(), "{ran:?}");
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    assert!(!room.steps.held(), "the grant went back once ordered");
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after a drained step");
+}
+
+/// Review G-6: a step that waits for another editor's gives up after 10 s on the link's clock,
+/// whatever the pump rate; one dropped because steps went off says so.
+#[test]
+fn a_waiting_step_gives_up_on_the_clock_and_says_why_it_was_dropped() {
+    let room = Room::new(&["One"], wordcraft_live::step::MAX_STEP_BYTES);
+    let mut a = room.open("alice");
+    settle(&room.relay, &mut [&mut a]);
+    let now = Arc::new(AtomicU64::new(1_000));
+    let clock = now.clone();
+    a.le.set_clock(Box::new(move || clock.load(Ordering::SeqCst) as f64));
+    let mut held = room.steps.join("holder");
+    held.request("layout", false);
+    let Some(LockAnswer::Granted { token }) = held.poll() else { panic!("granted") };
+    a.caret(0, 0);
+    assert!(is_pending(&a.le.run(&mut a.s, "layout.orientation", &json!({"value": "landscape"})).unwrap()));
+    for _ in 0..50 {
+        a.pump();
+    }
+    now.store(10_500, Ordering::SeqCst);
+    a.pump();
+    assert_eq!(a.le.step_waiting(), Some("layout.orientation"), "9.5 s: still waiting, however many pumps");
+    assert!(a.le.take_step_failures().is_empty());
+    now.store(11_001, Ordering::SeqCst);
+    a.pump();
+    assert_eq!(a.le.step_waiting(), None);
+    assert_eq!(a.le.take_step_failures(), vec![StepFailure::GaveUp]);
+    // Waiting again, then the room takes no steps any more.
+    assert!(is_pending(&a.le.run(&mut a.s, "layout.orientation", &json!({"value": "landscape"})).unwrap()));
+    a.le.set_step_caps(false, Some(wordcraft_live::StepsOff::NoService));
+    a.pump();
+    assert_eq!(a.le.step_waiting(), None);
+    assert_eq!(a.le.take_step_failures(), vec![StepFailure::Unavailable]);
+    held.release(token);
+    assert!(!a.s.doc.last_section.landscape);
+}
+
+/// Review G-3: a blob another editor cannot read yet is waited for and tried again, never left
+/// out; the saver takes no checkpoint while one is missing; bytes that do not match their
+/// sha256 count as missing.
+#[test]
+fn a_blob_not_there_yet_is_tried_again_and_holds_the_checkpoint() {
+    let room = Room::new(&["One", "Two"], wordcraft_live::step::MAX_STEP_BYTES);
+    let lagging = Flaky { inner: room.blobs.clone(), ..Flaky::default() };
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open_with(SERVICE_UID, Arc::new(lagging.clone())));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    let (big, big64) = with_picture_selected(&mut a);
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    lagging.hidden.store(true, Ordering::SeqCst);
+    assert!(a.run("picture.change", json!({"data": big64})));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    assert!(b.s.doc.media.values().any(|m| m.len() == big.len()), "Bob reads it");
+    assert!(!saver.le.unresolved_blobs().is_empty(), "the saver waits for it");
+    assert!(!saver.s.doc.media.values().any(|m| m.len() == big.len()));
+    assert!(saver.le.checkpoint().is_err(), "no checkpoint while a blob is missing");
+    // Other bytes under its name are no better.
+    lagging.hidden.store(false, Ordering::SeqCst);
+    lagging.corrupt.store(true, Ordering::SeqCst);
+    saver.pump();
+    assert!(!saver.le.unresolved_blobs().is_empty(), "bytes that do not match their sha256 are not taken");
+    lagging.corrupt.store(false, Ordering::SeqCst);
+    saver.pump();
+    assert!(saver.le.unresolved_blobs().is_empty(), "tried again, and there");
+    assert!(saver.s.doc.media.values().any(|m| m.len() == big.len()));
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "once the blob came");
+}
+
+/// Review G-3: an upload that fails is a failure the holder can try again, never bytes written
+/// inline over the cap; nothing of the step goes out.
+#[test]
+fn a_failed_upload_is_a_failure_never_inline_bytes() {
+    let room = Room::new(&["One", "Two"], wordcraft_live::step::MAX_STEP_BYTES);
+    let store = Flaky { inner: room.blobs.clone(), ..Flaky::default() };
+    let (mut a, mut b, mut saver) = (room.open_with("alice", Arc::new(store.clone())), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    let (big, big64) = with_picture_selected(&mut a);
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    let before = a.s.doc.clone();
+    let ops = room.steps.ops();
+    store.refuse_puts.store(true, Ordering::SeqCst);
+    assert!(!a.run("picture.change", json!({"data": big64.clone()})));
+    assert_eq!(a.le.take_step_failures(), vec![StepFailure::UploadFailed]);
+    assert_eq!(room.steps.ops(), ops, "nothing was sent");
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    assert_unchanged(&a, &before, "the holder");
+    assert!(!b.s.doc.media.values().any(|m| m.len() == big.len()));
+    let largest = room.relay.borrow().log.iter().map(|m| format!("{m:?}").len()).max().unwrap_or(0);
+    assert!(largest < 200 * 1024, "no op carries the bytes inline ({largest} bytes)");
+    store.refuse_puts.store(false, Ordering::SeqCst);
+    assert!(a.run("picture.change", json!({"data": big64})), "tried again");
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    assert!(b.s.doc.media.values().any(|m| m.len() == big.len()));
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after the second try");
 }
 
 /// X-1: why the room takes no steps is kept next to whether it does.
@@ -339,6 +648,10 @@ fn steps_off_says_why() {
     a.le.set_step_caps(false, Some(wordcraft_live::StepsOff::OldClient));
     assert_eq!(a.le.steps_off(), Some(wordcraft_live::StepsOff::OldClient));
     assert!(!a.le.allows("layout.margins"), "greyed while the room takes none");
+    let _ = a.le.take_notices();
+    assert!(!a.run("layout.margins", json!({"top": 9, "bottom": 9, "left": 9, "right": 9})));
+    assert_eq!(a.le.take_step_failures(), vec![StepFailure::Unavailable], "the host is told, through the failure only");
+    assert_eq!(a.le.take_notices(), Vec::<String>::new());
     a.le.set_step_caps(true, None);
     assert_eq!(a.le.steps_off(), None);
     assert!(a.le.allows("layout.margins"));
@@ -411,4 +724,25 @@ fn step_sequences_with_typing_converge() {
         let saver = 4;
         assert_all_same(&mut refs, saver, &format!("seed {seed}"));
     }
+}
+
+/// W2 addition: a table's stable id is the same on every editor and stays with the table when
+/// blocks before it come and go.
+#[test]
+fn a_table_has_the_same_id_everywhere() {
+    let room = Room::new(&["One", "Two"], wordcraft_live::step::MAX_STEP_BYTES);
+    let (mut a, mut b) = (room.open("alice"), room.open("bob"));
+    settle(&room.relay, &mut [&mut a, &mut b]);
+    a.caret(1, 0);
+    assert!(a.run("insert.table", json!({"rows": 2, "cols": 2})));
+    settle(&room.relay, &mut [&mut a, &mut b]);
+    let at = |e: &Ed| e.s.doc.body.iter().position(|bl| bl.as_table().is_some()).unwrap();
+    let id = a.le.table_id_at(&a.s, at(&a)).expect("a table id");
+    assert_eq!(b.le.table_id_at(&b.s, at(&b)), Some(id));
+    assert_eq!(a.le.table_id_at(&a.s, 0), None, "a paragraph is no table");
+    a.end_of(0);
+    assert!(a.run("text.insert", json!({"text": "x"})));
+    assert!(a.run("text.newParagraph", json!({})), "a paragraph before the table");
+    settle(&room.relay, &mut [&mut a, &mut b]);
+    assert_eq!(b.le.table_id_at(&b.s, at(&b)), Some(id), "the id stays with the table");
 }

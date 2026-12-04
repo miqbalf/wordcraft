@@ -29,7 +29,7 @@
 //! value", not as the value before the step. [`StepHistory`] keeps which of this editor's edits
 //! were steps, in step with craft-live's own undo stack (see `LiveEditing`'s undo hook).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use craft_collab::{LiveDoc, LiveError};
@@ -55,6 +55,10 @@ pub trait ExtrasReplica {
     /// Take another editor's update; the keys it wrote. With R1 this is part of the replica's
     /// `apply` (`BlockChange::Extra { key }`).
     fn receive(&mut self, update: &[u8]) -> Result<Vec<String>, LiveError>;
+    /// Put `entries` (key, JSON text, `None`: not there) back as they were, making no update:
+    /// the take-back of a step the room did not take (review G-1). With R1 the replica's own
+    /// take-back (its state from before the step) restores the root with the body.
+    fn restore(&mut self, entries: &[(String, Option<String>)]);
 }
 
 /// The writes as the replica keeps them: JSON text, a tombstone as `null`.
@@ -89,45 +93,81 @@ impl ExtrasReplica for MemExtras {
     }
     fn receive(&mut self, update: &[u8]) -> Result<Vec<String>, LiveError> {
         let entries: Vec<(String, Option<String>)> = serde_json::from_slice(update).map_err(|_| LiveError::Decode)?;
-        let mut keys = Vec::with_capacity(entries.len());
+        let keys = entries.iter().map(|(k, _)| k.clone()).collect();
+        self.restore(&entries);
+        Ok(keys)
+    }
+    fn restore(&mut self, entries: &[(String, Option<String>)]) {
         for (k, v) in entries {
             match v {
-                Some(v) => self.values.insert(k.clone(), v),
-                None => self.values.remove(&k),
+                Some(v) => self.values.insert(k.clone(), v.clone()),
+                None => self.values.remove(k),
             };
-            keys.push(k);
         }
-        Ok(keys)
     }
 }
 
-/// Why the lock was not granted now.
+/// What the room said to the driver's request, one answer per [`StepLock::poll`]. The driver
+/// is a state machine over several pumps (review G-5): asked, granted, drained (the command runs
+/// then), submitted, ordered (the grant goes back).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LockAnswer {
-    /// Another editor's step runs: ask again once it is done (design 3, row 4).
+    /// Another editor's step runs (design 3, row 4): the driver asks again at a later pump, and
+    /// gives up after [`crate::session::STEP_GIVE_UP_MS`].
     Busy { holder: String },
-    /// The step cannot run now.
+    /// The lock is this editor's, under fencing token `token`; the room still drains.
+    Granted { token: u64 },
+    /// Every other editor has paused and sent what it had: the command runs now.
+    Drained { token: u64 },
+    /// The room ordered the step's op (or its commit).
+    Ordered { token: u64 },
+    /// The step cannot run, or its op was not taken (lease, fence, link).
     Failed(StepFailure),
 }
 
+/// One fenced op: the step's body updates and its `extras` update, which leave together or not
+/// at all (review G-1). With R1 both are one yrs update and R3 sends it as the step's op.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StepOp {
+    pub body: Vec<Vec<u8>>,
+    pub extras: Vec<u8>,
+}
+
+impl StepOp {
+    /// Its size against [`StepLock::max_bytes`].
+    pub fn len(&self) -> usize {
+        self.body.iter().map(Vec::len).sum::<usize>() + self.extras.len()
+    }
+    /// Whether it carries nothing.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// The room's step lock and fenced submit, as the driver uses it (collab-craft R3 over the R2
-/// relay rules). Synchronous here: R3's machine asks, waits for the grant and drains the room;
-/// the driver's part from the grant on ([`crate::LiveEditing::run`]) stays as it is.
+/// relay rules). Nothing here blocks: [`StepLock::request`] asks, and the answers come through
+/// [`StepLock::poll`] on later pumps.
 pub trait StepLock {
-    /// Ask for `doc/step` with `kind` (the long lease when `slow`); the grant's fencing token.
-    fn request(&mut self, kind: &'static str, slow: bool) -> Result<u64, LockAnswer>;
-    /// Send a part of the step's `extras` under the grant. With R1 the `extras` update is part of
-    /// the step's one yrs update; a step larger than [`StepLock::max_bytes`] goes in parts, all
-    /// under the one grant, so paused editors take all of it before they resume.
-    fn send_extras(&mut self, token: u64, update: &[u8]) -> Result<(), StepFailure>;
-    /// Send the step as a new room state: the replica's whole state and every `extras` value,
-    /// for a change no split brings under [`StepLock::max_bytes`] (design 12, decision 2).
-    fn send_state(&mut self, token: u64, state: &[u8], extras: &[u8]) -> Result<(), StepFailure>;
-    /// Give the grant back.
+    /// Ask for `doc/step` with `kind` (the long lease when `slow`). The answer comes by
+    /// [`StepLock::poll`].
+    fn request(&mut self, kind: &'static str, slow: bool);
+    /// The room's next answer, if one came.
+    fn poll(&mut self) -> Option<LockAnswer>;
+    /// Send the step as one fenced op under grant `token`: its body and its `extras` together.
+    /// `Err` means the room did not take it, and nothing of it reaches anyone.
+    fn submit(&mut self, token: u64, op: &StepOp) -> Result<(), StepFailure>;
+    /// Stage part `n` (from 1) of `of` of a step larger than [`StepLock::max_bytes`] under grant
+    /// `token` (review G-2, `StagePart{grant, n, of}`): the room keeps it and applies nothing until
+    /// [`StepLock::commit`]; staged parts are discarded when the grant ends without one. Used
+    /// only with `steps_multipart` on, until R2 has it.
+    fn stage_part(&mut self, token: u64, n: u32, of: u32, op: &StepOp) -> Result<(), StepFailure>;
+    /// Apply every staged part of grant `token` as one step (`Commit{grant}`).
+    fn commit(&mut self, token: u64) -> Result<(), StepFailure>;
+    /// Give the grant back (staged parts not committed are discarded).
     fn release(&mut self, token: u64);
     /// The largest step op the room takes (`Joined.step.max_bytes`).
     fn max_bytes(&self) -> usize;
-    /// Other editors' `extras` updates since the last call, in the room's order.
+    /// Other editors' `extras` updates the room ordered since the last call, in its order.
     fn take_remote(&mut self) -> Vec<Vec<u8>>;
 }
 
@@ -139,19 +179,55 @@ struct Room {
     holder: Option<(usize, u64)>,
     next_token: u64,
     next_peer: usize,
-    /// `(from, update)`, in the room's order.
+    /// `(from, extras update)` of the ops the room ordered, in order.
     log: Vec<(usize, Vec<u8>)>,
-    /// New room states sent (`send_state`).
-    states: usize,
-    /// The size of each `extras` part sent.
-    parts: Vec<usize>,
+    /// Ops ordered: a submit, or a commit of staged parts.
+    ops: usize,
+    /// The size of each op submitted or part staged.
+    sizes: Vec<usize>,
+    /// Parts staged under the grant now, not committed.
+    staged: Vec<StepOp>,
+    /// Staged parts discarded (the grant ended without a commit, or a part failed).
+    discarded: usize,
+    /// At each part staged: how many ordered updates a reader of the room (the saver's
+    /// checkpoint) could see then.
+    seen_at_parts: Vec<usize>,
     max_bytes: usize,
     names: HashMap<usize, String>,
+    /// Polls between the grant and the drain.
+    drain_polls: u32,
+    /// Calls of request, submit, stage_part and commit so far, and the call that fails.
+    calls: u32,
+    fail_call: Option<(u32, StepFailure)>,
+    /// The holder drops after this many parts (its link went).
+    drop_after_parts: Option<usize>,
 }
 
-/// An in-memory room standing in for the relay's step lock and `extras` channel in tests: one
-/// grant at a time, tokens counting up, every `extras` update kept in order for every peer (a
-/// late joiner reads them all).
+impl Room {
+    /// Count a call; the failure set for it, if this is the one.
+    fn call(&mut self) -> Option<StepFailure> {
+        self.calls += 1;
+        match self.fail_call {
+            Some((n, f)) if n == self.calls => Some(f),
+            _ => None,
+        }
+    }
+    /// The grant ends: staged parts are discarded.
+    fn end_grant(&mut self) {
+        self.holder = None;
+        self.discarded += self.staged.len();
+        self.staged.clear();
+    }
+}
+
+/// An in-memory room standing in for the relay's step lock, fenced submit and `extras` channel
+/// in tests: one grant at a time, tokens counting up, every ordered `extras` update kept in
+/// order for every peer (a late joiner reads them all). Faults can be set: a call that fails,
+/// a holder that drops between parts, a drain that takes some pumps.
+///
+/// The body of an op is counted here but reaches the other editors through the relay the test
+/// runs (craft-live's link), after the room took the op: the room has no body channel. With R3
+/// the op itself carries it.
 #[derive(Clone, Debug, Default)]
 pub struct MemStepRoom(Arc<Mutex<Room>>);
 
@@ -169,7 +245,7 @@ impl MemStepRoom {
         let peer = r.next_peer;
         r.next_peer += 1;
         r.names.insert(peer, name.to_owned());
-        MemStepLock { room: self.clone(), peer, cursor: 0 }
+        MemStepLock { room: self.clone(), peer, cursor: 0, answers: VecDeque::new(), draining: None }
     }
     /// A peer's lock that hands it none of the updates already in the room: for a peer whose
     /// replica took them some other way (R1's catch-up carries them in the state).
@@ -178,22 +254,46 @@ impl MemStepRoom {
         lock.cursor = self.room().log.len();
         lock
     }
-    /// Every `extras` update in the room, in order.
+    /// Every ordered `extras` update in the room, in order.
     pub fn updates(&self) -> Vec<Vec<u8>> {
         self.room().log.iter().map(|(_, u)| u.clone()).collect()
     }
-    /// How many `extras` parts were sent, and the largest.
+    /// How many ops were submitted or parts staged, and the largest.
     pub fn parts(&self) -> (usize, usize) {
         let r = self.room();
-        (r.parts.len(), r.parts.iter().copied().max().unwrap_or(0))
+        (r.sizes.len(), r.sizes.iter().copied().max().unwrap_or(0))
     }
-    /// How many steps went as a new room state.
-    pub fn states(&self) -> usize {
-        self.room().states
+    /// How many ops the room ordered (a submit, or a commit of parts).
+    pub fn ops(&self) -> usize {
+        self.room().ops
+    }
+    /// How many staged parts were discarded without a commit.
+    pub fn discarded(&self) -> usize {
+        self.room().discarded
+    }
+    /// At each part staged, how many ordered updates a reader of the room could see.
+    pub fn seen_at_parts(&self) -> Vec<usize> {
+        self.room().seen_at_parts.clone()
     }
     /// Whether a step holds the lock now.
     pub fn held(&self) -> bool {
         self.room().holder.is_some()
+    }
+    /// The drain takes `polls` polls after the grant (0: drained at once).
+    pub fn set_drain_polls(&self, polls: u32) {
+        self.room().drain_polls = polls;
+    }
+    /// The `n`th call from now of request, submit, stage_part or commit (counting every peer's)
+    /// fails with `why`; a failed submit, part or commit also ends the grant.
+    pub fn fail_call(&self, n: u32, why: StepFailure) {
+        let mut r = self.room();
+        let at = r.calls + n;
+        r.fail_call = Some((at, why));
+    }
+    /// The holder's link drops after `parts` staged parts: its grant ends and its next call
+    /// fails with [`StepFailure::LinkLost`].
+    pub fn drop_after_parts(&self, parts: usize) {
+        self.room().drop_after_parts = Some(parts);
     }
 }
 
@@ -203,47 +303,108 @@ pub struct MemStepLock {
     room: MemStepRoom,
     peer: usize,
     cursor: usize,
+    answers: VecDeque<LockAnswer>,
+    /// A grant whose drain is not done: its token and the polls left.
+    draining: Option<(u64, u32)>,
+}
+
+impl MemStepLock {
+    /// The room's check before a fenced call under `token`.
+    fn fenced(&self, r: &mut Room, token: u64) -> Result<(), StepFailure> {
+        if r.holder != Some((self.peer, token)) {
+            return Err(if r.drop_after_parts.is_some() { StepFailure::LinkLost } else { StepFailure::LockLost });
+        }
+        if let Some(f) = r.call() {
+            r.end_grant();
+            return Err(f);
+        }
+        Ok(())
+    }
 }
 
 impl StepLock for MemStepLock {
-    fn request(&mut self, _kind: &'static str, _slow: bool) -> Result<u64, LockAnswer> {
+    fn request(&mut self, _kind: &'static str, _slow: bool) {
         let mut r = self.room.room();
+        if let Some(f) = r.call() {
+            self.answers.push_back(LockAnswer::Failed(f));
+            return;
+        }
         if let Some((holder, _)) = r.holder {
-            return Err(LockAnswer::Busy { holder: r.names.get(&holder).cloned().unwrap_or_default() });
+            self.answers.push_back(LockAnswer::Busy { holder: r.names.get(&holder).cloned().unwrap_or_default() });
+            return;
         }
         r.next_token += 1;
         let token = r.next_token;
         r.holder = Some((self.peer, token));
-        Ok(token)
-    }
-    fn send_extras(&mut self, token: u64, update: &[u8]) -> Result<(), StepFailure> {
-        let mut r = self.room.room();
-        if r.holder != Some((self.peer, token)) {
-            return Err(StepFailure::LockLost);
+        self.answers.push_back(LockAnswer::Granted { token });
+        if r.drain_polls == 0 {
+            self.answers.push_back(LockAnswer::Drained { token });
+        } else {
+            self.draining = Some((token, r.drain_polls));
         }
-        if update.len() > r.max_bytes {
+    }
+    fn poll(&mut self) -> Option<LockAnswer> {
+        if let Some(a) = self.answers.pop_front() {
+            return Some(a);
+        }
+        let (token, left) = self.draining?;
+        if left <= 1 {
+            self.draining = None;
+            Some(LockAnswer::Drained { token })
+        } else {
+            self.draining = Some((token, left - 1));
+            None
+        }
+    }
+    fn submit(&mut self, token: u64, op: &StepOp) -> Result<(), StepFailure> {
+        let mut r = self.room.room();
+        self.fenced(&mut r, token)?;
+        if op.len() > r.max_bytes {
             return Err(StepFailure::TooLarge);
         }
-        r.parts.push(update.len());
-        r.log.push((self.peer, update.to_vec()));
+        r.sizes.push(op.len());
+        r.ops += 1;
+        if !op.extras.is_empty() {
+            r.log.push((self.peer, op.extras.clone()));
+        }
+        self.answers.push_back(LockAnswer::Ordered { token });
         Ok(())
     }
-    fn send_state(&mut self, token: u64, _state: &[u8], extras: &[u8]) -> Result<(), StepFailure> {
+    fn stage_part(&mut self, token: u64, n: u32, of: u32, op: &StepOp) -> Result<(), StepFailure> {
         let mut r = self.room.room();
-        if r.holder != Some((self.peer, token)) {
-            return Err(StepFailure::LockLost);
+        self.fenced(&mut r, token)?;
+        if op.len() > r.max_bytes || n as usize != r.staged.len() + 1 || n > of {
+            r.end_grant();
+            return Err(StepFailure::TooLarge);
         }
-        // The relay replaces the room with the state (R2's snapshot path); its `extras` reach
-        // every peer like any update.
-        r.states += 1;
-        r.log.push((self.peer, extras.to_vec()));
+        r.sizes.push(op.len());
+        let seen = r.log.len();
+        r.seen_at_parts.push(seen);
+        r.staged.push(op.clone());
+        if r.drop_after_parts == Some(r.staged.len()) {
+            r.end_grant();
+        }
+        Ok(())
+    }
+    fn commit(&mut self, token: u64) -> Result<(), StepFailure> {
+        let mut r = self.room.room();
+        self.fenced(&mut r, token)?;
+        let staged = std::mem::take(&mut r.staged);
+        for op in staged {
+            if !op.extras.is_empty() {
+                r.log.push((self.peer, op.extras));
+            }
+        }
+        r.ops += 1;
+        self.answers.push_back(LockAnswer::Ordered { token });
         Ok(())
     }
     fn release(&mut self, token: u64) {
         let mut r = self.room.room();
         if r.holder == Some((self.peer, token)) {
-            r.holder = None;
+            r.end_grant();
         }
+        self.draining = self.draining.filter(|(t, _)| *t != token);
     }
     fn max_bytes(&self) -> usize {
         self.room.room().max_bytes
@@ -335,7 +496,7 @@ impl LiveMap {
         blobs: &dyn BlobStore,
         inline_max: usize,
     ) -> Result<StepEdit, MapError> {
-        let (carried, large) = carried_media(before, after, &self.file_media, inline_max);
+        let (carried, _) = carried_media(before, after, &self.file_media, inline_max);
         let opts = Opts { blobs, inline_max, carried: Some(&carried) };
         let extras = check_step_with(before, after, command, opts)?;
         if same_body(before, after) {
@@ -344,22 +505,34 @@ impl LiveMap {
         if self.space == 0 {
             return Err(MapError::NoSpace { command: command.to_owned() });
         }
-        let body = if large.is_empty() {
+        Ok(StepEdit { body: self.step_body(live, before, after, inline_max), extras })
+    }
+
+    /// The body ops of a step from `before` to `after` on `live`, pictures over `inline_max` kept
+    /// out of the paragraphs' `"md"` (they go through the blob store).
+    pub(crate) fn step_body(&mut self, live: &mut LiveDoc, before: &Document, after: &Document, inline_max: usize) -> LocalEdit {
+        let (_, large) = carried_media(before, after, &self.file_media, inline_max);
+        if large.is_empty() {
             self.body_ops(live, before, after)
         } else {
             let mut light = after.clone();
             light.media.retain(|k, _| !large.contains(k));
             self.body_ops(live, before, &light)
-        };
-        Ok(StepEdit { body, extras })
+        }
+    }
+
+    /// The client space this mapping mints in (the replica's client id).
+    pub(crate) fn space(&self) -> u32 {
+        self.space
     }
 }
 
 /// Bring `doc` in line with `extras` keys another editor's step wrote, reading their values from
 /// the replica: the remote side of a step (`BlockChange::Extra { key }` from R1). Keys go in the
 /// canonical order ([`extras::canonical`]). A value that does not read back is logged and
-/// skipped, the same on every replica.
-pub fn apply_extras(doc: &mut Document, replica: &(impl ExtrasReplica + ?Sized), keys: &[String], blobs: &dyn BlobStore) {
+/// skipped, the same on every replica. Returns the keys that name a blob the store cannot give
+/// back yet: the caller keeps them and tries again ([`extras::unresolved`], review G-3).
+pub fn apply_extras(doc: &mut Document, replica: &(impl ExtrasReplica + ?Sized), keys: &[String], blobs: &dyn BlobStore) -> Vec<String> {
     let values: Vec<(String, Value)> = keys
         .iter()
         .filter_map(|k| {
@@ -374,6 +547,7 @@ pub fn apply_extras(doc: &mut Document, replica: &(impl ExtrasReplica + ?Sized),
         })
         .collect();
     extras::overlay_with(doc, values.iter().map(|(k, v)| (k.as_str(), v)), blobs);
+    extras::unresolved(values.iter().map(|(k, v)| (k.as_str(), v)), blobs)
 }
 
 /// The document a replica holds: `base` (the file as opened) with every `extras` value of the
@@ -398,7 +572,7 @@ pub fn write_step(
     body: bool,
 ) -> Result<(Vec<u8>, StepRecord), LiveError> {
     let prior = |k: &str| replica.extra(k).and_then(|t| serde_json::from_str(&t).ok());
-    let record = StepRecord { kind, body, keys: writes.iter().map(|(k, v)| (k.clone(), prior(k), v.clone())).collect() };
+    let record = StepRecord { kind, body, steps: 0, keys: writes.iter().map(|(k, v)| (k.clone(), prior(k), v.clone())).collect() };
     let update = if writes.is_empty() { Vec::new() } else { replica.set_extras(&as_entries(writes))? };
     Ok((update, record))
 }
@@ -411,11 +585,19 @@ pub struct StepRecord {
     pub kind: &'static str,
     /// Whether it changed the body (one entry on the replica's undo stack).
     pub body: bool,
+    /// How many replica undo steps its body is (craft-live's entry: the step's body updates).
+    pub steps: usize,
     /// `(key, value before the step (None: not in extras), value the step wrote)`.
     pub keys: Vec<(String, Option<Value>, Value)>,
 }
 
 impl StepRecord {
+    /// The values its keys had before it, as the replica keeps them: what
+    /// [`ExtrasReplica::restore`] puts back when the room did not take the step.
+    pub fn prior_entries(&self) -> Vec<(String, Option<String>)> {
+        self.keys.iter().map(|(k, was, _)| (k.clone(), was.as_ref().map(Value::to_string))).collect()
+    }
+
     /// The writes that take the step's keys back, when nobody wrote one of them since:
     /// `Err(kind)` when someone else did, and the Undo must be refused ("This Undo would change
     /// {what}, which someone else has changed since.").
@@ -520,6 +702,7 @@ impl StepRecord {
         StepRecord {
             kind: self.kind,
             body: self.body,
+            steps: self.steps,
             keys: self
                 .keys
                 .into_iter()
@@ -534,17 +717,22 @@ pub fn keys_of(writes: &[Write]) -> HashSet<&str> {
     writes.iter().map(|(k, _)| k.as_str()).collect()
 }
 
+/// The size of `writes` as one `extras` update ([`as_entries`], JSON).
+pub fn extras_len(writes: &[Write]) -> usize {
+    serde_json::to_vec(&as_entries(writes)).map_or(usize::MAX, |v| v.len())
+}
+
 /// `writes` in parts whose `extras` update is at most `max` bytes each (an entry larger than
-/// `max` alone is a part of its own): a step over the cap goes in parts under one grant.
+/// `max` alone is a part of its own).
 pub fn split_writes(writes: &[Write], max: usize) -> Vec<Vec<Write>> {
     let mut parts: Vec<Vec<Write>> = Vec::new();
     let mut size = 0;
     for w in writes {
-        // Each entry's JSON: the key, the value as text, the brackets and quotes around them.
-        let n = w.0.len() + w.1.to_string().len() + 16;
+        // One entry's update size bounds what it adds to a part's.
+        let n = extras_len(std::slice::from_ref(w));
         if parts.is_empty() || size + n > max {
             parts.push(Vec::new());
-            size = 2;
+            size = 0;
         }
         size += n;
         if let Some(last) = parts.last_mut() {
@@ -552,4 +740,52 @@ pub fn split_writes(writes: &[Write], max: usize) -> Vec<Vec<Write>> {
         }
     }
     parts
+}
+
+/// One part of a staged step: some of its body updates and some of its `extras` writes.
+pub type Part = (Vec<Vec<u8>>, Vec<Write>);
+
+/// A step's body updates and `extras` writes in parts of at most `max` bytes each, body first,
+/// in order (review G-2: staged, then one commit). `None` when one update or value alone is
+/// larger than `max`: no part holds it (a value goes to the blob store before this,
+/// [`extras::blob_value`]).
+pub fn split_op(body: &[Vec<u8>], writes: &[Write], max: usize) -> Option<Vec<Part>> {
+    let mut parts: Vec<(Part, usize)> = Vec::new();
+    let room_for = |n: usize, parts: &mut Vec<(Part, usize)>| -> Option<()> {
+        if n > max {
+            return None;
+        }
+        if parts.last().is_none_or(|(_, size)| size + n > max) {
+            parts.push(((Vec::new(), Vec::new()), 0));
+        }
+        if let Some((_, size)) = parts.last_mut() {
+            *size += n;
+        }
+        Some(())
+    };
+    for b in body {
+        room_for(b.len(), &mut parts)?;
+        parts.last_mut()?.0.0.push(b.clone());
+    }
+    for w in writes {
+        room_for(extras_len(std::slice::from_ref(w)), &mut parts)?;
+        parts.last_mut()?.0.1.push(w.clone());
+    }
+    Some(parts.into_iter().map(|(p, _)| p).collect())
+}
+
+/// Put every value of `writes` that no part of `max` bytes can hold into the blob store, as a
+/// `{"valueBlob": …}` (design 12, review G-2). Without a store such a step is
+/// [`StepFailure::TooLarge`]; an upload that fails is [`StepFailure::UploadFailed`].
+pub fn fit_values(writes: &mut [Write], max: usize, blobs: &dyn BlobStore) -> Result<(), StepFailure> {
+    for w in writes.iter_mut() {
+        if extras_len(std::slice::from_ref(w)) <= max {
+            continue;
+        }
+        if !blobs.available() {
+            return Err(StepFailure::TooLarge);
+        }
+        w.1 = extras::blob_value(&w.1, blobs).map_err(|_| StepFailure::UploadFailed)?;
+    }
+    Ok(())
 }

@@ -113,16 +113,21 @@ use craft_collab::{BlockChange, LiveDoc, LiveError};
 use wordcraft_doc::Document;
 use wordcraft_engine::{CmdError, Session};
 
-pub use failure::{StepFailure, StepsOff};
+pub use failure::{StepFailure, StepsOff, is_pending, pending_outcome};
 pub use gate::{Class, class_of, kind_of};
 pub use map::{RECOVERED_STYLE, RECOVERED_STYLE_ID, assign_seed_pids, seed_blocks, seed_ids, write_pids};
+#[cfg(feature = "test-util")]
+pub use session::CheckpointDocError;
 pub use session::{
     Access, ENDED_KIND, LIST_AND, LiveEditing, LiveFail, LiveNotice, LiveStatus, NOT_PASTED, NOTICE_KIND, PASTE_ITEM_CONTEXT, PASTE_REFUSED,
     PASTED_AS_TEXT, PASTED_ITEMS, PASTED_WITHOUT_FORMATTING, PICTURE_SHRUNK, PasteNotice, Peer, SAVED_KIND, SERVICE_UID, STEP_FAILED, SaveEvent, Tap,
     Word, document_from_state, paste_notice,
 };
+pub use session::{OwnPhase, OwnStep, STEP_GIVE_UP_MS, StepRan};
 pub use shareable::{SHAREABLE, is_shareable};
-pub use step::{ExtrasReplica, LockAnswer, MemExtras, MemStepRoom, StepEdit, StepHistory, StepLock, StepRecord, check_step, document_with_extras};
+pub use step::{
+    ExtrasReplica, LockAnswer, MemExtras, MemStepRoom, StepEdit, StepHistory, StepLock, StepOp, StepRecord, check_step, document_with_extras,
+};
 pub use unmerged::{FULL_TEXT, UNMERGED_TEXT, UnmergedCopy};
 
 /// How many removals and moves a peer remembers for recovering and forwarding text.
@@ -280,7 +285,19 @@ pub struct LiveMap {
     file_media: std::collections::HashSet<String>,
 }
 
+/// A table's stable id: the id of its opaque block in the shared document, the same on every
+/// replica and for the table's whole life (its cells change, its id does not).
+pub type TableId = u64;
+
 impl LiveMap {
+    /// The stable id of body block `block` of `doc` (the session's document this map follows),
+    /// when that block is a table.
+    pub fn table_id_at(&self, doc: &Document, block: usize) -> Option<TableId> {
+        doc.body.get(block)?.as_table()?;
+        let n = doc.body[..block].iter().filter(|b| b.as_table().is_some()).count();
+        self.tables.get(n).copied()
+    }
+
     /// The map for `doc`, the session's document right after seeding (its ids written), as
     /// client `space` (0 until the relay grants one; see [`LiveMap::grant`]).
     pub fn new(doc: &Document, space: u32) -> LiveMap {

@@ -451,7 +451,11 @@ impl Ed {
         if let Some(u) = &sent.extras {
             let keys = self.extras.receive(u).unwrap();
             let replica = &self.extras;
-            self.s.apply_remote(|d| apply_extras(d, replica, &keys, &NoBlobs)).unwrap();
+            self.s
+                .apply_remote(|d| {
+                    apply_extras(d, replica, &keys, &NoBlobs);
+                })
+                .unwrap();
         }
         for u in &sent.body {
             let remote = self.map.receive(&mut self.live, u).unwrap();
@@ -1094,7 +1098,89 @@ fn large_bytes_go_to_the_blob_store() {
         extras::apply_with(&mut copy, k, v, &blobs).unwrap();
     }
     assert_eq!(copy.changed_outside_body(&after), None);
-    assert!(matches!(extras::apply(&mut file.clone(), "media/big.png", big), Err(ExtrasError::Read { .. })), "no store, no bytes");
+    assert!(matches!(extras::apply(&mut file.clone(), "media/big.png", big), Err(ExtrasError::BlobMissing { .. })), "no store, no bytes");
+}
+
+/// A blob store that takes nothing and gives back other bytes than it was given.
+struct Broken;
+
+impl extras::BlobStore for Broken {
+    fn put(&self, _: &Arc<Vec<u8>>, _: &str) -> Result<extras::BlobRef, String> {
+        Err("unreachable".into())
+    }
+    fn get(&self, blob: &extras::BlobRef) -> Option<Arc<Vec<u8>>> {
+        Some(Arc::new(vec![1; blob.len as usize]))
+    }
+}
+
+/// G-3: an upload that fails is an error, never bytes inline over the cap; bytes read back are
+/// checked against their sha256, and a reference not resolved is reported, not skipped.
+#[test]
+fn blob_rules_hold() {
+    let file = fixture();
+    let mut after = file.clone();
+    after.media.insert("big.png".into(), Arc::new(vec![7; extras::INLINE_MAX + 1]));
+    let opts = Opts { blobs: &Broken, inline_max: extras::INLINE_MAX, carried: None };
+    assert!(matches!(extras::diff_with(&file, &after, opts), Err(ExtrasError::Upload(_))), "never inline instead");
+    // Without any store the bytes stay inline, as before steps had one.
+    assert!(extras::diff_with(&file, &after, Opts::plain()).unwrap().iter().any(|(k, v)| k == "media/big.png" && v.is_string()));
+    let store = extras::MemBlobs::default();
+    let opts = Opts { blobs: &store, inline_max: extras::INLINE_MAX, carried: None };
+    let writes = extras::diff_with(&file, &after, opts).unwrap();
+    let values: Vec<(&str, &Value)> = writes.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    assert!(extras::unresolved(values.iter().copied(), &store).is_empty());
+    assert_eq!(extras::unresolved(values.iter().copied(), &Broken), vec!["media/big.png".to_owned()], "other bytes are not the blob");
+    assert_eq!(extras::unresolved(values.iter().copied(), &NoBlobs), vec!["media/big.png".to_owned()]);
+}
+
+/// G-2: a value too large for any part goes to the blob store whole and reads back the same;
+/// without a store such a step is too large, and with a store that fails it is an upload failure.
+#[test]
+fn a_value_no_part_holds_goes_whole_to_the_blob_store() {
+    use wordcraft_live::step::fit_values;
+    let file = fixture();
+    let mut after = file.clone();
+    after.core.title = "t".repeat(5000);
+    let mut writes = extras::diff(&file, &after).unwrap();
+    let store = extras::MemBlobs::default();
+    assert_eq!(fit_values(&mut writes.clone(), 1024, &NoBlobs), Err(wordcraft_live::StepFailure::TooLarge));
+    assert_eq!(fit_values(&mut writes.clone(), 1024, &Broken), Err(wordcraft_live::StepFailure::UploadFailed));
+    fit_values(&mut writes, 1024, &store).unwrap();
+    let core = &writes.iter().find(|(k, _)| k == extras::CORE).unwrap().1;
+    assert!(core.get(extras::VALUE_BLOB).is_some(), "{core}");
+    assert!(wordcraft_live::step::extras_len(&writes) < 1024);
+    let mut copy = file.clone();
+    for (k, v) in &writes {
+        extras::apply_with(&mut copy, k, v, &store).unwrap();
+    }
+    assert_eq!(copy.core.title, after.core.title);
+    assert!(matches!(extras::apply_with(&mut file.clone(), extras::CORE, core, &NoBlobs), Err(ExtrasError::BlobMissing { .. })));
+}
+
+/// G-2: staged parts hold the body first, then the values, each part under the cap; an update
+/// or value larger than the cap has no part.
+#[test]
+fn a_step_splits_into_parts_under_the_cap() {
+    use wordcraft_live::step::{extras_len, split_op};
+    let body = vec![vec![1u8; 300], vec![2u8; 300], vec![3u8; 300]];
+    let writes: Vec<(String, Value)> = (0..20).map(|i| (format!("style/S{i}"), json!({"name": "x".repeat(40)}))).collect();
+    let parts = split_op(&body, &writes, 700).unwrap();
+    assert!(parts.len() > 2);
+    for (b, w) in &parts {
+        assert!(b.iter().map(Vec::len).sum::<usize>() + if w.is_empty() { 0 } else { extras_len(w) } <= 700);
+    }
+    let all: Vec<_> = parts.iter().flat_map(|(_, w)| w.clone()).collect();
+    assert_eq!(all, writes, "every value once, in order");
+    assert_eq!(parts.iter().map(|(b, _)| b.len()).sum::<usize>(), 3);
+    assert!(split_op(&[vec![0; 800]], &[], 700).is_none());
+}
+
+/// X-5: one "not run yet" result for a step that runs later and a command the window kept.
+#[test]
+fn not_run_yet_is_one_marker() {
+    assert!(wordcraft_live::is_pending(&wordcraft_live::pending_outcome()));
+    assert!(wordcraft_live::is_pending(&json!({"queued": true})), "W2's queue reads the same");
+    assert!(!wordcraft_live::is_pending(&json!({"step": "undone"})));
 }
 
 /// W1-9: every registered command has a step kind from the table (design 4.1).
@@ -1151,8 +1237,23 @@ fn step_refusals_have_failure_codes() {
 /// `WORDCRAFT_BLESS_EXTRAS=1`.
 #[test]
 fn extras_types_are_pinned() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../doc/src");
-    let now = serde_types(&dir).join("\n") + "\n";
+    // wordcraft-doc and every crate of this workspace it depends on whose types it uses
+    // (wordcraft-geom), read from its manifest so a new one is pinned too (review G-8).
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let manifest = std::fs::read_to_string(crates.join("doc/Cargo.toml")).unwrap();
+    let deps = manifest.split("[dependencies]").nth(1).unwrap().split("\n[").next().unwrap();
+    let mut dirs = vec![("doc".to_owned(), crates.join("doc/src"))];
+    for line in deps.lines() {
+        if let Some(name) = line.split('=').next().map(str::trim).and_then(|n| n.strip_prefix("wordcraft-")) {
+            dirs.push((name.to_owned(), crates.join(name).join("src")));
+        }
+    }
+    assert!(dirs.iter().any(|(n, _)| n == "geom"), "{dirs:?}");
+    let mut lines = Vec::new();
+    for (name, dir) in &dirs {
+        lines.extend(serde_types(dir).into_iter().map(|l| format!("{name}/{l}")));
+    }
+    let now = lines.join("\n") + "\n";
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/it/extras-types-x{}.txt", extras::EXTRAS_FORMAT));
     if std::env::var_os("WORDCRAFT_BLESS_EXTRAS").is_some() && !path.exists() {
         std::fs::write(&path, &now).unwrap();

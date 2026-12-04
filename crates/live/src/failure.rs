@@ -74,6 +74,9 @@ pub enum StepFailure {
     Rate,
     /// An Undo (or Redo) of a step would change `kind`, which someone else changed since.
     UndoConflict { kind: &'static str },
+    /// The blob store did not take the step's bytes (review G-3): nothing was sent, and the
+    /// bytes never go inline over the cap instead. Trying again may work.
+    UploadFailed,
 }
 
 impl StepFailure {
@@ -82,6 +85,7 @@ impl StepFailure {
     /// refusal that is not a step's.
     pub fn of_map_error(e: &crate::MapError) -> Option<StepFailure> {
         match e {
+            crate::MapError::Step { why: crate::extras::ExtrasError::Upload(_), .. } => Some(StepFailure::UploadFailed),
             crate::MapError::Step { .. } | crate::MapError::NoSpace { .. } => Some(StepFailure::NotShared),
             crate::MapError::Live(_) => Some(StepFailure::ReplicaBroken),
             crate::MapError::NotShareable { .. } => None,
@@ -103,6 +107,7 @@ impl StepFailure {
             StepFailure::Unavailable => "unavailable",
             StepFailure::Rate => "rate",
             StepFailure::UndoConflict { .. } => "undo_conflict",
+            StepFailure::UploadFailed => "upload_failed",
         }
     }
 
@@ -125,7 +130,8 @@ impl StepFailure {
             | StepFailure::ReplicaBroken
             | StepFailure::Retry
             | StepFailure::NotShared
-            | StepFailure::Rate => STEP_FAILED,
+            | StepFailure::Rate
+            | StepFailure::UploadFailed => STEP_FAILED,
         }
     }
 }
@@ -146,4 +152,21 @@ pub fn what_key(kind: &str) -> &'static str {
         "design" => "the slide design",
         _ => "the document",
     }
+}
+
+/// The key of the one "not run yet" result (review X-5): a command [`crate::LiveEditing::run`]
+/// accepted as a step that runs on a later pump (asked for the lock, waiting for another
+/// editor's step, or for the room to drain), or one the window kept to run later (lane W2's
+/// queue). Its result comes later ([`crate::LiveEditing::take_step_results`]).
+pub const PENDING: &str = "queued";
+
+/// The result of a command that has not run yet ([`PENDING`]).
+pub fn pending_outcome() -> serde_json::Value {
+    serde_json::json!({ PENDING: true })
+}
+
+/// Whether `result` says the command has not run yet ([`pending_outcome`]), so nothing that
+/// follows a command's own result (a selection, Recently Used) may act on it.
+pub fn is_pending(result: &serde_json::Value) -> bool {
+    result.get(PENDING).and_then(serde_json::Value::as_bool) == Some(true)
 }

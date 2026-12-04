@@ -76,6 +76,12 @@ pub const STEP_SLOW: &[&str] = &[
     "styles.copyFrom",
 ];
 
+/// Whether command `id` can bring new bytes (a picture, a file, a paste) that may go to the blob
+/// store under its grant: it asks for the long lease (review G-3).
+pub fn may_upload(id: &str) -> bool {
+    kind_of(id) == "picture" || id.starts_with("edit.paste") || ["picture", "image", "media", "object", "file"].iter().any(|w| id.contains(w))
+}
+
 /// The class of command `id` in `registry`. An id the registry does not know is
 /// [`Class::Generic`]: it may change anything, so it may only run as a step.
 pub fn class_of(registry: &Registry, id: &str) -> Class {

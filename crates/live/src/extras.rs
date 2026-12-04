@@ -45,6 +45,15 @@
 //! only its [`BlobRef`] is written. A picture a changed body paragraph shows travels with that
 //! paragraph (its `"md"` attribute, W12), so it is not written again here (`Opts::carried`).
 //!
+//! A value too large for any part of a step (design 12, review G-2) goes to the blob store as
+//! its JSON text and is written as `{"valueBlob": <BlobRef>}` ([`blob_value`]); every reader
+//! takes it back first ([`resolve`]).
+//!
+//! The rules for the store (review G-3): an upload that fails is an error, never bytes written
+//! inline over the cap instead ([`ExtrasError::Upload`]); bytes read back must match their
+//! sha256; and a reference the store cannot resolve yet is [`ExtrasError::BlobMissing`], which a
+//! reader keeps and tries again ([`unresolved`]), never a value silently left out.
+//!
 //! # Total
 //!
 //! [`diff`] checks its own result: it applies the values it found to a copy of `before` and
@@ -75,7 +84,9 @@ use wordcraft_engine::cmd::insert::{base64_decode, base64_encode};
 /// room. The golden test `extras_shape_is_pinned` fails when the shape moves without a bump.
 ///
 /// 2: a leading `_` in an id is escaped (`%5F`); bytes over [`INLINE_MAX`] are a [`BlobRef`].
-pub const EXTRAS_FORMAT: u32 = 2;
+/// 3: a value too large for a step's part is a `{"valueBlob": <BlobRef>}` ([`blob_value`]); the
+/// type pin covers `wordcraft-geom` too.
+pub const EXTRAS_FORMAT: u32 = 3;
 
 /// The replica schema WordCraft names in its handshake once steps are on: `wordcraft/2_x<N>`,
 /// `N` being [`EXTRAS_FORMAT`].
@@ -134,8 +145,84 @@ impl BlobRef {
 pub trait BlobStore {
     /// Keep `bytes`; their reference.
     fn put(&self, bytes: &Arc<Vec<u8>>, mime: &str) -> Result<BlobRef, String>;
-    /// The bytes `blob` names, when the store has them.
+    /// The bytes `blob` names, when the store has them now. The caller checks them against the
+    /// reference's sha256 ([`fetch`]).
     fn get(&self, blob: &BlobRef) -> Option<Arc<Vec<u8>>>;
+    /// Whether there is a store at all. Without one every value is written inline; with one, an
+    /// upload that fails is an error, never an inline value instead.
+    fn available(&self) -> bool {
+        true
+    }
+}
+
+/// The bytes `blob` names, read from `blobs` and checked against its sha256 and length: `None`
+/// while the store does not have them, or has other bytes under that name.
+pub fn fetch(blobs: &dyn BlobStore, blob: &BlobRef) -> Option<Arc<Vec<u8>>> {
+    let bytes = blobs.get(blob)?;
+    let r = BlobRef::of(&bytes, &blob.mime);
+    if r.sha256 == blob.sha256 && r.len == blob.len {
+        Some(bytes)
+    } else {
+        log::warn!("live: the blob store gave other bytes for {}", blob.sha256);
+        None
+    }
+}
+
+/// How many times an upload is tried before the step fails ([`ExtrasError::Upload`]).
+pub const UPLOAD_TRIES: usize = 2;
+
+/// Keep `bytes` in `blobs`, tried [`UPLOAD_TRIES`] times.
+fn upload(blobs: &dyn BlobStore, bytes: &Arc<Vec<u8>>, mime: &str) -> Result<BlobRef, ExtrasError> {
+    let mut why = String::new();
+    for _ in 0..UPLOAD_TRIES {
+        match blobs.put(bytes, mime) {
+            Ok(r) => return Ok(r),
+            Err(e) => why = e,
+        }
+    }
+    Err(ExtrasError::Upload(why))
+}
+
+/// The key of a value kept in the blob store as its JSON text ([`blob_value`]).
+pub const VALUE_BLOB: &str = "valueBlob";
+
+/// `value` kept in the blob store as its JSON text, written as `{"valueBlob": <BlobRef>}`: for a
+/// value no part of a step can hold.
+pub fn blob_value(value: &Value, blobs: &dyn BlobStore) -> Result<Value, ExtrasError> {
+    if !blobs.available() {
+        return Err(ExtrasError::Upload("no blob store".to_owned()));
+    }
+    let text = Arc::new(value.to_string().into_bytes());
+    let r = upload(blobs, &text, "application/json")?;
+    Ok(json!({ VALUE_BLOB: r }))
+}
+
+/// The value a `{"valueBlob": …}` names, read back from `blobs`; any other value as it is.
+pub fn resolve<'v>(key: &str, value: &'v Value, blobs: &dyn BlobStore) -> Result<std::borrow::Cow<'v, Value>, ExtrasError> {
+    let Some(r) = value_blob(value) else { return Ok(std::borrow::Cow::Borrowed(value)) };
+    let r: BlobRef = from_json(key, r)?;
+    let bytes = fetch(blobs, &r).ok_or_else(|| ExtrasError::BlobMissing { key: key.to_owned() })?;
+    serde_json::from_slice(&bytes).map(std::borrow::Cow::Owned).map_err(|e| ExtrasError::Read { key: key.to_owned(), why: e.to_string() })
+}
+
+fn value_blob(value: &Value) -> Option<&Value> {
+    match value {
+        Value::Object(m) if m.len() == 1 => m.get(VALUE_BLOB),
+        _ => None,
+    }
+}
+
+/// The keys of `values` that name blobs the store cannot give back now (not there yet, or other
+/// bytes): what a replica must wait for, and try again, before it shows or saves them.
+pub fn unresolved<'a>(values: impl IntoIterator<Item = (&'a str, &'a Value)>, blobs: &dyn BlobStore) -> Vec<String> {
+    values
+        .into_iter()
+        .filter(|(k, v)| {
+            let blob = value_blob(v).or_else(|| (k.starts_with(MEDIA) || k.starts_with(PASSTHROUGH)).then_some(*v).filter(|v| v.is_object()));
+            blob.and_then(|b| serde_json::from_value::<BlobRef>(b.clone()).ok()).is_some_and(|r| fetch(blobs, &r).is_none())
+        })
+        .map(|(k, _)| k.to_owned())
+        .collect()
 }
 
 /// No blob store: every value is written inline.
@@ -148,6 +235,9 @@ impl BlobStore for NoBlobs {
     }
     fn get(&self, _: &BlobRef) -> Option<Arc<Vec<u8>>> {
         None
+    }
+    fn available(&self) -> bool {
+        false
     }
 }
 
@@ -212,6 +302,14 @@ pub enum ExtrasError {
     /// The values found would not rebuild the document exactly: the field named still differs.
     #[error("the extras values do not carry the change to {0} exactly")]
     NotExact(&'static str),
+    /// The blob store did not take bytes (review G-3): nothing is sent, and they never go
+    /// inline instead.
+    #[error("the blob store did not take the bytes: {0}")]
+    Upload(String),
+    /// The blob store does not have the bytes a value names yet (or gave other bytes): the
+    /// reader waits and tries again.
+    #[error("extras value {key} names a blob the store does not have yet")]
+    BlobMissing { key: String },
 }
 
 fn to_json<T: Serialize>(v: &T, what: &str) -> Result<Value, ExtrasError> {
@@ -363,16 +461,15 @@ fn mime_of(name: &str) -> &'static str {
     }
 }
 
-/// Bytes as a value: base64 up to `opts.inline_max`, else the [`BlobRef`] of a copy in the blob
-/// store (inline when there is none).
-fn bytes_value(name: &str, b: &Arc<Vec<u8>>, opts: Opts<'_>) -> Value {
-    if b.len() > opts.inline_max {
-        match opts.blobs.put(b, mime_of(name)) {
-            Ok(r) => return serde_json::to_value(r).unwrap_or(Value::Null),
-            Err(e) => log::debug!("live: {name} stays inline: {e}"),
-        }
+/// Bytes as a value: base64 up to `opts.inline_max` (or when there is no blob store), else the
+/// [`BlobRef`] of a copy in the blob store. An upload that fails is an error: the bytes never go
+/// inline over the cap instead (review G-3).
+fn bytes_value(name: &str, b: &Arc<Vec<u8>>, opts: Opts<'_>) -> Result<Value, ExtrasError> {
+    if b.len() > opts.inline_max && opts.blobs.available() {
+        let r = upload(opts.blobs, b, mime_of(name))?;
+        return to_json(&r, name);
     }
-    Value::String(base64_encode(b))
+    Ok(Value::String(base64_encode(b)))
 }
 
 fn bytes_of(key: &str, v: &Value, blobs: &dyn BlobStore) -> Result<Arc<Vec<u8>>, ExtrasError> {
@@ -381,7 +478,7 @@ fn bytes_of(key: &str, v: &Value, blobs: &dyn BlobStore) -> Result<Arc<Vec<u8>>,
         Value::String(s) => base64_decode(s).map(Arc::new).ok_or_else(|| bad("not base64")),
         Value::Object(_) => {
             let r: BlobRef = from_json(key, v)?;
-            blobs.get(&r).ok_or_else(|| bad("the blob store does not have it"))
+            fetch(blobs, &r).ok_or_else(|| ExtrasError::BlobMissing { key: key.to_owned() })
         }
         _ => Err(bad("not bytes")),
     }
@@ -417,11 +514,11 @@ fn bytes_diff(
     carried: impl Fn(&str) -> bool,
     opts: Opts<'_>,
     out: &mut Vec<Write>,
-) {
+) -> Result<(), ExtrasError> {
     for (k, b) in after {
         let same = before.get(k).is_some_and(|was| Arc::ptr_eq(was, b) || was == b);
         if !same && !carried(k) {
-            out.push((format!("{prefix}{k}"), bytes_value(k, b, opts)));
+            out.push((format!("{prefix}{k}"), bytes_value(k, b, opts)?));
         }
     }
     for k in before.keys() {
@@ -429,6 +526,7 @@ fn bytes_diff(
             out.push((format!("{prefix}{k}"), Value::Null));
         }
     }
+    Ok(())
 }
 
 /// A whole field's write when it changed.
@@ -556,8 +654,8 @@ fn raw_diff(before: &Document, after: &Document, opts: Opts<'_>) -> Result<Vec<W
     map_diff(PART, &before.parts, &after.parts, |x, y| x == y, |p| to_json(p, PART), &mut out)?;
     map_diff(COMMENT, &before.comments, &after.comments, |x, y| x == y, |c| to_json(c, COMMENT), &mut out)?;
     let carried = |name: &str| opts.carried.is_some_and(|c| c.contains(name));
-    bytes_diff(MEDIA, &before.media, &after.media, carried, opts, &mut out);
-    bytes_diff(PASSTHROUGH, &before.passthrough, &after.passthrough, |_| false, opts, &mut out);
+    bytes_diff(MEDIA, &before.media, &after.media, carried, opts, &mut out)?;
+    bytes_diff(PASSTHROUGH, &before.passthrough, &after.passthrough, |_| false, opts, &mut out)?;
     Ok(out)
 }
 
@@ -568,8 +666,9 @@ pub fn apply(doc: &mut Document, key: &str, value: &Value) -> Result<(), ExtrasE
     apply_with(doc, key, value, &NoBlobs)
 }
 
-/// [`apply`], reading a [`BlobRef`] from `blobs`.
+/// [`apply`], reading a [`BlobRef`] (and a value kept as a blob, [`resolve`]) from `blobs`.
 pub fn apply_with(doc: &mut Document, key: &str, value: &Value, blobs: &dyn BlobStore) -> Result<(), ExtrasError> {
+    let value = &*resolve(key, value, blobs)?;
     match key {
         SECTION => doc.last_section = whole(key, value)?,
         SETTINGS => doc.settings = whole(key, value)?,
@@ -737,10 +836,10 @@ pub fn all_with(doc: &Document, opts: Opts<'_>) -> Result<Vec<Write>, ExtrasErro
         out.push((format!("{COMMENT}{id}"), to_json(c, COMMENT)?));
     }
     for (k, b) in &doc.media {
-        out.push((format!("{MEDIA}{k}"), bytes_value(k, b, opts)));
+        out.push((format!("{MEDIA}{k}"), bytes_value(k, b, opts)?));
     }
     for (k, b) in &doc.passthrough {
-        out.push((format!("{PASSTHROUGH}{k}"), bytes_value(k, b, opts)));
+        out.push((format!("{PASSTHROUGH}{k}"), bytes_value(k, b, opts)?));
     }
     Ok(out)
 }
@@ -781,9 +880,9 @@ pub fn value_of(doc: &Document, key: &str, opts: Opts<'_>) -> Result<Value, Extr
             } else if let Some(id) = key.strip_prefix(COMMENT) {
                 doc.comments.get(&numbered(id)?).map(|c| to_json(c, COMMENT)).transpose()?.unwrap_or(Value::Null)
             } else if let Some(name) = key.strip_prefix(MEDIA) {
-                doc.media.get(name).map_or(Value::Null, |b| bytes_value(name, b, opts))
+                doc.media.get(name).map(|b| bytes_value(name, b, opts)).transpose()?.unwrap_or(Value::Null)
             } else if let Some(name) = key.strip_prefix(PASSTHROUGH) {
-                doc.passthrough.get(name).map_or(Value::Null, |b| bytes_value(name, b, opts))
+                doc.passthrough.get(name).map(|b| bytes_value(name, b, opts)).transpose()?.unwrap_or(Value::Null)
             } else {
                 return Err(ExtrasError::UnknownKey(key.to_owned()));
             }
