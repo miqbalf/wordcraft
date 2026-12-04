@@ -1,5 +1,6 @@
 //! The mapping between a WordCraft document and the shared block document: seeding, local
 //! edits going out, remote edits coming in, and two real sessions converging.
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use craft_collab::{BlockChange, LiveDoc};
@@ -331,6 +332,23 @@ fn random_body_command(rng: &mut Rng, styles: &[String]) -> (&'static str, Value
 
 /// [`converge_on`] with the commands `command` picks.
 fn converge_with(file: &Document, seed: u64, steps: usize, n: usize, command: fn(&mut Rng, &[String]) -> (&'static str, Value)) -> usize {
+    converge_counting(file, seed, steps, n, command, &mut BTreeMap::new())
+}
+
+/// The name a run is counted under: Replace All with `^p` apart from the rest.
+fn tally_key(id: &str, params: &Value) -> String {
+    if id == "edit.replaceAll" && params["with"] == "^p" { format!("{id} ^p") } else { id.to_string() }
+}
+
+/// [`converge_with`], adding to `sent` each command's runs (by [`tally_key`]) that sent an update.
+fn converge_counting(
+    file: &Document,
+    seed: u64,
+    steps: usize,
+    n: usize,
+    command: fn(&mut Rng, &[String]) -> (&'static str, Value),
+    sent: &mut BTreeMap<String, usize>,
+) -> usize {
     let file = file.clone();
     // Styles the file already has, so applying one changes the paragraph only.
     let styles: Vec<String> =
@@ -351,7 +369,11 @@ fn converge_with(file: &Document, seed: u64, steps: usize, n: usize, command: fn
         }
         random_selection(&mut peers[k], &mut rng);
         let (id, params) = command(&mut rng, &styles);
+        let key = tally_key(id, &params);
         let out = peers[k].run(id, params);
+        if !out.is_empty() {
+            *sent.entry(key).or_default() += 1;
+        }
         broadcast(&mut inbox, k, out);
         commands += 1;
     }
@@ -406,8 +428,25 @@ fn two_sessions_converge_on_the_sample() {
 #[test]
 fn three_sessions_converge_with_the_body_commands() {
     let file = seed_docx("# Title\n\nAlpha beta gamma\n\n- one item\n- two item\n    - inner item\n\nDelta epsilon zeta\n\nLast tale\n");
+    let mut sent = BTreeMap::new();
     for seed in 300..316 {
-        converge_with(&file, seed, 200, 3, random_body_command);
+        converge_counting(&file, seed, 200, 3, random_body_command, &mut sent);
+    }
+    // Each command was exercised: some of its runs sent an update (a command that always failed
+    // would send nothing and pass unnoticed).
+    for id in [
+        "edit.replaceAll",
+        "edit.replaceAll ^p",
+        "para.sort",
+        "format.set",
+        "para.set",
+        "para.tabs",
+        "insert.link",
+        "insert.removeLink",
+        "para.listLevel",
+        "insert.blankPage",
+    ] {
+        assert!(sent.get(id).is_some_and(|&n| n > 0), "{id} never sent an update: {sent:?}");
     }
 }
 
