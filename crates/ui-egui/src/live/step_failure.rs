@@ -1,0 +1,139 @@
+//! Why a step did not happen, and what the holder is told: one table for the step machine and the
+//! window. Plain Rust with no UI dependency, written to move as it is into `wordcraft-live`
+//! (lane W1, next to its `STEP_FAILED`), where both the driver and the window read it; until
+//! then it lives here. English strings are the translation keys; the window looks them up.
+
+/// The holder's text when a step could not be made: the lock was lost or timed out, the link
+/// dropped, the relay refused it, or its change could not be carried exactly. The same constant
+/// and English as `wordcraft_live::STEP_FAILED` (W1), so the key cannot drift.
+pub const STEP_FAILED: &str = "That change could not be made, try again.";
+/// The change is larger than one step takes.
+pub const STEP_TOO_LARGE: &str = "That change is too large to make while others are editing.";
+/// No link to the other editors (the same English as craft-live's `ORDERED_OFFLINE`).
+pub const STEP_OFFLINE: &str = "This change needs the connection to the other editors. Try again once you are reconnected.";
+/// Steps are off because someone in the room runs an older editor.
+pub const STEP_OLD_CLIENT: &str =
+    "This feature is paused because someone in the file uses an older version of the editor. It works again when they reload.";
+/// Steps are off because no document service that can save them is in the room.
+pub const STEP_NO_SERVICE: &str = "This feature needs the document service, which is not running right now. Try again in a moment.";
+/// An Undo of a step that someone else's later step overlaps; `{what}` from [`what_key`].
+pub const STEP_UNDO_CONFLICT: &str = "This Undo would change {what}, which someone else has changed since. It wasn't undone.";
+
+/// Why the room takes no steps now: the `reason` expected next to `steps_available()`
+/// (`Joined.step.reason`, `RoomCaps.reason`; review X-1, lanes R1/R2/W1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepsOff {
+    /// Someone in the room runs an editor that names no schema or an older one.
+    OldClient,
+    /// No step-capable document service is in the room.
+    NoService,
+}
+
+impl StepsOff {
+    /// From the wire's `reason` (`old_client`, `no_service`); anything else is unknown.
+    pub fn from_wire(reason: &str) -> Option<StepsOff> {
+        match reason {
+            "old_client" => Some(StepsOff::OldClient),
+            "no_service" => Some(StepsOff::NoService),
+            _ => None,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            StepsOff::OldClient => "old_client",
+            StepsOff::NoService => "no_service",
+        }
+    }
+}
+
+/// Why this editor's own step did not happen (design 2.7 holder table, section 3, review X-2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepFailure {
+    /// Asked for 10 s without a grant (`GIVE_UP_MS`).
+    GaveUp,
+    /// The lease ran out before the op was ordered.
+    Timeout,
+    /// `lock_lost`, or the relay fenced the op.
+    LockLost,
+    /// The link dropped before the op was ordered.
+    LinkLost,
+    /// The replica broke while the step ran.
+    ReplicaBroken,
+    /// The relay could not take the lock now (`retry`; Valkey unreachable).
+    Retry,
+    /// The change could not be carried exactly (`MapError::Step`, `MapError::NoSpace`).
+    NotShared,
+    /// Larger than the room takes in one step (`max_bytes` measured here, or `step_too_large`).
+    TooLarge,
+    /// No link to the other editors.
+    Offline,
+    /// `step_unavailable`: the room takes no steps now; why is [`StepsOff`], read from the room.
+    Unavailable,
+    /// `step_rate`: the guard against a client looping. Owner decision (design section 12): no
+    /// user-visible rate limit, so it reads as any other failure.
+    Rate,
+    /// An Undo (or Redo) of a step would change `kind`, which someone else changed since.
+    UndoConflict { kind: &'static str },
+}
+
+impl StepFailure {
+    /// The outcome named in the host report and the log.
+    pub fn code(self) -> &'static str {
+        match self {
+            StepFailure::GaveUp => "gave_up",
+            StepFailure::Timeout => "timeout",
+            StepFailure::LockLost => "lock_lost",
+            StepFailure::LinkLost => "link_lost",
+            StepFailure::ReplicaBroken => "replica_broken",
+            StepFailure::Retry => "retry",
+            StepFailure::NotShared => "not_shared",
+            StepFailure::TooLarge => "too_large",
+            StepFailure::Offline => "offline",
+            StepFailure::Unavailable => "unavailable",
+            StepFailure::Rate => "rate",
+            StepFailure::UndoConflict { .. } => "undo_conflict",
+        }
+    }
+
+    /// The English text (the translation key) the holder is told, given why the room takes no
+    /// steps when it said. [`STEP_UNDO_CONFLICT`] has a `{what}` to fill.
+    pub fn text_key(self, off: Option<StepsOff>) -> &'static str {
+        match self {
+            StepFailure::TooLarge => STEP_TOO_LARGE,
+            StepFailure::Offline => STEP_OFFLINE,
+            StepFailure::Unavailable => match off {
+                Some(StepsOff::OldClient) => STEP_OLD_CLIENT,
+                Some(StepsOff::NoService) => STEP_NO_SERVICE,
+                None => STEP_FAILED,
+            },
+            StepFailure::UndoConflict { .. } => STEP_UNDO_CONFLICT,
+            StepFailure::GaveUp
+            | StepFailure::Timeout
+            | StepFailure::LockLost
+            | StepFailure::LinkLost
+            | StepFailure::ReplicaBroken
+            | StepFailure::Retry
+            | StepFailure::NotShared
+            | StepFailure::Rate => STEP_FAILED,
+        }
+    }
+}
+
+/// The `{what}` phrase for a step's `kind` (design 4.1), English; the window translates it in
+/// context `step`.
+pub fn what_key(kind: &str) -> &'static str {
+    match kind {
+        "layout" => "the page layout",
+        "headers" => "headers and footers",
+        "styles" => "the styles",
+        "lists" => "the list formatting",
+        "table" => "a table",
+        "picture" => "a picture",
+        "refs" => "references and fields",
+        "review" => "comments and changes",
+        "sheet" => "the sheets",
+        "design" => "the slide design",
+        _ => "the document",
+    }
+}
