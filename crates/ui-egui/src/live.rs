@@ -510,7 +510,15 @@ impl WordApp {
                 self.host_document = Some(link.document);
             }
         }
-        let mut notices: Vec<String> = link.editing.take_live_notices().iter().map(live_notice_text).collect();
+        // A step's failure is shown once, from its `StepEvent::Failed` (`steps::take_event`), not
+        // again from the notice `wordcraft-live` may push for it.
+        let mut notices: Vec<String> = link
+            .editing
+            .take_live_notices()
+            .iter()
+            .filter(|n| !matches!(n, wordcraft_live::LiveNotice::Text(line) if steps::is_step_failure_notice(line)))
+            .map(live_notice_text)
+            .collect();
         if let LiveStatus::Live { saved_at: Some(etag) } = link.editing.status()
             && link.saved.as_ref().is_none_or(|(e, _)| e != etag)
         {

@@ -105,7 +105,11 @@ impl WordApp {
 
     /// What [`WordApp::run`] does with a command's result: recent fonts, the inserted picture
     /// selected, the proofing and accessibility panes, the clipboard's explanation, report dialogs.
-    fn after_run(&mut self, id: &str, applied: Option<String>, r: Result<Value, String>) -> Result<Value, String> {
+    /// A command that has not run yet (kept for a step, or waiting for the step lock) gets none.
+    pub(crate) fn after_run(&mut self, id: &str, applied: Option<String>, r: Result<Value, String>) -> Result<Value, String> {
+        if r.as_ref().is_ok_and(crate::live::steps::is_queued) {
+            return r;
+        }
         if let (Ok(_), Some(name)) = (&r, applied) {
             push_recent_font(&mut self.ui.recent_fonts, &name);
         }
