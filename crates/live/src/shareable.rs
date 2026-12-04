@@ -106,9 +106,10 @@ pub const SHAREABLE: &[&str] = &[
     "para.moveDown",
     // Body text and formatting only (live unblock A, audit 1.3 rows 23-31). What one of these
     // can also reach outside the body is refused by the safety net in `local.rs`, with its
-    // notice: a match in a header, note or text box (Replace All), a new default tab stop
-    // (Tabs: document settings), a new default language (Language: the styles), a link to a
-    // heading or bookmark (Link: it adds a bookmark).
+    // notice: a replace that takes out a field or other inline object, a new default tab stop
+    // (Tabs: document settings), a new default language or the whole document's (Language:
+    // the styles, headers and notes), a link to a heading or bookmark (Link: it adds a
+    // bookmark). Replace works in the story the caret is in, so in the body while live.
     "edit.replace",
     "edit.replaceAll",
     // The Font and Paragraph dialogs' OK, and tab stops from the Tabs dialog and the ruler.
