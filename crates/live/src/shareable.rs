@@ -104,6 +104,33 @@ pub const SHAREABLE: &[&str] = &[
     "para.outlineLevel",
     "para.moveUp",
     "para.moveDown",
+    // Body text and formatting only (live unblock A, audit 1.3 rows 23-31). What one of these
+    // can also reach outside the body is refused by the safety net in `local.rs`, with its
+    // notice: a match in a header, note or text box (Replace All), a new default tab stop
+    // (Tabs: document settings), a new default language (Language: the styles), a link to a
+    // heading or bookmark (Link: it adds a bookmark).
+    "edit.replace",
+    "edit.replaceAll",
+    // The Font and Paragraph dialogs' OK, and tab stops from the Tabs dialog and the ruler.
+    "format.set",
+    "para.set",
+    "para.tabs",
+    // Ctrl+Alt+1..3, as the style gallery (`para.style`) applies them.
+    "para.heading1",
+    "para.heading2",
+    "para.heading3",
+    // A symbol is text, in its own font; a page break is the character Ctrl+Enter types.
+    "insert.symbol",
+    "insert.pageBreak",
+    "insert.blankPage",
+    // A link to a web address is a character property (with the `Hyperlink` style's id).
+    "insert.link",
+    "insert.removeLink",
+    // The level is the paragraph's own list reference; Sort moves paragraphs as Move Up does.
+    "para.listLevel",
+    "para.sort",
+    // The proofing language of the selection is a character property.
+    "review.language",
     // Clipboard. Copy changes nothing, so it needs no entry.
     "edit.cut",
     "edit.paste",

@@ -9,6 +9,7 @@ use wordcraft_engine::io::{open_bytes, save_bytes};
 use wordcraft_engine::{EditObserver, Selection, Session};
 use wordcraft_live::{LiveMap, LocalEdit, MapError, RECOVERED_STYLE, RECOVERED_STYLE_ID, Refusal, assign_seed_pids, is_shareable, seed_blocks};
 
+mod commands;
 mod pump;
 #[cfg(feature = "native-hub")]
 mod relay;
