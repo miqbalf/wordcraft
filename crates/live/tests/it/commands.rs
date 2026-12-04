@@ -441,3 +441,46 @@ fn removing_a_link_without_the_hyperlink_style_leaves_plain_text() {
     }
 }
 
+/// A file with a section break on the second of three paragraphs.
+fn sectioned() -> Document {
+    let mut doc = plain(&["cherry", "apple", "banana", "Last"]);
+    if let Block::Para(p) = std::sync::Arc::make_mut(&mut doc.body[1]) {
+        p.section = Some(Box::default());
+    }
+    doc
+}
+
+fn sections(doc: &Document) -> usize {
+    doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.section.is_some()).count()
+}
+
+/// Sorting a range that holds a section break keeps exactly one break in it, on both editors.
+#[test]
+fn a_sort_over_a_section_break_keeps_one_break() {
+    let (mut a, mut b) = (Peer::join(&sectioned(), 1), Peer::join(&sectioned(), 2));
+    select_paras(&mut a, 0, 2);
+    let out = a.run("para.sort", json!({}));
+    assert_eq!(a.refused, 0, "shared");
+    exchange(&mut a, &mut b, out, Vec::new());
+    assert_converged(&a, &b, "sort over a section break");
+    assert_eq!(texts(&b.s.doc), ["apple", "banana", "cherry", "Last"]);
+    assert_eq!(sections(&b.s.doc), 1);
+    assert!(para(&b.s.doc, 1).section.is_some(), "the break stays in its place");
+}
+
+/// Two editors sorting the same range with a section break at once: they converge, and the
+/// range still holds exactly one break.
+#[test]
+fn two_sorts_over_a_section_break_keep_one_break() {
+    let (mut a, mut b) = (Peer::join(&sectioned(), 1), Peer::join(&sectioned(), 2));
+    select_paras(&mut a, 0, 2);
+    select_paras(&mut b, 0, 2);
+    let from_a = a.run("para.sort", json!({}));
+    let from_b = b.run("para.sort", json!({"descending": true}));
+    exchange(&mut a, &mut b, from_a, from_b);
+    assert_converged(&a, &b, "two sorts over a section break");
+    assert_eq!(sections(&a.s.doc), 1, "{:?}", texts(&a.s.doc));
+    let mut got = texts(&a.s.doc);
+    got.sort();
+    assert_eq!(got, ["Last", "apple", "banana", "cherry"], "every paragraph once");
+}
