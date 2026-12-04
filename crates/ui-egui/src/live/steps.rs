@@ -428,19 +428,51 @@ enum Top {
     Between { before: Option<u64>, after: Option<u64>, nth: usize },
 }
 
+/// What a kept table position expects of its table: the number of cells in each row and the
+/// target cell's text. The document model gives tables no id (the replica's table ids are
+/// `wordcraft-live`'s), so this tells a step that changed the table, or put another table in its
+/// place, from one that did not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TableFp {
+    shape: Vec<usize>,
+    cell: String,
+}
+
+fn table_fp(table: &wordcraft_doc::Table, inner: &[u32]) -> Option<TableFp> {
+    let row = table.rows.get(*inner.first()? as usize)?;
+    let cell = row.cells.get(*inner.get(1)? as usize)?;
+    let text = cell.blocks.iter().filter_map(|b| b.as_para()).map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
+    Some(TableFp { shape: table.rows.iter().map(|r| r.cells.len()).collect(), cell: text })
+}
+
 /// A body position kept for the replay: its top-level block ([`Top`]), the path inside it (a
-/// table's `[row, cell, block, …]`), and the offset (characters in a top-level paragraph, bytes
-/// in a nested one).
+/// table's `[row, cell, block, …]`), the offset in characters, and for a table position the
+/// table it expects ([`TableFp`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Anchor {
     top: Top,
     inner: Vec<u32>,
     off: usize,
+    fp: Option<TableFp>,
 }
 
 /// A top-level block that anchors by id.
 fn anchor_pid(block: &wordcraft_doc::Block) -> Option<u64> {
     block.as_para().map(|p| p.pid).filter(|pid| *pid != 0)
+}
+
+/// Characters in `text` before byte `off` (clamped, and floored to a character).
+fn chars_before(text: &str, off: usize) -> usize {
+    let mut off = off.min(text.len());
+    while !text.is_char_boundary(off) {
+        off -= 1;
+    }
+    text[..off].chars().count()
+}
+
+/// The byte offset of character `chars` in `text`, clamped to its end.
+fn byte_of(text: &str, chars: usize) -> usize {
+    text.char_indices().nth(chars).map_or(text.len(), |(o, _)| o)
 }
 
 fn anchor_of(doc: &wordcraft_doc::Document, pos: &Pos) -> Option<Anchor> {
@@ -455,50 +487,66 @@ fn anchor_of(doc: &wordcraft_doc::Document, pos: &Pos) -> Option<Anchor> {
         && let Some(pid) = anchor_pid(block)
     {
         let (_, chars) = caret_of(doc, pos)?;
-        return Some(Anchor { top: Top::Para(pid), inner: Vec::new(), off: chars });
+        return Some(Anchor { top: Top::Para(pid), inner: Vec::new(), off: chars, fp: None });
     }
     let before_at = doc.body.iter().take(i).rposition(|b| anchor_pid(b).is_some());
     let before = before_at.and_then(|b| doc.body.get(b)).and_then(|b| anchor_pid(b));
     let after = doc.body.iter().skip(i + 1).find_map(|b| anchor_pid(b));
     let from = before_at.map_or(0, |b| b + 1);
     let nth = doc.body.iter().take(i).skip(from).filter(|b| anchor_pid(b).is_none()).count();
-    Some(Anchor { top: Top::Between { before, after, nth }, inner: inner.to_vec(), off: pos.off })
+    let off = doc.para_at(pos).map_or(pos.off, |p| chars_before(&p.text, pos.off));
+    let fp = block.as_table().and_then(|t| table_fp(t, inner));
+    Some(Anchor { top: Top::Between { before, after, nth }, inner: inner.to_vec(), off, fp })
 }
 
-/// The anchor back as a position in `doc` as it is now; `None` when its block is gone.
+/// The anchor back as a position in `doc` as it is now; `None` when its block is gone, or its
+/// table is not the one it was made in ([`TableFp`]).
 fn place(doc: &wordcraft_doc::Document, a: &Anchor) -> Option<Pos> {
     let index_of = |pid: u64| doc.body.iter().position(|b| anchor_pid(b) == Some(pid));
     let i = match &a.top {
         Top::Para(pid) => {
             let i = index_of(*pid)?;
             let text = &doc.body.get(i)?.as_para()?.text;
-            let off = text.char_indices().nth(a.off).map_or(text.len(), |(o, _)| o);
-            return Some(Pos::body(i, off));
+            return Some(Pos::body(i, byte_of(text, a.off)));
         }
         Top::Between { before, after, nth } => {
             let from = match before {
                 Some(pid) => index_of(*pid)? + 1,
                 None => 0,
             };
-            let mut seen = 0;
-            let mut found = None;
+            let mut gap = Vec::new();
             for (j, b) in doc.body.iter().enumerate().skip(from) {
                 match anchor_pid(b) {
                     Some(pid) if Some(pid) == *after => break,
                     Some(_) => {}
-                    None if seen == *nth => {
-                        found = Some(j);
-                        break;
-                    }
-                    None => seen += 1,
+                    None => gap.push(j),
                 }
             }
-            found?
+            match &a.fp {
+                None => *gap.get(*nth)?,
+                Some(fp) => {
+                    let fits = |j: &usize| doc.body.get(*j).and_then(|b| b.as_table()).and_then(|t| table_fp(t, &a.inner)).as_ref() == Some(fp);
+                    // Its own place first; else the one table in the gap that still fits (a
+                    // table the step put next to it moved it).
+                    match gap.get(*nth).filter(|j| fits(j)) {
+                        Some(j) => *j,
+                        None => {
+                            let mut fit = gap.iter().filter(|j| fits(j));
+                            match (fit.next(), fit.next()) {
+                                (Some(j), None) => *j,
+                                _ => return None,
+                            }
+                        }
+                    }
+                }
+            }
         }
     };
     let mut path = vec![u32::try_from(i).ok()?];
     path.extend_from_slice(&a.inner);
-    Some(Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(path), a.off))
+    let mut pos = Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(path), 0);
+    pos.off = byte_of(&doc.para_at(&pos)?.text, a.off);
+    Some(pos)
 }
 
 /// Every parameter of a command that is a body position, anchored.
@@ -520,6 +568,89 @@ fn placed(doc: &wordcraft_doc::Document, mut params: Value, anchors: &[(String, 
         params[key.as_str()] = serde_json::to_value(pos).ok()?;
     }
     Some(params)
+}
+
+/// How a replayed edit moved the text of top-level paragraphs. A position kept after it was
+/// taken on the screen without that edit, so it is moved the same way before it is placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shift {
+    /// `delta` characters were inserted (or, negative, removed) at character `at` of `pid`.
+    Within { pid: u64, at: usize, delta: isize },
+    /// `pid` was split at `at`; what followed is now the start of `to`.
+    Split { pid: u64, at: usize, to: u64 },
+    /// `pid` was joined onto the end of `to`, which had `base` characters.
+    Join { pid: u64, to: u64, base: usize },
+}
+
+impl Shift {
+    fn apply(self, a: &mut Anchor) {
+        let Top::Para(pid) = a.top else { return };
+        match self {
+            Shift::Within { pid: p, at, delta } if p == pid => {
+                if delta >= 0 {
+                    if a.off >= at {
+                        a.off += delta.unsigned_abs();
+                    }
+                } else {
+                    let gone = delta.unsigned_abs();
+                    if a.off >= at + gone {
+                        a.off -= gone;
+                    } else if a.off > at {
+                        a.off = at;
+                    }
+                }
+            }
+            Shift::Split { pid: p, at, to } if p == pid && a.off >= at => {
+                a.top = Top::Para(to);
+                a.off -= at;
+            }
+            Shift::Join { pid: p, to, base } if p == pid => {
+                a.top = Top::Para(to);
+                a.off += base;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Where the selection starts, as paragraph id and character, with that paragraph's length in
+/// characters and the number of body blocks: what [`shift_of`] compares. Top-level only.
+#[derive(Clone, Copy, Debug)]
+struct Spot {
+    pid: u64,
+    at: usize,
+    len: usize,
+    blocks: usize,
+}
+
+fn para_chars(doc: &wordcraft_doc::Document, pid: u64) -> Option<usize> {
+    doc.body.iter().find_map(|b| b.as_para().filter(|p| p.pid == pid)).map(|p| p.text.chars().count())
+}
+
+fn spot(doc: &wordcraft_doc::Document, sel: &Selection) -> Option<Spot> {
+    let (start, end) = sel.ordered();
+    let (pid, at) = caret_of(doc, &start)?;
+    // A selection over several paragraphs: what an edit does to it is not one shift.
+    (caret_of(doc, &end)?.0 == pid).then_some(())?;
+    Some(Spot { pid, at, len: para_chars(doc, pid)?, blocks: doc.body.len() })
+}
+
+/// The [`Shift`] a replayed edit made, from the selection before it and after it.
+fn shift_of(doc: &wordcraft_doc::Document, before: Spot, sel: &Selection) -> Option<Shift> {
+    let (pid, after) = caret_of(doc, &sel.focus)?;
+    let blocks = doc.body.len();
+    if pid == before.pid && blocks == before.blocks {
+        let len = para_chars(doc, pid)?;
+        let delta = len as isize - before.len as isize;
+        return (delta != 0).then_some(Shift::Within { pid, at: before.at.min(after), delta });
+    }
+    if blocks == before.blocks + 1 && after == 0 && para_chars(doc, before.pid).is_some() {
+        return Some(Shift::Split { pid: before.pid, at: before.at, to: pid });
+    }
+    if blocks + 1 == before.blocks && before.at == 0 && para_chars(doc, before.pid).is_none() {
+        return Some(Shift::Join { pid: before.pid, to: pid, base: after });
+    }
+    None
 }
 
 /// A command that moves the selection without editing.
@@ -867,11 +998,16 @@ impl WordApp {
         self.finish_steps(out);
     }
 
-    /// Tell the notices and replay the kept commands, in order, as if typed now. A kept command
-    /// whose place is gone is left out, never run at a stale position; so is every edit after a
-    /// kept move that could not be placed and that names no place of its own, until the next move
-    /// that can be placed. What was left out, or
-    /// refused when it ran, is told once.
+    /// Tell the notices and replay the kept commands, in order, as if typed now, each with the
+    /// follow-up a typed command gets ([`WordApp::run_kept`]).
+    ///
+    /// - A kept position was taken on a screen that did not show the kept edits before it: it is
+    ///   moved by what those edits did to its paragraph ([`Shift`]) before it is placed.
+    /// - A kept command whose place is gone is left out, never run at a stale position.
+    /// - After a kept move that could not be placed, everything that names no place of its own
+    ///   (typing, relative moves such as Right) is left out too, until a move whose own position
+    ///   was placed.
+    /// - What was left out, or refused when it ran, is told once.
     fn finish_steps(&mut self, out: Outcome) {
         for n in out.notices {
             log::info!("live: notice shown: {n}");
@@ -879,18 +1015,39 @@ impl WordApp {
         }
         let ime = self.ime_origin;
         let (mut left_out, mut lost_place) = (0usize, false);
+        let mut shifts: Vec<Shift> = Vec::new();
         for q in out.replay {
             let mv = moves_selection(&q.id);
-            let Some(params) = placed(&self.session.doc, q.params.clone(), &q.anchors).filter(|_| mv || !lost_place || !q.anchors.is_empty()) else {
-                lost_place |= mv;
-                left_out += 1;
-                continue;
+            let anchored = !q.anchors.is_empty();
+            let mut anchors = q.anchors.clone();
+            for (_, a) in &mut anchors {
+                for s in &shifts {
+                    s.apply(a);
+                }
+            }
+            let params = match placed(&self.session.doc, q.params.clone(), &anchors) {
+                Some(params) if anchored || !lost_place => params,
+                placed => {
+                    lost_place |= mv && placed.is_none();
+                    left_out += 1;
+                    continue;
+                }
             };
-            lost_place = false;
+            if mv && anchored {
+                lost_place = false;
+            }
+            let before = (!mv).then(|| spot(&self.session.doc, &self.session.sel)).flatten();
             self.ime_origin = q.ime;
-            if let Err(e) = self.execute(&q.id, params) {
-                log::info!("live: a command kept during a step was refused on replay: {} ({e})", q.id);
-                left_out += 1;
+            match self.run_kept(&q.id, params) {
+                Ok(_) => {
+                    if let Some(s) = before.and_then(|b| shift_of(&self.session.doc, b, &self.session.sel)) {
+                        shifts.push(s);
+                    }
+                }
+                Err(e) => {
+                    log::info!("live: a command kept during a step was refused on replay: {} ({e})", q.id);
+                    left_out += 1;
+                }
             }
         }
         self.ime_origin = ime;
