@@ -113,6 +113,7 @@ use craft_collab::{BlockChange, LiveDoc, LiveError};
 use wordcraft_doc::Document;
 use wordcraft_engine::{CmdError, Session};
 
+pub use failure::{StepFailure, StepsOff};
 pub use gate::{Class, class_of, kind_of};
 pub use map::{RECOVERED_STYLE, RECOVERED_STYLE_ID, assign_seed_pids, seed_blocks, seed_ids, write_pids};
 pub use session::{
@@ -121,7 +122,7 @@ pub use session::{
     Word, document_from_state, paste_notice,
 };
 pub use shareable::{SHAREABLE, is_shareable};
-pub use step::{ExtrasReplica, MemExtras, StepEdit, StepHistory, StepRecord, check_step, document_with_extras};
+pub use step::{ExtrasReplica, LockAnswer, MemExtras, MemStepRoom, StepEdit, StepHistory, StepLock, StepRecord, check_step, document_with_extras};
 pub use unmerged::{FULL_TEXT, UNMERGED_TEXT, UnmergedCopy};
 
 /// How many removals and moves a peer remembers for recovering and forwarding text.
