@@ -197,6 +197,13 @@ pub trait StepLink {
     fn reports_failures(&self) -> bool {
         true
     }
+    /// Whether this machine reports that an own step command which waited for the lock ran
+    /// ([`StepEvent::StepRan`]) or failed. The window then keeps the input after it until it does
+    /// (or until steps are off); without one, it keeps it only [`OWN_WAIT_GRACE_MS`] after the
+    /// machine last showed a step open.
+    fn reports_runs(&self) -> bool {
+        true
+    }
     /// A command this machine runs as a step itself, answered now (`Some`); `None` runs it as
     /// usual. W1 does this inside `LiveEditing::run` (`drive_step`), so its impl keeps the default;
     /// the stub uses it to stand for a busy lock.
@@ -224,6 +231,9 @@ impl StepLink for NoSteps {
     fn reports_failures(&self) -> bool {
         false
     }
+    fn reports_runs(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Default)]
@@ -238,6 +248,8 @@ struct StubState {
     busy: Vec<String>,
     /// The command waiting for the lock.
     waiting: Option<(String, Value)>,
+    /// It does not report runs ([`StepLink::reports_runs`]), like a machine without R3.
+    silent_runs: bool,
 }
 
 /// A step machine driven by hand: the stub of the R3 API for this lane's tests, and a model of
@@ -324,6 +336,16 @@ impl StubSteps {
         self.0.borrow_mut().busy.push(id.to_string());
     }
 
+    /// It shows no own step open any more, without saying the waiting command ran.
+    pub fn let_go(&self) {
+        self.0.borrow_mut().holding = None;
+    }
+
+    /// It does not report runs ([`StepLink::reports_runs`]).
+    pub fn silent_runs(&self) {
+        self.0.borrow_mut().silent_runs = true;
+    }
+
     /// The command that waited for the lock ran, with `result` ([`StepEvent::StepRan`]).
     pub fn run_waiting(&self, at_ms: f64, result: Result<Value, String>) {
         let mut s = self.0.borrow_mut();
@@ -371,6 +393,9 @@ impl StepLink for StubSteps {
     }
     fn steps_off(&self) -> Option<StepsOff> {
         self.0.borrow().off
+    }
+    fn reports_runs(&self) -> bool {
+        !self.0.borrow().silent_runs
     }
     fn intercept(&mut self, id: &str, params: &Value) -> Option<Result<Value, String>> {
         let mut s = self.0.borrow_mut();
@@ -463,9 +488,9 @@ fn waits_for_step(result: &Value) -> bool {
     result.get("step").and_then(Value::as_str) == Some("waiting")
 }
 
-/// How long the window keeps input behind its own waiting step once the machine shows no own
-/// step open and has not said it ran: then the input is replayed anyway (a machine that never
-/// reports [`StepEvent::StepRan`], such as [`NoSteps`]).
+/// For a machine that does not report runs ([`StepLink::reports_runs`], such as [`NoSteps`]):
+/// how long after it last showed a step open (its own or someone else's) the window keeps input
+/// behind its own waiting step; then the input is replayed anyway.
 pub const OWN_WAIT_GRACE_MS: f64 = 2000.0;
 
 /// Whether a live notice is a step failure in English, as `wordcraft-live` may push it besides
@@ -1138,6 +1163,8 @@ impl WordApp {
         let Some(LiveMode::Linked(link)) = &mut self.live else { return };
         link.step_link_mut().closing();
         let now = (link.clock)();
+        // Everything goes now, also what waited behind the own step.
+        link.step_ui.waiting_own = None;
         let replay = end_pause(&mut link.step_ui, now, "closing");
         // The machine's own resume for it is already counted.
         let _ = link.step_link_mut().take_events();
@@ -1240,6 +1267,8 @@ impl WordApp {
         let events = link.step_link_mut().take_events();
         let (paused, holding) = (link.step_link().paused(), link.step_link().holding());
         let off = link.step_link().steps_off();
+        let reports_runs = link.step_link().reports_runs();
+        let busy = holding.is_some() || paused.is_some();
         let ui = &mut link.step_ui;
         ui.announcer.expire(now);
         for event in events {
@@ -1270,14 +1299,21 @@ impl WordApp {
             (None, Some(_)) => out.replay.extend(end_pause(ui, now, "released")),
             (None, None) => {}
         }
-        // The own step command that waits: a machine that shows no own step open and never says
-        // it ran does not keep the input past the grace.
-        if let Some(since) = ui.waiting_own
-            && holding.is_none()
-            && now - since >= OWN_WAIT_GRACE_MS
-        {
-            log::warn!("live: the own step was not reported as run; replaying what waited for it");
-            ui.waiting_own = None;
+        // The own step command that waits. A machine that reports runs is waited for until it
+        // says the command ran or failed, or steps are off. One that does not keeps the input
+        // only OWN_WAIT_GRACE_MS after it last showed a step open (its own or someone else's).
+        if ui.waiting_own.is_some() {
+            if off.is_some() {
+                log::info!("live: steps are off; replaying what waited for the own step");
+                ui.waiting_own = None;
+            } else if !reports_runs {
+                if busy {
+                    ui.waiting_own = Some(now);
+                } else if ui.waiting_own.is_some_and(|since| now - since >= OWN_WAIT_GRACE_MS) {
+                    log::warn!("live: the own step was not reported as run; replaying what waited for it");
+                    ui.waiting_own = None;
+                }
+            }
         }
         // Left over from a pause that ended while a command was being kept, or kept behind the
         // own step until it ran.
@@ -1504,7 +1540,6 @@ fn take_event(ui: &mut StepUi, event: StepEvent, now: f64, off: Option<StepsOff>
             out.ran.push((id, params, result));
         }
         StepEvent::Done { at_ms, changed } => {
-            ui.waiting_own = None;
             let asked = ui.asked_at.take();
             ui.mark(StepMark { ms: span(asked, at_ms), paused_ms: None, outcome: if changed { "done" } else { "unchanged" } });
         }
@@ -1536,9 +1571,15 @@ fn close_marks(ui: &mut StepUi, now: f64, outcome: &'static str) {
 }
 
 /// End the pause shown ([`close_marks`]) and hand back what waited, in order, for the replay.
+///
+/// Input kept behind this window's own waiting step stays kept: the pause ending does not let it
+/// pass that step (review K-1); it goes once the step ran.
 fn end_pause(ui: &mut StepUi, now: f64, outcome: &'static str) -> Vec<Queued> {
     close_marks(ui, now, outcome);
     ui.told_full = false;
+    if ui.waiting_own.is_some() {
+        return Vec::new();
+    }
     ui.queue.drain(..).collect()
 }
 
