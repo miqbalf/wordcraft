@@ -15,8 +15,8 @@ use wordcraft_engine::Selection;
 use wordcraft_live::testing::MemRelay;
 use wordcraft_ui_egui::live::Access;
 use wordcraft_ui_egui::live::steps::{
-    FAILED, HolderPhase, LEFT_OUT, MAKING, NO_SERVICE, Pause, QUEUE_CAP, QUEUE_FULL, RESUMED, Release, Resume, StepFailure, StepsOff, StubSteps,
-    UPDATED, is_queued,
+    FAILED, HolderPhase, LEFT_OUT, MAKING, NO_SERVICE, OWN_WAIT_GRACE_MS, Pause, QUEUE_CAP, QUEUE_FULL, RESUMED, Release, Resume, StepFailure,
+    StepsOff, StubSteps, UPDATED, is_queued,
 };
 use wordcraft_ui_egui::{Services, WordApp};
 
@@ -603,4 +603,66 @@ fn a_click_after_a_kept_edit_at_its_own_range_is_measured_there() {
     settle(&relay, &mut h, &mut bob);
     assert_eq!(first_para(&mut h), "Goodbye worZld");
     assert_eq!(bob.text(), alice_text(&mut h));
+}
+
+/// Alice's own step command waits for the lock, with "X" typed after it.
+fn alice_waits_for_her_step() -> (Harness<'static, WordApp>, StubSteps, Rc<Cell<f64>>, MemRelay, Bob) {
+    let (mut h, steps, now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, 0);
+    steps.busy("format.font");
+    let r = h.state_mut().run("format.font", json!({"name": "Georgia"})).unwrap();
+    assert_eq!(r["step"], "waiting");
+    type_text(&mut h, "X");
+    settle(&relay, &mut h, &mut bob);
+    assert!(!first_para(&mut h).starts_with('X'), "kept behind the waiting step");
+    (h, steps, now, relay, bob)
+}
+
+/// Someone else's step pausing the window and ending does not let the typing pass the own step
+/// that still waits (K-1).
+#[test]
+fn a_pause_ending_keeps_the_typing_behind_the_own_waiting_step() {
+    let (mut h, steps, _now, relay, mut bob) = alice_waits_for_her_step();
+    steps.pause(0.0, bobs_step(24, "layout", 10_000));
+    h.step();
+    steps.land(100.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(!h.state().live_paused(), "Bob's step is over");
+    assert!(!first_para(&mut h).starts_with('X'), "the typing still waits for the own step");
+    steps.run_waiting(200.0, Ok(json!({})));
+    settle(&relay, &mut h, &mut bob);
+    assert!(first_para(&mut h).starts_with('X'), "then it lands, after the step");
+}
+
+/// A machine that reports runs is waited for, however long it shows nothing open; steps going
+/// off lets the typing go (K-2).
+#[test]
+fn a_machine_that_reports_runs_is_waited_for_until_it_does_or_steps_are_off() {
+    let (mut h, steps, now, relay, mut bob) = alice_waits_for_her_step();
+    steps.let_go();
+    now.set(10_000.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(!first_para(&mut h).starts_with('X'), "no timed release for a machine that reports runs");
+    steps.set_steps_off(Some(StepsOff::NoService));
+    settle(&relay, &mut h, &mut bob);
+    assert!(first_para(&mut h).starts_with('X'), "steps are off: the typing goes");
+}
+
+/// A machine that does not report runs keeps the typing only for the grace after it last showed
+/// a step open, counted from then, not from the start of the wait (K-2).
+#[test]
+fn without_reported_runs_the_grace_counts_from_the_last_busy_pump() {
+    let (mut h, steps, now, relay, mut bob) = alice_waits_for_her_step();
+    steps.silent_runs();
+    now.set(5_000.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(!first_para(&mut h).starts_with('X'), "the own step still shows open");
+    steps.let_go();
+    now.set(5_000.0 + OWN_WAIT_GRACE_MS - 100.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(!first_para(&mut h).starts_with('X'), "within the grace after it last showed open");
+    now.set(5_000.0 + OWN_WAIT_GRACE_MS + 100.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(first_para(&mut h).starts_with('X'), "after it: released");
 }
