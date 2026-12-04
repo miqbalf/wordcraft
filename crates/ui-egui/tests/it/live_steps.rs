@@ -427,3 +427,82 @@ fn a_kept_command_gets_the_follow_up_of_a_typed_one() {
     settle(&relay, &mut h, &mut bob);
     assert!(h.state().ui.recent_fonts.iter().any(|f| f == "Georgia"), "then it joins the recent fonts");
 }
+
+/// The room's file: "Hello world", "Second", then a 2 x 2 table whose cell (1, 1) says "cell".
+fn table_file() -> (Vec<u8>, usize) {
+    let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello world\nSecond"));
+    s.sel = Selection::caret(Pos::body(1, "Second".len()));
+    s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+    let t = s.doc.body.iter().position(|b| matches!(**b, wordcraft_doc::Block::Table(_))).expect("a table");
+    s.sel = Selection::caret(in_cell(t, 0));
+    s.run("text.insert", &json!({"text": "cell"})).unwrap();
+    (wordcraft_engine::io::save_bytes("plan.docx", &s.doc).unwrap(), t)
+}
+
+fn in_cell(t: usize, off: usize) -> Pos {
+    Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![t as u32, 1, 1, 0]), off)
+}
+
+/// "Type, click, type" inside one table cell during a pause: every key lands where it was typed
+/// (H-1). The kept typing changes the cell; the click after it still knows its cell.
+#[test]
+fn type_click_type_in_one_cell_lands_every_key() {
+    let (bytes, t) = table_file();
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_in(Services::default(), &bytes);
+    settle(&relay, &mut h, &mut bob);
+    h.state_mut().session.sel = Selection::caret(in_cell(t, 0));
+    steps.pause(0.0, bobs_step(18, "layout", 10_000));
+    h.step();
+    type_text(&mut h, "X");
+    // Between "ce" and "ll" as the screen shows it, without the kept "X".
+    h.state_mut().run("caret.set", json!({"pos": in_cell(t, "ce".len())})).unwrap();
+    type_text(&mut h, "Y");
+    h.state_mut().run("caret.set", json!({"pos": in_cell(t, "cell".len())})).unwrap();
+    type_text(&mut h, "Z");
+    steps.land(200.0);
+    settle(&relay, &mut h, &mut bob);
+    let cell = h.state().session.doc.para_at(&in_cell(t, 0)).map(|p| p.text.to_string());
+    assert_eq!(cell.as_deref(), Some("XceYllZ"), "every kept key in its place");
+    assert!(h.query_by_role_and_label(Role::Status, LEFT_OUT).is_none(), "nothing was left out");
+    assert_eq!(bob.s.doc.para_at(&in_cell(t, 0)).map(|p| p.text.to_string()), cell);
+}
+
+/// Delete at the end of a paragraph joins the next one into it: a click kept in the next one
+/// follows it there (H-2).
+#[test]
+fn a_click_after_a_kept_forward_join_follows_its_paragraph() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, "Hello world".len());
+    steps.pause(0.0, bobs_step(19, "layout", 10_000));
+    h.step();
+    h.state_mut().run("text.delete", json!({})).unwrap();
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(1, "Sec".len())})).unwrap();
+    type_text(&mut h, "Z");
+    steps.land(200.0);
+    settle(&relay, &mut h, &mut bob);
+    assert_eq!(alice_text(&mut h), "Hello worldSecZond");
+    assert_eq!(bob.text(), alice_text(&mut h));
+}
+
+/// After a kept paste of several paragraphs, a click kept in the pasted-into paragraph past the
+/// paste has no sure place: it and the typing after it are left out with the notice (H-2).
+#[test]
+fn a_click_after_a_kept_multi_paragraph_paste_is_left_out() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, "Hello".len());
+    steps.pause(0.0, bobs_step(20, "layout", 10_000));
+    h.step();
+    let r = h.state_mut().run("edit.pasteText", json!({"text": "A\nB"})).unwrap();
+    assert!(is_queued(&r));
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(0, "Hello wo".len())})).unwrap();
+    type_text(&mut h, "Z");
+    steps.land(200.0);
+    settle(&relay, &mut h, &mut bob);
+    let text = alice_text(&mut h);
+    assert!(text.starts_with("HelloA\nB world"), "the paste is in: {text}");
+    assert!(!text.contains('Z'), "the click past it is left out, and the typing after it: {text}");
+    h.step();
+    assert!(h.query_by_role_and_label(Role::Status, LEFT_OUT).is_some(), "and the person is told");
+}
