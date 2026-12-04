@@ -21,7 +21,7 @@ pub use craft_live_worker::{
 use wordcraft_doc::{Blocks, Document};
 use wordcraft_engine::Session;
 use wordcraft_engine::io::save_bytes;
-use wordcraft_live::{LiveEditing, Word, document_from_state};
+use wordcraft_live::{LiveEditing, Word};
 
 /// One live room served by the worker, over any hub. Drive it with [`Room::step`].
 pub type Room<H> = craft_live_worker::Room<H, WordService>;
@@ -87,7 +87,7 @@ impl<H: Hub> LiveDocument<H> for WordDoc<H> {
     }
 
     fn save(&self, state: &[u8], name: &str) -> Result<Vec<u8>, String> {
-        document_from_state(&self.session.doc, state).map_err(|e| e.to_string()).and_then(|doc| save_bytes(name, &doc))
+        self.le.saved_document(&self.session, state).map_err(|e| e.to_string()).and_then(|doc| save_bytes(name, &doc))
     }
 }
 

@@ -264,12 +264,14 @@ fn undo_of_a_cut_restores_both_editors() {
     assert_converged(&a, &b, "after redoing the cut");
 }
 
-/// A paste the live layer still cannot share (here: Track Changes is on in the file, so the
-/// paste would add a tracked change) is one clear message, with nothing applied anywhere.
+/// A paste the live layer still cannot share (here: the file allows only tracked changes, so
+/// the paste would add a tracked change; Track Changes alone is paused while live) is one clear
+/// message, with nothing applied anywhere.
 #[test]
 fn a_paste_that_cannot_be_shared_applies_nothing() {
     let mut doc = plain(&["Hello", "World"]);
     doc.settings.track_changes = true;
+    doc.settings.protection = Some("trackedChanges".into());
     let bytes = save_bytes("plan.docx", &doc).unwrap();
     let relay = relay(None);
     let mut a = Ed::open(&relay, "alice", Access::Edit, &bytes);

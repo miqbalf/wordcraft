@@ -18,6 +18,7 @@ use super::{Rng, plain, random_off, texts};
 
 mod paste;
 mod picture;
+mod tracking;
 
 const ROOM: &str = "doc:inst:42";
 

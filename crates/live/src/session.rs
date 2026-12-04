@@ -36,7 +36,7 @@
 //! The worker connects with its service ticket (uid [`SERVICE_UID`]) and pumps like any host.
 //! To save: [`LiveEditing::checkpoint`] returns the state it snapshotted; wait for
 //! [`SaveEvent::Checkpointed`] from [`LiveEditing::take_save_events`], build the document from
-//! those bytes with [`document_from_state`], write the file, then [`LiveEditing::announce_saved`]
+//! those bytes with [`LiveEditing::saved_document`], write the file, then [`LiveEditing::announce_saved`]
 //! with the sequence and the file's new ETag. The rules are craft-live's.
 //!
 //! Recovered and forwarded text (see the crate documentation) is made outside the replica's
@@ -145,6 +145,11 @@ pub fn paste_notice(result: &Value) -> Option<PasteNotice> {
 /// The notice after a picture was made smaller to share it while live (W12: one picture is at
 /// most 1.5 MB while others are editing).
 pub const PICTURE_SHRUNK: &str = "The picture was made smaller so it can be shared while others are editing.";
+
+/// The notice, once, when a file saved with Track Changes on is edited live: tracked changes
+/// are not shared yet, so edits are made without tracking. The file keeps the setting
+/// ([`LiveEditing::saved_document`], [`LiveEditing::stop`]).
+pub const TRACKING_PAUSED: &str = "Track Changes is paused while others are editing: your edits here are not tracked.";
 
 /// The notice when a paste still could not be shared: nothing of it was applied.
 pub const PASTE_REFUSED: &str = "This paste can't be shared while others are editing, so nothing was pasted.";
@@ -358,6 +363,9 @@ pub struct LiveEditing<H: Hub> {
     checks: u64,
     /// Paste notices not taken yet ([`LiveEditing::take_live_notices`]).
     pastes: Vec<PasteNotice>,
+    /// The file has Track Changes on, and live editing turned it off in the session
+    /// ([`TRACKING_PAUSED`]).
+    tracking_paused: bool,
     /// How many of them compared the body with the shared copy ([`LiveEditing::compared`]).
     compared: u64,
 }
@@ -382,9 +390,18 @@ impl<H: Hub> LiveEditing<H> {
         session.live_undo_hook(None);
         session.set_document(doc);
         session.assign_pids(assign_seed_pids).map_err(LiveFail::Ids)?;
-        let core = craft_live::LiveEditing::start(hub, room, seed_blocks(&session.doc).as_slice(), access).map_err(LiveFail::Seed)?;
-        let map = LiveMap::new(&session.doc, 0);
+        // A tracked edit adds a revision, which is not shared yet, so every edit would be
+        // refused: Track Changes is off while live instead, and the user is told once. A file
+        // that allows only tracked changes (Restrict Editing) keeps tracking, and its edits stay
+        // refused.
+        let tracking_paused = session.doc.settings.track_changes && session.doc.settings.protection.as_deref() != Some("trackedChanges");
         let base = session.doc.clone();
+        session.doc.settings.track_changes &= !tracking_paused;
+        let mut core = craft_live::LiveEditing::start(hub, room, seed_blocks(&session.doc).as_slice(), access).map_err(LiveFail::Seed)?;
+        if tracking_paused && access == Access::Edit {
+            core.push_notice(TRACKING_PAUSED.to_owned());
+        }
+        let map = LiveMap::new(&session.doc, 0);
         session.set_observer(Some(Box::new(Observer(core.queue()))));
         session.live_undo_hook(Some(core.queue().history_hook()));
         Ok(LiveEditing {
@@ -408,6 +425,7 @@ impl<H: Hub> LiveEditing<H> {
             quiet_since: None,
             checks: 0,
             pastes: Vec::new(),
+            tracking_paused,
             compared: 0,
         })
     }
@@ -695,6 +713,14 @@ impl<H: Hub> LiveEditing<H> {
         self.core.take_save_events()
     }
 
+    /// The file to write from a checkpoint's `state` (the saver): [`document_from_state`] on
+    /// `session`'s document, with Track Changes as the file had it, which live editing pauses.
+    pub fn saved_document(&self, session: &Session, state: &[u8]) -> Result<Document, LiveError> {
+        let mut doc = document_from_state(&session.doc, state)?;
+        doc.settings.track_changes |= self.tracking_paused;
+        Ok(doc)
+    }
+
     /// Checkpoint the shared document (the saver only): returns the state snapshotted. See
     /// the [module documentation](self) and `Live::checkpoint`.
     pub fn checkpoint(&mut self) -> craft_collab::Result<Vec<u8>> {
@@ -795,6 +821,8 @@ impl<H: Hub> LiveEditing<H> {
         session.live_undo_hook(None);
         if session.document_id() == self.document {
             session.doc.set_media_keyer(None);
+            // The file's Track Changes, paused while live, is on again.
+            session.doc.settings.track_changes |= self.tracking_paused;
         }
         self.take_unmerged()
     }

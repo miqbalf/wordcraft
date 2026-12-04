@@ -1,0 +1,67 @@
+//! Live editing a file saved with Track Changes on (live unblock A, trap 1): tracked changes
+//! are not shared yet, so edits are made without tracking, the user is told once, and the file
+//! keeps the setting.
+
+use wordcraft_engine::io::open_bytes;
+use wordcraft_live::TRACKING_PAUSED;
+
+use super::*;
+
+fn tracked_file(paras: &[&str]) -> Vec<u8> {
+    let mut doc = plain(paras);
+    doc.settings.track_changes = true;
+    save_bytes("plan.docx", &doc).unwrap()
+}
+
+#[test]
+fn a_file_saved_with_track_changes_on_is_edited_live_untracked() {
+    let bytes = tracked_file(&["Hello", "World"]);
+    let relay = relay(None);
+    let mut a = Ed::open(&relay, "alice", Access::Edit, &bytes);
+    let mut b = Ed::open(&relay, "bob", Access::Edit, &bytes);
+    let mut saver = Ed::open(&relay, SERVICE_UID, Access::Edit, &bytes);
+    settle(&relay, &mut [&mut a, &mut b, &mut saver]);
+    for (who, e) in [("alice", &mut a), ("bob", &mut b)] {
+        assert_eq!(e.le.take_notices(), [TRACKING_PAUSED], "{who} is told once");
+    }
+
+    // Typing, a paste, a deletion and formatting are all shared.
+    a.end_of(0);
+    assert!(a.run("text.insert", json!({"text": " there"})));
+    assert!(a.run("edit.paste", json!({"text": " one\ntwo", "privateClipboard": false})));
+    b.caret(1, 0);
+    assert!(b.run("text.delete", json!({})));
+    b.s.sel = Selection { anchor: Pos::body(1, 0), focus: Pos::body(1, 3) };
+    assert!(b.run("format.bold", json!({})));
+    settle(&relay, &mut [&mut a, &mut b, &mut saver]);
+    assert_same(&a, &b, "after untracked edits");
+    assert_eq!(texts(&b.s.doc), ["Hello there one", "two", "orld"]);
+    for (who, e) in [("alice", &a), ("bob", &b)] {
+        assert!(e.s.doc.revisions.is_empty(), "{who}: nothing was tracked");
+        assert!(!e.s.doc.settings.track_changes, "{who}: Track Changes is off while live");
+    }
+    assert!(a.le.take_notices().is_empty() && b.le.take_notices().is_empty(), "told only once, and nothing was refused");
+
+    // The saved file has the edits and keeps Track Changes on.
+    let state = saver.le.checkpoint().unwrap();
+    settle(&relay, &mut [&mut a, &mut b, &mut saver]);
+    let saved = saver.le.saved_document(&saver.s, &state).unwrap();
+    assert_eq!(texts(&saved), texts(&a.s.doc));
+    let reopened = open_bytes("plan.docx", &save_bytes("plan.docx", &saved).unwrap()).unwrap();
+    assert!(reopened.settings.track_changes, "the file still tracks changes");
+    assert!(reopened.revisions.is_empty(), "and holds no tracked change from the live edits");
+
+    // Leaving live editing turns it on again in the window.
+    let copies = a.le.stop(&mut a.s);
+    assert!(copies.is_empty());
+    assert!(a.s.doc.settings.track_changes, "Track Changes is on again after live editing");
+}
+
+/// A file without Track Changes says nothing about it.
+#[test]
+fn a_file_without_track_changes_says_nothing() {
+    let relay = relay(None);
+    let mut a = Ed::open(&relay, "alice", Access::Edit, &file(&["Hello"]));
+    settle(&relay, &mut [&mut a]);
+    assert!(!a.le.take_notices().contains(&TRACKING_PAUSED.to_string()));
+}
