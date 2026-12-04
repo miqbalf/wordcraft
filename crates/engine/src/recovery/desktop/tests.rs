@@ -653,3 +653,24 @@ fn removing_a_record_folder_waits_for_files_still_being_deleted() {
     assert_eq!(denied.map_err(|e| e.kind()), Err(io::ErrorKind::PermissionDenied));
     assert_eq!(calls, 1);
 }
+
+/// A recovery copy taken while the document is edited live with Track Changes paused (as
+/// `wordcraft_live::LiveEditing::start_as` leaves a file saved with it on) is the file's
+/// (`Document::as_file`): it restores with Track Changes on.
+#[test]
+fn a_live_snapshot_of_a_tracked_file_restores_with_tracking_on() {
+    let t = Temp::new();
+    let mut s = session(&t.0);
+    s.doc.settings.track_changes_paused = true;
+    s.run("text.insert", &json!({"text": "Typed while live"})).unwrap();
+    assert!(s.doc.revisions.is_empty(), "untracked while paused");
+    save_now(&mut s);
+    drop(s);
+    let mut s = session(&t.0);
+    let id = s.recovery_documents()[0].id.clone();
+    s.run("file.recover", &json!({"restore": id})).unwrap();
+    settle(&mut s);
+    assert!(s.doc.settings.track_changes, "the restored copy tracks changes, as the file does");
+    assert!(!s.doc.settings.track_changes_paused);
+    assert!(s.doc.plain_text(StoryRef::Body).contains("Typed while live"));
+}

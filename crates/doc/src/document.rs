@@ -204,6 +204,20 @@ impl Document {
             && same_glossary(glossary, other_glossary)
     }
 
+    /// The document as its file holds it: what every file and snapshot writer writes. A window
+    /// state that is not the file's is put back: Track Changes paused for live editing
+    /// ([`Settings::track_changes_paused`]) is written on. Borrowed when there is nothing to put
+    /// back.
+    pub fn as_file(&self) -> std::borrow::Cow<'_, Document> {
+        if !self.settings.track_changes_paused {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut d = self.clone();
+        d.settings.track_changes = true;
+        d.settings.track_changes_paused = false;
+        std::borrow::Cow::Owned(d)
+    }
+
     /// The first part of the document outside the body that differs from `other`'s, by field
     /// name, or `None` when nothing but the body differs. It compares what
     /// [`Document::same_content`] compares, with the same address checks first, and lists every
