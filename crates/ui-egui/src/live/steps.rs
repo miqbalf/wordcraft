@@ -493,6 +493,12 @@ fn waits_for_step(result: &Value) -> bool {
 /// behind its own waiting step; then the input is replayed anyway.
 pub const OWN_WAIT_GRACE_MS: f64 = 2000.0;
 
+/// For a machine that reports runs: a backstop, in case it never says the own waiting step
+/// command ran or failed. That long after it last showed a step open (the slow lease, 30 s, plus
+/// the watchdog's [`WATCHDOG_EXTRA_MS`]), the window replays the kept input anyway, with a warning
+/// in the log.
+pub const OWN_WAIT_BACKSTOP_MS: f64 = 32_000.0;
+
 /// Whether a live notice is a step failure in English, as `wordcraft-live` may push it besides
 /// its `StepEvent::Failed`. The window shows a step's failure once, from the event (translated),
 /// so such a notice is not shown again.
@@ -1058,6 +1064,8 @@ pub(crate) struct StepUi {
     /// Since when this window's own step command waits for the step lock: input after it is
     /// kept until it ran, so it lands after it.
     waiting_own: Option<f64>,
+    /// The last editor the own step was seen waiting for, for the bar while it still waits.
+    waited_for: Option<String>,
 }
 
 impl StepUi {
@@ -1097,12 +1105,20 @@ impl StepUi {
                 i18n::fmt(tl!(PAUSED), &[("name", &name), ("what", &what(&shown.pause.kind))])
             });
         }
-        let h = holding?;
-        match &h.phase {
-            HolderPhase::Denied { holder } => Some(i18n::fmt(tl!(WAITING_FOR), &[("name", &holder_name(holder))])),
-            _ if self.holding_since.is_some_and(|at| now - at > HOLDER_QUIET_MS) => Some(tl!(if h.slow { MAKING_SLOW } else { MAKING }).to_string()),
-            _ => None,
+        if let Some(h) = holding {
+            match &h.phase {
+                HolderPhase::Denied { holder } => return Some(i18n::fmt(tl!(WAITING_FOR), &[("name", &holder_name(holder))])),
+                _ if self.holding_since.is_some_and(|at| now - at > HOLDER_QUIET_MS) => {
+                    return Some(tl!(if h.slow { MAKING_SLOW } else { MAKING }).to_string());
+                }
+                _ => {}
+            }
         }
+        // The own step command still waits, though the machine shows nothing open now (L-1).
+        self.waiting_own.map(|_| match &self.waited_for {
+            Some(holder) => i18n::fmt(tl!(WAITING_FOR), &[("name", &holder_name(holder))]),
+            None => tl!(MAKING).to_string(),
+        })
     }
 }
 
@@ -1300,20 +1316,30 @@ impl WordApp {
             (None, None) => {}
         }
         // The own step command that waits. A machine that reports runs is waited for until it
-        // says the command ran or failed, or steps are off. One that does not keeps the input
-        // only OWN_WAIT_GRACE_MS after it last showed a step open (its own or someone else's).
+        // says the command ran or failed, or steps are off, with OWN_WAIT_BACKSTOP_MS as a
+        // backstop. One that does not keeps the input only OWN_WAIT_GRACE_MS. Both count from
+        // when it last showed a step open (its own or someone else's).
         if ui.waiting_own.is_some() {
+            if let Some(Holding { phase: HolderPhase::Denied { holder }, .. }) = &holding {
+                ui.waited_for = Some(holder.clone());
+            }
             if off.is_some() {
                 log::info!("live: steps are off; replaying what waited for the own step");
                 ui.waiting_own = None;
-            } else if !reports_runs {
-                if busy {
-                    ui.waiting_own = Some(now);
-                } else if ui.waiting_own.is_some_and(|since| now - since >= OWN_WAIT_GRACE_MS) {
-                    log::warn!("live: the own step was not reported as run; replaying what waited for it");
+            } else if busy {
+                ui.waiting_own = Some(now);
+            } else if reports_runs {
+                if ui.waiting_own.is_some_and(|since| now - since >= OWN_WAIT_BACKSTOP_MS) {
+                    log::warn!("live: the own step was not reported as run or failed in time; replaying what waited for it");
                     ui.waiting_own = None;
                 }
+            } else if ui.waiting_own.is_some_and(|since| now - since >= OWN_WAIT_GRACE_MS) {
+                log::warn!("live: the own step was not reported as run; replaying what waited for it");
+                ui.waiting_own = None;
             }
+        }
+        if ui.waiting_own.is_none() {
+            ui.waited_for = None;
         }
         // Left over from a pause that ended while a command was being kept, or kept behind the
         // own step until it ran.
@@ -1324,7 +1350,9 @@ impl WordApp {
         // waiting text announced once.
         if holding.is_none() {
             ui.holding_since = None;
-            ui.holder_told = false;
+            if ui.waiting_own.is_none() {
+                ui.holder_told = false;
+            }
         } else {
             ui.holding_since.get_or_insert(now);
         }
