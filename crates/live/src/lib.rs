@@ -113,25 +113,22 @@ use craft_collab::{BlockChange, LiveDoc, LiveError};
 use wordcraft_doc::Document;
 use wordcraft_engine::{CmdError, Session};
 
-pub use failure::{STEP_WAITING, StepFailure, StepsOff, is_pending, pending_outcome};
+/// craft-live's step machine (its answers, events, pause and holding), for a window that shows
+/// steps (lane W2's `StepLink`).
+pub use craft_live::step as machine;
+pub use failure::{STEP_REPORTED, STEP_WAITING, StepFailure, StepsOff, is_pending, pending_outcome, reported_outcome};
 pub use gate::{Class, class_of, kind_of};
 pub use map::{RECOVERED_STYLE, RECOVERED_STYLE_ID, assign_seed_pids, seed_blocks, seed_ids, write_pids};
 #[cfg(feature = "test-util")]
 pub use session::CheckpointDocError;
 pub use session::{
     Access, ENDED_KIND, LIST_AND, LiveEditing, LiveFail, LiveNotice, LiveStatus, NOT_PASTED, NOTICE_KIND, PASTE_ITEM_CONTEXT, PASTE_REFUSED,
-    PASTED_AS_TEXT, PASTED_ITEMS, PASTED_WITHOUT_FORMATTING, PICTURE_SHRUNK, PasteNotice, Peer, REPLACE_REFUSED, SAVED_KIND, SERVICE_UID, STEP_FAILED,
-    SaveEvent, TRACKED_ONLY, TRACKING_PAUSED, Tap, Word, document_from_state, paste_notice,
+    PASTED_AS_TEXT, PASTED_ITEMS, PASTED_WITHOUT_FORMATTING, PICTURE_SHRUNK, PasteNotice, Peer, REPLACE_REFUSED, SAVED_KIND, SERVICE_UID,
+    STEP_FAILED, SaveEvent, TRACKED_ONLY, TRACKING_PAUSED, Tap, Word, document_from_state, paste_notice,
 };
-pub use session::{
-    BLOB_STUCK_MS, BlobNotice, OwnPhase, OwnStep, STEP_GIVE_UP_MS, STEP_LEASE_MS, STEP_ORDER_SLACK_MS, STEP_QUEUE, STEP_SLOW_LEASE_MS, StepOutcome,
-    StepRan,
-};
+pub use session::{BLOB_STUCK_MS, BlobNotice, OwnPhase, OwnStep, STEP_QUEUE, StepOutcome, StepRan, failure_of};
 pub use shareable::{SHAREABLE, is_shareable};
-pub use step::{
-    ExtrasReplica, LockAnswer, MemExtras, MemStepRoom, SendError, StepEdit, StepHistory, StepLock, StepOp, StepRecord, check_step,
-    document_with_extras,
-};
+pub use step::{StepEdit, StepHistory, StepRecord, check_step, document_with_extras};
 pub use unmerged::{FULL_TEXT, UNMERGED_TEXT, UnmergedCopy};
 
 /// How many removals and moves a peer remembers for recovering and forwarding text.

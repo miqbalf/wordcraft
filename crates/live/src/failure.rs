@@ -24,30 +24,59 @@ pub const STEP_BLOB_STUCK: &str =
 pub const STEP_UNDO_RESET: &str = "That change could not be made, and the Undo history was cleared. Try the change again.";
 pub const STEP_UNDO_CONFLICT: &str = "This Undo would change {what}, which someone else has changed since. It wasn't undone.";
 
-/// Why the room takes no steps now: the `reason` expected next to `steps_available()`
-/// (`Joined.step.reason`, `RoomCaps.reason`; review X-1, lanes R1/R2/W1).
+/// Steps are switched off for the room (the relay's kill switch, `reason: off`).
+pub const STEP_OFF: &str = "This feature is turned off while others are editing.";
+/// This editor's ticket has no step right (`reason: no_right`).
+pub const STEP_NO_RIGHT: &str = "You can't make this change while others are editing: your access does not include it.";
+/// The room takes no steps now, for a reason this build does not know.
+pub const STEP_PAUSED: &str = "This feature is paused while others are editing. Try again in a moment.";
+
+/// Why the room takes no steps now: the relay's `reason` (`Joined.step.reason`,
+/// `RoomCaps.reason`, `step_unavailable`), read with collab-craft's `REASON_*` codes (design 14).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepsOff {
-    /// Someone in the room runs an editor that names no schema or an older one.
-    OldClient,
-    /// No step-capable document service is in the room.
-    NoService,
+    /// Someone in the room runs an editor that names no steps capability (`old_peer`).
+    OldPeer,
+    /// No step-capable document service is in the room (`no_saver`).
+    NoSaver,
+    /// Steps are switched off (`off`).
+    Off,
+    /// This editor's ticket has no step right (`no_right`).
+    NoRight,
+    /// A reason a later relay gives that this build does not know.
+    Other,
 }
 
 impl StepsOff {
-    /// From the wire's `reason` (`old_client`, `no_service`); anything else is unknown.
-    pub fn from_wire(reason: &str) -> Option<StepsOff> {
+    /// From the wire's `reason`; an unknown one is [`StepsOff::Other`].
+    pub fn from_wire(reason: &str) -> StepsOff {
         match reason {
-            "old_client" => Some(StepsOff::OldClient),
-            "no_service" => Some(StepsOff::NoService),
-            _ => None,
+            craft_collab::REASON_OLD_PEER => StepsOff::OldPeer,
+            craft_collab::REASON_NO_SAVER => StepsOff::NoSaver,
+            craft_collab::REASON_OFF => StepsOff::Off,
+            craft_collab::REASON_NO_RIGHT => StepsOff::NoRight,
+            _ => StepsOff::Other,
         }
     }
 
     pub fn code(self) -> &'static str {
         match self {
-            StepsOff::OldClient => "old_client",
-            StepsOff::NoService => "no_service",
+            StepsOff::OldPeer => craft_collab::REASON_OLD_PEER,
+            StepsOff::NoSaver => craft_collab::REASON_NO_SAVER,
+            StepsOff::Off => craft_collab::REASON_OFF,
+            StepsOff::NoRight => craft_collab::REASON_NO_RIGHT,
+            StepsOff::Other => "other",
+        }
+    }
+
+    /// The English text (the translation key) for it.
+    pub fn text_key(self) -> &'static str {
+        match self {
+            StepsOff::OldPeer => STEP_OLD_CLIENT,
+            StepsOff::NoSaver => STEP_NO_SERVICE,
+            StepsOff::Off => STEP_OFF,
+            StepsOff::NoRight => STEP_NO_RIGHT,
+            StepsOff::Other => STEP_PAUSED,
         }
     }
 }
@@ -123,11 +152,7 @@ impl StepFailure {
         match self {
             StepFailure::TooLarge => STEP_TOO_LARGE,
             StepFailure::Offline => STEP_OFFLINE,
-            StepFailure::Unavailable => match off {
-                Some(StepsOff::OldClient) => STEP_OLD_CLIENT,
-                Some(StepsOff::NoService) => STEP_NO_SERVICE,
-                None => STEP_FAILED,
-            },
+            StepFailure::Unavailable => off.map_or(STEP_PAUSED, StepsOff::text_key),
             StepFailure::UndoConflict { .. } => STEP_UNDO_CONFLICT,
             StepFailure::GaveUp
             | StepFailure::Timeout
@@ -182,4 +207,16 @@ pub fn pending_outcome() -> serde_json::Value {
 /// follows a command's own result (a selection, Recently Used) may act on it.
 pub fn is_pending(result: &serde_json::Value) -> bool {
     result.get(PENDING).and_then(serde_json::Value::as_bool) == Some(true)
+}
+
+/// The `step` value of a step command that ended in its own [`crate::LiveEditing::run`] without
+/// happening: its failure is its outcome ([`crate::LiveEditing::take_step_outcomes`]), which the
+/// window shows once, so the call itself reports nothing more (review Q-4).
+pub const STEP_REPORTED: &str = "failed";
+
+/// The result of a step command whose failure is already its outcome:
+/// `{"queued": true, "step": "failed"}` ([`PENDING`], [`STEP_REPORTED`]). Like
+/// [`pending_outcome`], nothing that follows a command's own result may act on it.
+pub fn reported_outcome() -> serde_json::Value {
+    serde_json::json!({ PENDING: true, "step": STEP_REPORTED })
 }

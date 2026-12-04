@@ -270,7 +270,7 @@ impl LiveMap {
             .iter()
             .filter_map(|c| match c {
                 BlockChange::Inserted { id, .. } | BlockChange::Text { id } | BlockChange::Attrs { id } => Some(*id),
-                BlockChange::Removed { .. } => None,
+                BlockChange::Removed { .. } | BlockChange::Extra { .. } => None,
             })
             .collect();
         let mut kept: HashMap<u64, Arc<Block>> =

@@ -1,17 +1,18 @@
 //! Exclusive steps, WordCraft's side (W1): the generic before/after difference of a step, the
 //! `extras` values, the rebuild with them, the command classes and Undo of a step.
 //!
-//! The `extras` root and the step lock are other lanes' (collab-craft R1, R3): here the root is
-//! the in-memory [`MemExtras`] and the "relay" is the test handing one peer's update to another.
+//! The `extras` root is the replica's own (collab-craft R1); the "relay" is the test handing one
+//! peer's updates to another. The step lock is craft-live's, tested in `pump/steps.rs`.
 use std::sync::Arc;
 
+use craft_collab::BlockChange;
 use craft_collab::LiveDoc;
 use serde_json::{Value, json};
 use wordcraft_doc::{Document, Path, Pos, StoryRef};
 use wordcraft_engine::io::{open_bytes, save_bytes};
 use wordcraft_engine::{Selection, Session};
 use wordcraft_live::extras::{self, ExtrasError, NoBlobs, Opts};
-use wordcraft_live::step::{ExtrasReplica, MemExtras, StepRecord, apply_extras, document_with_extras, write_step};
+use wordcraft_live::step::{StepRecord, apply_extras, document_with_extras, write_step};
 use wordcraft_live::{Class, LiveMap, assign_seed_pids, class_of, seed_blocks, share_pids};
 
 use super::{Edits, Watch};
@@ -400,7 +401,6 @@ fn first_para_with(doc: &Document, text: &str) -> Option<usize> {
 struct Ed {
     s: Session,
     live: LiveDoc,
-    extras: MemExtras,
     map: LiveMap,
     edits: Edits,
 }
@@ -423,7 +423,7 @@ impl Ed {
         let map = LiveMap::new(&s.doc, space);
         let edits = Edits::default();
         s.set_observer(Some(Box::new(Watch(edits.clone()))));
-        Ed { s, live, extras: MemExtras::default(), map, edits }
+        Ed { s, live, map, edits }
     }
 
     /// Run `id` as a step (the lock held, the room drained): `None` when it changed nothing.
@@ -441,28 +441,28 @@ impl Ed {
         }
         share_pids(&mut self.s, &edit.body).map_err(|e| e.to_string())?;
         let body = !edit.body.updates.is_empty();
-        let (update, record) = write_step(&mut self.extras, wordcraft_live::kind_of(id), &edit.extras, body).map_err(|e| e.to_string())?;
+        let (update, record) = write_step(&mut self.live, wordcraft_live::kind_of(id), &edit.extras, body).map_err(|e| e.to_string())?;
         let extras = if edit.extras.is_empty() { None } else { Some(update) };
         Ok(Some(Sent { body: edit.body.updates, extras, writes: edit.extras, record }))
     }
 
-    /// Take another editor's step: its `extras` first, then its body.
+    /// Take another editor's step: its updates in the order made (the body, then the `extras`
+    /// update, one client's clock), then its values over the document, as `App::apply` does.
     fn receive(&mut self, sent: &Sent) {
-        if let Some(u) = &sent.extras {
-            let keys = self.extras.receive(u).unwrap();
-            let replica = &self.extras;
-            self.s
-                .apply_remote(|d| {
-                    apply_extras(d, replica, &keys, &NoBlobs);
-                })
-                .unwrap();
-        }
-        for u in &sent.body {
+        let mut keys = Vec::new();
+        for u in sent.body.iter().chain(sent.extras.iter()) {
             let remote = self.map.receive(&mut self.live, u).unwrap();
             assert!(remote.updates.is_empty(), "nothing to recover after a step");
+            keys.extend(remote.changes.iter().filter_map(|c| if let BlockChange::Extra { key } = c { Some(key.clone()) } else { None }));
             let (map, live) = (&mut self.map, &self.live);
             self.s.apply_remote(|d| map.apply_changes(d, live, &remote.changes)).unwrap();
         }
+        let live = &self.live;
+        self.s
+            .apply_remote(|d| {
+                apply_extras(d, live, &keys, &NoBlobs);
+            })
+            .unwrap();
     }
 }
 
@@ -707,7 +707,7 @@ fn sweep_one(file: &Document, id: &str, desc: &str) -> Result<Outcome, String> {
             // from the room.
             let mut base = file.clone();
             assign_seed_pids(&mut base);
-            let joiner = document_with_extras(&base, &b.live, &b.extras, &NoBlobs);
+            let joiner = document_with_extras(&base, &b.live, &NoBlobs);
             same_saved(&a.s.doc, &joiner).map_err(|e| format!("{what}: a late joiner: {e}"))?;
             return Ok(Outcome::Converged { context, keys: sent.writes.len() });
         }
@@ -980,7 +980,7 @@ fn undo_of_a_step_puts_back_or_is_refused() {
     assert!(record.keys.iter().all(|(_, was, _)| was.is_none()), "{record:?}");
     b.receive(&sent);
     // Nobody wrote since: the undo puts the file's page back.
-    let undo = record.undo(&a.extras, &file, Opts::plain()).unwrap();
+    let undo = record.undo(&a.live, &file, Opts::plain()).unwrap();
     let mut probe = a.s.doc.clone();
     for (k, v) in &undo {
         extras::apply(&mut probe, k, v).unwrap();
@@ -989,7 +989,7 @@ fn undo_of_a_step_puts_back_or_is_refused() {
     // Bob changes the margins (the same key) in a step of his own: Alice's undo is refused.
     let theirs = b.step("layout.margins", &json!({"top": 20, "bottom": 20, "left": 20, "right": 20})).unwrap().expect("new margins");
     a.receive(&theirs);
-    assert_eq!(record.undo(&a.extras, &file, Opts::plain()), Err("layout"));
+    assert_eq!(record.undo(&a.live, &file, Opts::plain()), Err("layout"));
 }
 
 /// W1-2: twelve style entries with one id, changed, removed and added, keep apart whatever order
@@ -1155,24 +1155,6 @@ fn a_value_no_part_holds_goes_whole_to_the_blob_store() {
     }
     assert_eq!(copy.core.title, after.core.title);
     assert!(matches!(extras::apply_with(&mut file.clone(), extras::CORE, core, &NoBlobs), Err(ExtrasError::BlobMissing { .. })));
-}
-
-/// G-2: staged parts hold the body first, then the values, each part under the cap; an update
-/// or value larger than the cap has no part.
-#[test]
-fn a_step_splits_into_parts_under_the_cap() {
-    use wordcraft_live::step::{extras_len, part_budget, split_op};
-    let body = vec![vec![1u8; 300], vec![2u8; 300], vec![3u8; 300]];
-    let writes: Vec<(String, Value)> = (0..20).map(|i| (format!("style/S{i}"), json!({"name": "x".repeat(40)}))).collect();
-    let parts = split_op(&body, &writes, 700).unwrap();
-    assert!(parts.len() > 2);
-    for (b, w) in &parts {
-        assert!(b.iter().map(Vec::len).sum::<usize>() + if w.is_empty() { 0 } else { extras_len(w) } <= part_budget(700));
-    }
-    let all: Vec<_> = parts.iter().flat_map(|(_, w)| w.clone()).collect();
-    assert_eq!(all, writes, "every value once, in order");
-    assert_eq!(parts.iter().map(|(b, _)| b.len()).sum::<usize>(), 3);
-    assert!(split_op(&[vec![0; 800]], &[], 700).is_none());
 }
 
 /// X-5: one "not run yet" result for a step that runs later and a command the window kept.

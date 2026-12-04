@@ -20,9 +20,9 @@ mod lists;
 mod paste;
 mod picture;
 mod refusals;
-mod tracking;
 #[cfg(feature = "test-util")]
 mod steps;
+mod tracking;
 
 const ROOM: &str = "doc:inst:42";
 
@@ -170,6 +170,7 @@ impl Relay {
             text_cap: self.text_cap,
             heartbeat: false,
             history_lost: self.lost_history,
+            step: None,
         };
         let pid = self.conns[at].pid.clone();
         let others: Vec<ServerMsg> = self
@@ -220,7 +221,15 @@ impl Relay {
                     None
                 };
                 if let Some(detail) = refusal {
-                    self.conns[at].inbox.push_back(ServerMsg::Error { doc: ROOM.into(), detail: detail.into(), local: Some(local), code: None });
+                    self.conns[at].inbox.push_back(ServerMsg::Error {
+                        doc: ROOM.into(),
+                        detail: detail.into(),
+                        local: Some(local),
+                        code: None,
+                        scope: None,
+                        reason: None,
+                        retry_ms: None,
+                    });
                     return;
                 }
                 self.seq += 1;
@@ -232,6 +241,7 @@ impl Relay {
                     command,
                     params,
                     scope: None,
+                    step: None,
                 };
                 self.log.push(op.clone());
                 self.broadcast(&op, None);
@@ -289,9 +299,9 @@ impl Relay {
 }
 
 /// One editor: a session and its pump.
-struct Ed {
+struct Ed<H: Hub = TestHub> {
     s: Session,
-    le: LiveEditing<TestHub>,
+    le: LiveEditing<H>,
 }
 
 impl Ed {
@@ -301,7 +311,9 @@ impl Ed {
         let le = LiveEditing::start_as(hub, ROOM, bytes, "plan.docx", &mut s, access).unwrap();
         Ed { s, le }
     }
+}
 
+impl<H: Hub> Ed<H> {
     fn pump(&mut self) {
         self.le.pump(&mut self.s);
     }
@@ -345,7 +357,7 @@ fn pids(d: &Document) -> Vec<u64> {
     d.body.iter().filter_map(|b| b.as_para()).map(|p| p.pid).collect()
 }
 
-fn assert_same(a: &Ed, b: &Ed, what: &str) {
+fn assert_same<H: Hub>(a: &Ed<H>, b: &Ed<H>, what: &str) {
     assert!(a.s.doc.same_content(&b.s.doc), "{what}: {:?} vs {:?}", texts(&a.s.doc), texts(&b.s.doc));
     assert_eq!(pids(&a.s.doc), pids(&b.s.doc), "{what}: the same paragraphs");
 }
@@ -814,7 +826,7 @@ fn typing_into_a_paragraph_joined_away_is_recovered_through_the_pump() {
 }
 
 /// The saver checkpoints and announces the save: pumping every editor, retrying on a race.
-fn save(eds: &mut [&mut Ed], saver: usize, etag: &str) {
+fn save<H: Hub>(eds: &mut [&mut Ed<H>], saver: usize, etag: &str) {
     for _ in 0..200 {
         if eds[saver].le.checkpoint().is_ok() {
             for _ in 0..50 {
