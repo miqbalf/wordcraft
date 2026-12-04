@@ -212,6 +212,8 @@ pub(super) fn mark_ui(app: &mut WordApp, ui: &mut Ui, f: &mut MarkForm) -> Next 
             let can = !f.entry.trim().is_empty();
             if ui.add_enabled(can, egui::Button::new(tl!("Mark All"))).clicked() {
                 f.message = match app.run("references.markEntry", f.params(true)) {
+                    // Kept for someone else's step: no count yet.
+                    Ok(v) if crate::live::steps::is_queued(&v) => String::new(),
                     Ok(v) => {
                         crate::i18n::fmt(tl!("{n} entries marked."), &[("n", &v.get("marked").and_then(Value::as_u64).unwrap_or(0).to_string())])
                     }

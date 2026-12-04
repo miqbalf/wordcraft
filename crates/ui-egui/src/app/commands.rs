@@ -83,6 +83,10 @@ impl WordApp {
         }
         let applied = applied_font(id, &params);
         let r = self.execute_user(id, params);
+        // Kept for someone else's step: there is no result yet to act on; the replay runs it.
+        if r.as_ref().is_ok_and(crate::live::steps::is_queued) {
+            return r;
+        }
         // A save error already on the status line is the reason to see; the refusal shows otherwise.
         if let (Some(e), true) = (refused, r.is_ok()) {
             self.status(e);
@@ -324,6 +328,9 @@ impl WordApp {
     /// UI-level commands (`ui.*`) are handled here, the rest by the engine.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.clear_command_targets(id);
+        // Input kept for someone else's step belongs to this document: replayed before another
+        // one is shown.
+        self.live_steps_before_switch(id);
         // A browser page has no updater, second window, Zotero or embedded objects: their
         // commands are hidden there, and refused from a shortcut, the search or a script.
         if self.browser_hides(id) {
@@ -1232,6 +1239,9 @@ impl WordApp {
     /// shows Select Table to choose one first (#334).
     pub(crate) fn load_recipients(&mut self, params: Value) -> Result<Value, String> {
         let r = self.run("mailings.recipients", params.clone());
+        if r.as_ref().is_ok_and(crate::live::steps::is_queued) {
+            return r;
+        }
         if let Ok(v) = &r
             && v.get("chooseSheet").and_then(Value::as_bool) == Some(true)
         {

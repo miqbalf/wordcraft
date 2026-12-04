@@ -43,7 +43,7 @@ impl WordApp {
     /// Whether `r` placed a picture in the text (and selected it). One taken into a selected
     /// Drawing Canvas leaves the canvas selected, so the next file of the drop joins it too.
     pub(super) fn placed_in_text(r: &Result<Value, String>) -> bool {
-        r.as_ref().is_ok_and(|v| v.get("canvasMember").is_none())
+        r.as_ref().is_ok_and(|v| v.get("canvasMember").is_none() && !crate::live::steps::is_queued(v))
     }
 
     /// A picked image replaces the pending Change Picture target, else it is inserted.
