@@ -1,8 +1,12 @@
 //! Which editing commands live editing shares in phase 1.
 
 /// The editing commands whose effect live editing shares: typing and deleting text, splitting
-/// and joining paragraphs, character formatting, paragraph styles and paragraph formatting,
-/// moving paragraphs, cut and paste, and Undo and Redo (which the live layer owns while live).
+/// and joining paragraphs, character formatting (the Font dialog included), paragraph styles
+/// and paragraph formatting (the Paragraph dialog, tab stops, the Heading shortcuts, outline
+/// levels), moving and sorting paragraphs, the paragraph tools, Replace and Replace All, links
+/// to web addresses, symbols, page breaks, date and time as text, a horizontal line, the list
+/// level, the selection's language, cut and paste, and Undo and Redo (which the live layer owns
+/// while live).
 ///
 /// A paste keeps to what the body shares on its own: while live, the engine maps a pasted list
 /// or paragraph style onto the document's own (by kind and number format, by name), pastes a
@@ -14,8 +18,15 @@
 /// Left out, because what they change is not shared in phase 1: inline objects other than body
 /// pictures (shapes, fields, equations, bookmarks, note and comment marks), media, numbering definitions
 /// (bullets and numbering), notes, comments, tracked changes, headers and footers, character
-/// styles (they may add a style definition), the Clipboard pane's pastes, Paste Formatting, and
-/// any table edit.
+/// styles (they may add a style definition), the Clipboard pane's pastes, and any table edit.
+///
+/// Some shared commands have options that reach outside the body. The safety net in `local.rs`
+/// refuses and puts back those edits, with a notice: a Replace whose match holds a field or
+/// picture ([`crate::REPLACE_REFUSED`]), a new default tab stop (document settings; the Tabs
+/// dialog disables it while live), the whole document's language (headers and notes), a link to
+/// a heading or bookmark (it adds a bookmark), a date as a field, and promoting to a heading
+/// style the document lacks (it adds the style). The document's default language is not set
+/// while live: Language applies to the selection only (`defaultSkipped`).
 pub const SHAREABLE: &[&str] = &[
     // Text.
     "text.insert",
@@ -104,12 +115,9 @@ pub const SHAREABLE: &[&str] = &[
     "para.outlineLevel",
     "para.moveUp",
     "para.moveDown",
-    // Body text and formatting only (live unblock A, audit 1.3 rows 23-31). What one of these
-    // can also reach outside the body is refused by the safety net in `local.rs`, with its
-    // notice: a replace that takes out a field or other inline object, a new default tab stop
-    // (Tabs: document settings), a new default language or the whole document's (Language:
-    // the styles, headers and notes), a link to a heading or bookmark (Link: it adds a
-    // bookmark). Replace works in the story the caret is in, so in the body while live.
+    // Body text and formatting only (live unblock A: the spec's list and audit 1.3 rows 23-31).
+    // The options of these that reach outside the body are named above. Replace works in the
+    // story the caret is in, so in the body while live.
     "edit.replace",
     "edit.replaceAll",
     // The Font and Paragraph dialogs' OK, and tab stops from the Tabs dialog and the ruler.
@@ -132,6 +140,32 @@ pub const SHAREABLE: &[&str] = &[
     "para.sort",
     // The proofing language of the selection is a character property.
     "review.language",
+    // Audit row 27: date and time as text (as a field it is refused), a horizontal line (a
+    // paragraph's bottom border).
+    "insert.dateTime",
+    "insert.horizontalLine",
+    // Audit row 30: the paragraph tools, promote and demote (a heading style the document has),
+    // outline view's level and move commands, Shift+Tab and the Tab character.
+    "para.convertBreaks",
+    "para.blankBetween",
+    "para.separateParagraphs",
+    "para.removeBlank",
+    "para.trimLeadingSpaces",
+    "para.removeExtraSpaces",
+    "para.spacesToIndent",
+    "para.indentToSpaces",
+    "para.removeLineBreaks",
+    "para.promote",
+    "para.demote",
+    "outline.promoteToHeading1",
+    "outline.promote",
+    "outline.demote",
+    "outline.demoteToBody",
+    "outline.level",
+    "outline.moveUp",
+    "outline.moveDown",
+    "text.backTab",
+    "text.insertTab",
     // Clipboard. Copy changes nothing, so it needs no entry.
     "edit.cut",
     "edit.paste",

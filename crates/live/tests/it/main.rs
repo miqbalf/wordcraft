@@ -304,6 +304,33 @@ fn broadcast(inbox: &mut [Vec<Vec<u8>>], from: usize, updates: Vec<Vec<u8>>) {
 }
 
 fn converge_on(file: &Document, seed: u64, steps: usize, n: usize) -> usize {
+    converge_with(file, seed, steps, n, random_command)
+}
+
+/// One random command of the whole shareable set: [`random_command`]'s, and the body commands
+/// turned on in live unblock A (Replace All with and without a paragraph mark, Sort, the Font
+/// and Paragraph dialogs, tab stops, links, list level, Blank Page).
+fn random_body_command(rng: &mut Rng, styles: &[String]) -> (&'static str, Value) {
+    const FIND: [&str; 4] = ["a", "e", "ta", "one"];
+    const WITH: [&str; 4] = ["X", "^p", "yz", ""];
+    match rng.below(16) {
+        0..=4 => random_command(rng, styles),
+        5 => ("edit.replaceAll", json!({"text": FIND[rng.below(FIND.len())], "with": WITH[rng.below(WITH.len())]})),
+        6 => ("edit.replaceAll", json!({"text": FIND[rng.below(FIND.len())], "with": "^p"})),
+        7 => ("para.sort", json!({"descending": rng.below(2) == 0})),
+        8 => ("format.set", json!({"props": {"bold": rng.below(2) == 0, "size": 10 + rng.below(10)}})),
+        9 => ("para.set", json!({"props": {"indentLeft": 18 * rng.below(4), "spaceBefore": 6 * rng.below(3)}})),
+        10 => ("para.tabs", json!({"set": [{"pos": 36 * (1 + rng.below(4))}]})),
+        11 => ("insert.link", json!({"url": format!("https://example.com/{}", rng.below(9))})),
+        12 => ("insert.removeLink", json!({})),
+        13 => ("para.listLevel", json!({"level": rng.below(3)})),
+        14 => ("insert.blankPage", json!({})),
+        _ => ("text.insert", json!({"text": "q"})),
+    }
+}
+
+/// [`converge_on`] with the commands `command` picks.
+fn converge_with(file: &Document, seed: u64, steps: usize, n: usize, command: fn(&mut Rng, &[String]) -> (&'static str, Value)) -> usize {
     let file = file.clone();
     // Styles the file already has, so applying one changes the paragraph only.
     let styles: Vec<String> =
@@ -323,7 +350,7 @@ fn converge_on(file: &Document, seed: u64, steps: usize, n: usize) -> usize {
             continue;
         }
         random_selection(&mut peers[k], &mut rng);
-        let (id, params) = random_command(&mut rng, &styles);
+        let (id, params) = command(&mut rng, &styles);
         let out = peers[k].run(id, params);
         broadcast(&mut inbox, k, out);
         commands += 1;
@@ -371,6 +398,16 @@ fn a_document_without_ids_is_shared_whole() {
 fn two_sessions_converge_on_the_sample() {
     for seed in 0..8 {
         converge_on(&wordcraft_engine::sample::sample_document(), seed, 300, 2);
+    }
+}
+
+/// Three editors run the body commands of live unblock A at random, on overlapping selections,
+/// with updates delivered in random order.
+#[test]
+fn three_sessions_converge_with_the_body_commands() {
+    let file = seed_docx("# Title\n\nAlpha beta gamma\n\n- one item\n- two item\n    - inner item\n\nDelta epsilon zeta\n\nLast tale\n");
+    for seed in 300..316 {
+        converge_with(&file, seed, 200, 3, random_body_command);
     }
 }
 

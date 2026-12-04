@@ -227,9 +227,7 @@ fn language_of_the_selection_is_shared() {
 /// What these commands can also reach outside the body is still refused, put back and not sent.
 #[test]
 fn their_document_wide_options_are_still_refused() {
-    for (id, params, part) in
-        [("para.tabs", json!({"default": 50.0}), "settings"), ("review.language", json!({"lang": "pl-PL", "default": true}), "styles")]
-    {
+    for (id, params, part) in [("para.tabs", json!({"default": 50.0}), "settings")] {
         let mut a = Peer::join(&fruit(), 1);
         a.caret(0, 0);
         let kept = a.s.doc.clone();
@@ -240,4 +238,161 @@ fn their_document_wide_options_are_still_refused() {
         a.s.apply_remote(|d| *d = before.clone()).unwrap();
         assert!(a.s.doc.same_content(&kept), "{id}: put back");
     }
+}
+
+/// Language's "Set As Default" while live sets the selection's language only: the document's
+/// default (its styles) and the saved preference stay, and the result says so.
+#[test]
+fn language_set_as_default_applies_to_the_selection_only_while_live() {
+    let (mut a, mut b) = (Peer::join(&fruit(), 1), Peer::join(&fruit(), 2));
+    let (styles, preferred) = (a.s.doc.styles.clone(), a.s.prefs.default_language.clone());
+    a.select(0, 6, 12);
+    let r = a.s.run("review.language", &json!({"lang": "pl-PL", "default": true})).unwrap();
+    assert_eq!(r["defaultSkipped"], true, "{r}");
+    let edits: Vec<_> = std::mem::take(&mut *a.edits.lock().unwrap());
+    let mut out = Vec::new();
+    for (before, after, command) in edits {
+        let edit = a.map.local_updates(&mut a.live, &before, &after, &command).expect("shared, not refused");
+        out.extend(a.sent(edit));
+    }
+    exchange(&mut a, &mut b, out, Vec::new());
+    assert_converged(&a, &b, "language default while live");
+    assert_eq!(runs_where(&b.s.doc, 0, |c| c.lang.as_deref() == Some("pl-PL")), ["banana"]);
+    assert!(a.s.doc.styles == styles, "the document's default language is unchanged");
+    assert_eq!(a.s.prefs.default_language, preferred, "the saved preference is unchanged");
+}
+
+/// `format.set` does not write tracked-change marks while live: they would name revisions
+/// live editing does not share.
+#[test]
+fn format_set_takes_no_revision_marks_while_live() {
+    let (mut a, mut b) = (Peer::join(&fruit(), 1), Peer::join(&fruit(), 2));
+    a.select(0, 0, 5);
+    let out = a.run("format.set", json!({"props": {"bold": true, "ins": 0, "del": 0}}));
+    assert_eq!(a.refused, 0);
+    exchange(&mut a, &mut b, out, Vec::new());
+    assert_converged(&a, &b, "format.set with marks");
+    let p = para(&b.s.doc, 0);
+    assert!(p.runs.iter().all(|r| r.props.ins.is_none() && r.props.del.is_none() && r.props.fmt_change.is_none()), "{:?}", p.runs);
+    assert_eq!(runs_where(&b.s.doc, 0, |c| c.bold == Some(true)), ["Hello"], "the rest of it applies");
+}
+
+#[test]
+fn date_and_time_as_text_and_a_horizontal_line_are_shared() {
+    shared_and_converges(
+        &fruit(),
+        |a| a.caret(1, 6),
+        "insert.dateTime",
+        json!({"format": "yyyy"}),
+        |d| {
+            let t = &para(d, 1).text;
+            t.len() == "cherry".len() + 4 && t[6..].chars().all(|c| c.is_ascii_digit())
+        },
+    );
+    shared_and_converges(
+        &fruit(),
+        |a| a.caret(2, 0),
+        "insert.horizontalLine",
+        json!({}),
+        |d| para(d, 2).props.borders.as_ref().is_some_and(|b| b.bottom.is_some()),
+    );
+}
+
+/// A document for the paragraph tools: extra, leading and line-break spaces, blank paragraphs,
+/// an indented paragraph and headings.
+fn messy() -> Document {
+    let lb = wordcraft_doc::para::LINE_BREAK;
+    let mut doc = plain(&["  Leading  and  extra", "", &format!("one{lb}two"), "Indented", "Second heading", "Body", "Last"]);
+    if let Block::Para(p) = std::sync::Arc::make_mut(&mut doc.body[3]) {
+        p.props.indent_first = Some(36.0);
+    }
+    if let Block::Para(p) = std::sync::Arc::make_mut(&mut doc.body[4]) {
+        p.props.style = Some("Heading2".into());
+    }
+    doc
+}
+
+#[test]
+fn the_paragraph_tools_are_shared() {
+    let lb = wordcraft_doc::para::LINE_BREAK;
+    let all = |a: &mut Peer| select_paras(a, 0, 5);
+    shared_and_converges(&messy(), all, "para.removeExtraSpaces", json!({}), |d| !para(d, 0).text.trim().contains("  "));
+    shared_and_converges(&messy(), all, "para.trimLeadingSpaces", json!({}), |d| !para(d, 0).text.starts_with(' '));
+    shared_and_converges(&messy(), all, "para.removeBlank", json!({}), |d| texts(d).len() == messy().body.len() - 1);
+    shared_and_converges(&messy(), all, "para.convertBreaks", json!({}), |d| {
+        texts(d).iter().all(|t| !t.contains(lb)) && texts(d).len() == messy().body.len() + 1
+    });
+    shared_and_converges(&messy(), all, "para.removeLineBreaks", json!({}), |d| {
+        texts(d).iter().all(|t| !t.contains(lb)) && texts(d).len() == messy().body.len()
+    });
+    shared_and_converges(&messy(), |a| select_paras(a, 4, 6), "para.blankBetween", json!({}), |d| texts(d).len() > messy().body.len());
+    shared_and_converges(&messy(), all, "para.separateParagraphs", json!({}), |d| texts(d).len() > messy().body.len());
+    shared_and_converges(&messy(), |a| a.caret(0, 3), "para.spacesToIndent", json!({}), |d| !para(d, 0).text.starts_with(' '));
+    shared_and_converges(&messy(), |a| a.caret(3, 1), "para.indentToSpaces", json!({}), |d| para(d, 3).text.starts_with(' '));
+}
+
+#[test]
+fn promote_demote_and_outline_commands_are_shared() {
+    let style = |d: &Document, i: usize| para(d, i).props.style.clone();
+    let on_heading = |a: &mut Peer| a.caret(4, 2);
+    shared_and_converges(&messy(), on_heading, "para.promote", json!({}), |d| style(d, 4).as_deref() == Some("Heading1"));
+    shared_and_converges(&messy(), on_heading, "para.demote", json!({}), |d| style(d, 4).as_deref() == Some("Heading3"));
+    shared_and_converges(&messy(), on_heading, "outline.promote", json!({}), |d| style(d, 4).as_deref() == Some("Heading1"));
+    shared_and_converges(&messy(), on_heading, "outline.demote", json!({}), |d| style(d, 4).as_deref() == Some("Heading3"));
+    shared_and_converges(&messy(), |a| a.caret(5, 0), "outline.promoteToHeading1", json!({}), |d| style(d, 5).as_deref() == Some("Heading1"));
+    shared_and_converges(&messy(), on_heading, "outline.demoteToBody", json!({}), |d| style(d, 4).is_none_or(|s| !s.starts_with("Heading")));
+    shared_and_converges(&messy(), |a| a.caret(5, 0), "outline.level", json!({"level": 2}), |d| style(d, 5).as_deref() == Some("Heading2"));
+    shared_and_converges(&messy(), |a| a.caret(5, 0), "outline.moveUp", json!({}), |d| texts(d)[4] == "Body");
+    shared_and_converges(&messy(), |a| a.caret(3, 0), "outline.moveDown", json!({}), |d| texts(d)[4] == "Indented");
+}
+
+#[test]
+fn shift_tab_and_the_tab_character_are_shared() {
+    shared_and_converges(&fruit(), |a| a.caret(1, 3), "text.insertTab", json!({}), |d| para(d, 1).text == "che\trry");
+    let file = seed_docx("Intro\n\n- one\n    - two\n- three\n");
+    let at = |d: &Document| d.body.iter().filter_map(|b| b.as_para()).position(|p| p.text == "two").unwrap();
+    let level = |d: &Document| para(d, at(d)).props.numbering.map(|n| n.level);
+    assert_eq!(level(&file), Some(1), "the file has a second-level item");
+    shared_and_converges(&file, |a| a.caret(at(&a.s.doc), 0), "text.backTab", json!({}), |d| level(d) == Some(0));
+}
+
+/// Typing inside text another editor replaces, formats or links at the same time: both
+/// converge, and the typing is kept.
+#[test]
+fn typing_inside_text_being_replaced_or_formatted_is_kept() {
+    for (id, params) in [
+        ("edit.replaceAll", json!({"text": "banana", "with": "kiwi"})),
+        ("edit.replaceAll", json!({"text": "banana ", "with": "^p"})),
+        ("format.set", json!({"props": {"bold": true}})),
+        ("insert.link", json!({"url": "https://example.com/x"})),
+        ("review.language", json!({"lang": "pl-PL"})),
+    ] {
+        let (mut a, mut b) = (Peer::join(&fruit(), 1), Peer::join(&fruit(), 2));
+        a.select(0, 6, 12);
+        let from_a = a.run(id, params);
+        assert_eq!(a.refused, 0, "{id}");
+        b.caret(0, 9);
+        let from_b = b.run("text.insert", json!({"text": "QQ"}));
+        exchange(&mut a, &mut b, from_a, from_b);
+        assert_converged(&a, &b, id);
+        assert!(texts(&a.s.doc).join("|").contains("QQ"), "{id}: the typing is kept: {:?}", texts(&a.s.doc));
+    }
+}
+
+/// Two editors sort the same paragraphs at once, in opposite orders: they converge, and no
+/// paragraph is lost or doubled.
+#[test]
+fn two_editors_sorting_the_same_range_converge() {
+    let (mut a, mut b) = (Peer::join(&fruit(), 1), Peer::join(&fruit(), 2));
+    select_paras(&mut a, 1, 3);
+    select_paras(&mut b, 1, 3);
+    let from_a = a.run("para.sort", json!({}));
+    let from_b = b.run("para.sort", json!({"descending": true}));
+    exchange(&mut a, &mut b, from_a, from_b);
+    assert_converged(&a, &b, "two sorts");
+    let mut got = texts(&a.s.doc);
+    got.sort();
+    let mut want = texts(&fruit());
+    want.sort();
+    assert_eq!(got, want, "every paragraph once");
 }
