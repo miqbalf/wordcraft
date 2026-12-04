@@ -18,6 +18,7 @@ use super::{Rng, plain, random_off, texts};
 
 mod paste;
 mod picture;
+#[cfg(feature = "test-util")]
 mod steps;
 
 const ROOM: &str = "doc:inst:42";

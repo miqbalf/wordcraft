@@ -83,6 +83,15 @@ fn with_picture_selected(a: &mut Ed) -> (Vec<u8>, String) {
     (big, big64)
 }
 
+/// Take the lock on another handle (as another editor's step): its token, every answer read.
+fn grant(lock: &mut impl StepLock) -> u64 {
+    while lock.poll().is_some() {}
+    lock.request("layout", false);
+    let Some(LockAnswer::Granted { token }) = lock.poll() else { panic!("granted") };
+    while lock.poll().is_some() {}
+    token
+}
+
 /// The document outside the body and in it are what they were.
 fn assert_unchanged(e: &Ed, before: &Document, what: &str) {
     assert_eq!(e.s.doc.changed_outside_body(before), None, "{what}: outside the body");
@@ -204,18 +213,20 @@ fn two_holders_in_one_pump_both_land_in_one_order() {
     settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
     // Bob's grant is held while Alice asks (as if both asked in one pump): Alice waits.
     let mut held = room.steps.join("holder");
-    held.request("layout", false);
-    let Some(LockAnswer::Granted { token }) = held.poll() else { panic!("granted") };
+    let token = grant(&mut held);
     a.caret(0, 0);
     let r = a.le.run(&mut a.s, "layout.margins", &json!({"top": 10, "bottom": 10, "left": 10, "right": 10})).unwrap();
     assert!(is_pending(&r), "Alice waits for the step that runs: {r}");
     assert_eq!(a.le.step_waiting(), Some("layout.margins"));
+    let own = a.le.holding().expect("holding while it waits");
+    assert_eq!((own.command.as_str(), own.kind, own.phase), ("layout.margins", "layout", wordcraft_live::OwnPhase::Waiting));
     held.release(token);
     b.caret(1, 0);
     assert!(b.run("layout.margins", json!({"top": 30, "bottom": 30, "left": 30, "right": 30})), "Bob's step runs");
     // Alice's runs at her next pump, after Bob's: hers is the last word.
     settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
     assert_eq!(a.le.step_waiting(), None, "Alice's step ran");
+    assert_eq!(a.le.holding(), None, "her step is over");
     let ran = a.le.take_step_ran();
     assert!(ran.len() == 1 && ran[0].command == "layout.margins" && ran[0].result.is_ok(), "its result comes later: {ran:?}");
     assert_eq!(b.s.doc.last_section.margin_top, 10.0, "Alice's margins, set last, everywhere");
@@ -555,8 +566,7 @@ fn a_waiting_step_gives_up_on_the_clock_and_says_why_it_was_dropped() {
     let clock = now.clone();
     a.le.set_clock(Box::new(move || clock.load(Ordering::SeqCst) as f64));
     let mut held = room.steps.join("holder");
-    held.request("layout", false);
-    let Some(LockAnswer::Granted { token }) = held.poll() else { panic!("granted") };
+    let token = grant(&mut held);
     a.caret(0, 0);
     assert!(is_pending(&a.le.run(&mut a.s, "layout.orientation", &json!({"value": "landscape"})).unwrap()));
     for _ in 0..50 {
@@ -570,12 +580,14 @@ fn a_waiting_step_gives_up_on_the_clock_and_says_why_it_was_dropped() {
     a.pump();
     assert_eq!(a.le.step_waiting(), None);
     assert_eq!(a.le.take_step_failures(), vec![StepFailure::GaveUp]);
+    assert!(a.le.take_step_ran().is_empty(), "one event only");
     // Waiting again, then the room takes no steps any more.
     assert!(is_pending(&a.le.run(&mut a.s, "layout.orientation", &json!({"value": "landscape"})).unwrap()));
     a.le.set_step_caps(false, Some(wordcraft_live::StepsOff::NoService));
     a.pump();
     assert_eq!(a.le.step_waiting(), None);
     assert_eq!(a.le.take_step_failures(), vec![StepFailure::Unavailable]);
+    assert!(a.le.take_step_ran().is_empty(), "one event only");
     held.release(token);
     assert!(!a.s.doc.last_section.landscape);
 }
@@ -683,7 +695,8 @@ const SEQUENCE: &[(&str, &str)] = &[
 #[test]
 fn step_sequences_with_typing_converge() {
     let seeds: u64 = std::env::var("WORDCRAFT_STEP_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(12);
-    for seed in 0..seeds {
+    let from: u64 = std::env::var("WORDCRAFT_STEP_SEED_FROM").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    for seed in from..seeds {
         let mut room = Room::new(&["Alpha beta", "Gamma", "Delta epsilon", ""], wordcraft_live::step::MAX_STEP_BYTES);
         room.relay = relay(Some(seed ^ 0x57e9));
         let mut eds: Vec<Ed> = ["alice", "bob", "carol", "dan", SERVICE_UID].iter().map(|u| room.open(u)).collect();
@@ -716,6 +729,13 @@ fn step_sequences_with_typing_converge() {
                 _ => e.pump(),
             }
         }
+        if steps == 0 {
+            // A seed whose draws held no step still makes one.
+            let e = &mut eds[0];
+            e.caret(0, 0);
+            let _ = e.le.run(&mut e.s, SEQUENCE[0].0, &serde_json::from_str(SEQUENCE[0].1).unwrap());
+            steps += 1;
+        }
         let mut late = room.open("late");
         let mut refs: Vec<&mut Ed> = eds.iter_mut().collect();
         refs.push(&mut late);
@@ -745,4 +765,35 @@ fn a_table_has_the_same_id_everywhere() {
     assert!(a.run("text.newParagraph", json!({})), "a paragraph before the table");
     settle(&room.relay, &mut [&mut a, &mut b]);
     assert_eq!(b.le.table_id_at(&b.s, at(&b)), Some(id), "the id stays with the table");
+}
+
+/// W2 review: every exit of a step that waited gives exactly one event. Its op refused when it
+/// finally runs: one failure, no result. The link ended while it waits: one `LinkLost`.
+#[test]
+fn every_exit_of_a_waiting_step_gives_one_event() {
+    let room = Room::new(&["One", "Two"], wordcraft_live::step::MAX_STEP_BYTES);
+    let (mut a, mut b) = (room.open("alice"), room.open("bob"));
+    settle(&room.relay, &mut [&mut a, &mut b]);
+    let mut held = room.steps.join("holder");
+    let token = grant(&mut held);
+    a.caret(0, 0);
+    assert!(is_pending(&a.le.run(&mut a.s, "layout.orientation", &json!({"value": "landscape"})).unwrap()));
+    held.release(token);
+    // Its next calls: the request again, then the submit, which fails.
+    room.steps.fail_call(2, StepFailure::LockLost);
+    settle(&room.relay, &mut [&mut a, &mut b]);
+    assert_eq!(a.le.step_waiting(), None);
+    assert_eq!(a.le.take_step_failures(), vec![StepFailure::LockLost]);
+    assert!(a.le.take_step_ran().is_empty(), "a failure, not a result as well");
+    assert!(!a.s.doc.last_section.landscape && !b.s.doc.last_section.landscape);
+    // Waiting again when the link ends.
+    let token = grant(&mut held);
+    assert!(is_pending(&a.le.run(&mut a.s, "layout.orientation", &json!({"value": "landscape"})).unwrap()));
+    assert!(a.le.holding().is_some());
+    a.le.end("test");
+    assert_eq!(a.le.step_waiting(), None);
+    assert_eq!(a.le.holding(), None);
+    assert_eq!(a.le.take_step_failures(), vec![StepFailure::LinkLost]);
+    assert!(a.le.take_step_ran().is_empty());
+    held.release(token);
 }
