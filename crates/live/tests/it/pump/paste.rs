@@ -12,7 +12,7 @@ const REDO_TAKES_OTHERS: &str = "Someone else has typed in what this Redo would 
 use super::*;
 
 /// A one-pixel PNG, for a picture to copy.
-const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+pub(super) const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
 fn select(e: &mut Ed, from: (usize, usize), to: (usize, usize)) {
     e.s.sel = Selection { anchor: Pos::body(from.0, from.1), focus: Pos::body(to.0, to.1) };
@@ -264,19 +264,17 @@ fn undo_of_a_cut_restores_both_editors() {
     assert_converged(&a, &b, "after redoing the cut");
 }
 
-/// A paste the live layer still cannot share (here: the file allows only tracked changes, so
-/// the paste would add a tracked change; Track Changes alone is paused while live) is one clear
-/// message, with nothing applied anywhere.
+/// A paste the live layer still cannot share (here: Track Changes was turned on in this window
+/// behind the live layer, as an older build's window would have it, so the paste would add a
+/// tracked change) is one clear message, with nothing applied anywhere.
 #[test]
 fn a_paste_that_cannot_be_shared_applies_nothing() {
-    let mut doc = plain(&["Hello", "World"]);
-    doc.settings.track_changes = true;
-    doc.settings.protection = Some("trackedChanges".into());
-    let bytes = save_bytes("plan.docx", &doc).unwrap();
+    let bytes = save_bytes("plan.docx", &plain(&["Hello", "World"])).unwrap();
     let relay = relay(None);
     let mut a = Ed::open(&relay, "alice", Access::Edit, &bytes);
     let mut b = Ed::open(&relay, "bob", Access::Edit, &bytes);
     settle(&relay, &mut [&mut a, &mut b]);
+    a.s.doc.settings.track_changes = true;
     let before = a.s.doc.clone();
     a.end_of(0);
     let _ = a.run("edit.paste", json!({"text": " one\ntwo", "privateClipboard": false}));
@@ -284,6 +282,7 @@ fn a_paste_that_cannot_be_shared_applies_nothing() {
     assert_eq!(said.len(), 1, "one message: {said:?}");
     assert_eq!(said[0], "Tracked changes are off during live editing, so nothing was pasted.");
     assert!(before.same_content(&a.s.doc), "nothing applied: {:?}", texts(&a.s.doc));
+    a.s.doc.settings.track_changes = false;
     settle(&relay, &mut [&mut a, &mut b]);
     assert_eq!(texts(&b.s.doc), ["Hello", "World"]);
     assert_converged(&a, &b, "after a refused paste");

@@ -151,6 +151,13 @@ pub const PICTURE_SHRUNK: &str = "The picture was made smaller so it can be shar
 /// ([`LiveEditing::saved_document`], [`LiveEditing::stop`]).
 pub const TRACKING_PAUSED: &str = "Track Changes is paused while others are editing: your edits here are not tracked.";
 
+/// The notice, once, when a file that allows only tracked changes (Restrict Editing) is opened
+/// live: tracked changes are not shared yet, so the window is read-only for the session.
+pub const TRACKED_ONLY: &str = "This document only allows tracked changes, which aren't shared while others edit yet. It is open read-only here.";
+
+/// The notice when a Replace was refused because a match holds a field, picture or other object.
+pub const REPLACE_REFUSED: &str = "A match contains a field or object, so nothing was replaced.";
+
 /// The notice when a paste still could not be shared: nothing of it was applied.
 pub const PASTE_REFUSED: &str = "This paste can't be shared while others are editing, so nothing was pasted.";
 
@@ -242,6 +249,8 @@ impl LiveApp<Word> for App<'_> {
     fn put_back(&mut self, edits: Vec<Box<(Document, Document, String)>>) -> Result<(), String> {
         let Some(edit) = edits.into_iter().next() else { return Ok(()) };
         let (before, _, _) = *edit;
+        // What the refused command said it did ("We made 3 replacements") did not happen.
+        self.session.status.clear();
         self.session.apply_remote(|d| *d = before).map_err(|e| e.to_string())
     }
 
@@ -366,6 +375,9 @@ pub struct LiveEditing<H: Hub> {
     /// The file has Track Changes on, and live editing turned it off in the session
     /// ([`TRACKING_PAUSED`]).
     tracking_paused: bool,
+    /// The file allows only tracked changes: the window is read-only for the session
+    /// ([`TRACKED_ONLY`]).
+    tracked_only: bool,
     /// How many of them compared the body with the shared copy ([`LiveEditing::compared`]).
     compared: u64,
 }
@@ -392,9 +404,10 @@ impl<H: Hub> LiveEditing<H> {
         session.assign_pids(assign_seed_pids).map_err(LiveFail::Ids)?;
         // A tracked edit adds a revision, which is not shared yet, so every edit would be
         // refused: Track Changes is off while live instead, and the user is told once. A file
-        // that allows only tracked changes (Restrict Editing) keeps tracking, and its edits stay
-        // refused.
-        let tracking_paused = session.doc.settings.track_changes && session.doc.settings.protection.as_deref() != Some("trackedChanges");
+        // that allows only tracked changes (Restrict Editing) can't be edited untracked: it is
+        // read-only for the session, and the user is told once.
+        let tracked_only = session.doc.settings.protection.as_deref() == Some("trackedChanges");
+        let tracking_paused = session.doc.settings.track_changes && !tracked_only;
         let base = session.doc.clone();
         if tracking_paused {
             // Every save still writes the file's Track Changes ([`wordcraft_engine::io::save_bytes`]).
@@ -404,6 +417,9 @@ impl<H: Hub> LiveEditing<H> {
         let mut core = craft_live::LiveEditing::start(hub, room, seed_blocks(&session.doc).as_slice(), access).map_err(LiveFail::Seed)?;
         if tracking_paused && access == Access::Edit {
             core.push_notice(TRACKING_PAUSED.to_owned());
+        }
+        if tracked_only && access == Access::Edit {
+            core.push_notice(TRACKED_ONLY.to_owned());
         }
         let map = LiveMap::new(&session.doc, 0);
         session.set_observer(Some(Box::new(Observer(core.queue()))));
@@ -430,6 +446,7 @@ impl<H: Hub> LiveEditing<H> {
             checks: 0,
             pastes: Vec::new(),
             tracking_paused,
+            tracked_only,
             compared: 0,
         })
     }
@@ -661,7 +678,7 @@ impl<H: Hub> LiveEditing<H> {
 
     /// Whether the host may take edits now: live, connected, with an edit ticket.
     pub fn editable(&self) -> bool {
-        self.core.editable()
+        self.core.editable() && !self.tracked_only
     }
 
     /// Whether command `command_id` may run now: a command that changes nothing always may;
@@ -720,12 +737,7 @@ impl<H: Hub> LiveEditing<H> {
     /// The file to write from a checkpoint's `state` (the saver): [`document_from_state`] on
     /// `session`'s document, with Track Changes as the file had it, which live editing pauses.
     pub fn saved_document(&self, session: &Session, state: &[u8]) -> Result<Document, LiveError> {
-        let mut doc = document_from_state(&session.doc, state)?;
-        if self.tracking_paused {
-            doc.settings.track_changes = true;
-            doc.settings.track_changes_paused = false;
-        }
-        Ok(doc)
+        Ok(document_from_state(&session.doc, state)?.as_file().into_owned())
     }
 
     /// Checkpoint the shared document (the saver only): returns the state snapshotted. See
@@ -838,7 +850,13 @@ impl<H: Hub> LiveEditing<H> {
     }
 
     fn refusal_for(&self, id: &str) -> String {
-        if self.editable() { command_text(id).to_owned() } else { self.core.not_editable() }
+        if self.tracked_only {
+            TRACKED_ONLY.to_owned()
+        } else if self.editable() {
+            command_text(id).to_owned()
+        } else {
+            self.core.not_editable()
+        }
     }
 }
 
@@ -859,6 +877,7 @@ fn refusal_text(e: &MapError) -> &'static str {
             Refusal::OutsideBody("revisions") => "Tracked changes are off during live editing, so nothing was pasted.",
             Refusal::OutsideBody(_) => PASTE_REFUSED,
         },
+        MapError::NotShareable { command, reason: Refusal::InlineObject } if command.starts_with("edit.replace") => REPLACE_REFUSED,
         MapError::NotShareable { command, reason: Refusal::InlineObject } if command == "edit.cut" => {
             "Pictures and other objects can't be cut while others are editing."
         }

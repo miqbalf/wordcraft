@@ -112,8 +112,8 @@ use wordcraft_engine::{CmdError, Session};
 pub use map::{RECOVERED_STYLE, RECOVERED_STYLE_ID, assign_seed_pids, seed_blocks, seed_ids, write_pids};
 pub use session::{
     Access, ENDED_KIND, LIST_AND, LiveEditing, LiveFail, LiveNotice, LiveStatus, NOT_PASTED, NOTICE_KIND, PASTE_ITEM_CONTEXT, PASTE_REFUSED,
-    PASTED_AS_TEXT, PASTED_ITEMS, PASTED_WITHOUT_FORMATTING, PICTURE_SHRUNK, PasteNotice, Peer, SAVED_KIND, SERVICE_UID, SaveEvent, TRACKING_PAUSED,
-    Tap, Word, document_from_state, paste_notice,
+    PASTED_AS_TEXT, PASTED_ITEMS, PASTED_WITHOUT_FORMATTING, PICTURE_SHRUNK, PasteNotice, Peer, REPLACE_REFUSED, SAVED_KIND, SERVICE_UID, SaveEvent,
+    TRACKED_ONLY, TRACKING_PAUSED, Tap, Word, document_from_state, paste_notice,
 };
 pub use shareable::{SHAREABLE, is_shareable};
 pub use unmerged::{FULL_TEXT, UNMERGED_TEXT, UnmergedCopy};
