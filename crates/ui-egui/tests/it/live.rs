@@ -18,18 +18,18 @@ use wordcraft_ui_egui::live::{
 };
 use wordcraft_ui_egui::{Services, WordApp};
 
-fn file() -> Vec<u8> {
+pub(crate) fn file() -> Vec<u8> {
     wordcraft_engine::io::save_bytes("plan.docx", &Document::from_text("Hello world\nSecond")).unwrap()
 }
 
 /// Bob: a session joined to the room, with no window.
-struct Bob {
-    s: Session,
-    le: LiveEditing<MemHub>,
+pub(crate) struct Bob {
+    pub(crate) s: Session,
+    pub(crate) le: LiveEditing<MemHub>,
 }
 
 impl Bob {
-    fn join(relay: &MemRelay) -> Bob {
+    pub(crate) fn join(relay: &MemRelay) -> Bob {
         Bob::join_as(relay, "bob", "Bob")
     }
 
@@ -40,7 +40,7 @@ impl Bob {
         Bob { s, le }
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         self.s.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.text.clone()).collect::<Vec<_>>().join("\n")
     }
 }
@@ -56,7 +56,7 @@ fn alice_with(relay: &MemRelay, access: Access, may_edit: bool, services: Servic
 }
 
 /// [`alice_with`], with `set_up` run on the linked window before its first frame.
-fn alice_set_up(
+pub(crate) fn alice_set_up(
     relay: &MemRelay,
     access: Access,
     may_edit: bool,
@@ -80,7 +80,7 @@ fn alice_set_up(
 }
 
 /// Run Alice's frames and Bob's pump until the relay has nothing left to deliver.
-fn settle(relay: &MemRelay, h: &mut Harness<'static, WordApp>, bob: &mut Bob) {
+pub(crate) fn settle(relay: &MemRelay, h: &mut Harness<'static, WordApp>, bob: &mut Bob) {
     settle_all(relay, h, &mut [bob]);
 }
 
@@ -100,18 +100,18 @@ fn settle_all(relay: &MemRelay, h: &mut Harness<'static, WordApp>, others: &mut 
     }
 }
 
-fn alice_text(h: &mut Harness<'static, WordApp>) -> String {
+pub(crate) fn alice_text(h: &mut Harness<'static, WordApp>) -> String {
     h.state().session.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.text.clone()).collect::<Vec<_>>().join("\n")
 }
 
 /// Typing in Alice's window, as the keyboard delivers it.
-fn type_text(h: &mut Harness<'static, WordApp>, text: &str) {
+pub(crate) fn type_text(h: &mut Harness<'static, WordApp>, text: &str) {
     h.event(egui::Event::Text(text.into()));
     h.step();
     h.step();
 }
 
-fn has_label(h: &Harness<'static, WordApp>, label: &str) -> bool {
+pub(crate) fn has_label(h: &Harness<'static, WordApp>, label: &str) -> bool {
     h.query_all_by_label(label).next().is_some()
 }
 
@@ -204,13 +204,13 @@ fn non_shareable_command_is_disabled_while_live() {
 }
 
 /// The host's `live-state` reports, as they are made.
-fn recorded_reports() -> (Services, Rc<RefCell<Vec<LiveReport>>>) {
+pub(crate) fn recorded_reports() -> (Services, Rc<RefCell<Vec<LiveReport>>>) {
     let (services, reports, _) = recorded();
     (services, reports)
 }
 
 /// The host's `live-state` reports and its unsaved-changes flags (the leave guard), as made.
-fn recorded() -> (Services, Rc<RefCell<Vec<LiveReport>>>, Rc<RefCell<Vec<bool>>>) {
+pub(crate) fn recorded() -> (Services, Rc<RefCell<Vec<LiveReport>>>, Rc<RefCell<Vec<bool>>>) {
     let reports = Rc::new(RefCell::new(Vec::new()));
     let dirty = Rc::new(RefCell::new(Vec::new()));
     let (seen, guard) = (Rc::clone(&reports), Rc::clone(&dirty));
