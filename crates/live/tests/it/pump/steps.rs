@@ -909,6 +909,29 @@ fn a_table_has_the_same_id_everywhere() {
     assert_eq!(b.le.table_id_at(&b.s, at(&b)), Some(id), "it stays with the table");
 }
 
+/// Review M-10: between a command and the flush the document holds a table the shared copy
+/// does not have yet: no id rather than a wrong one; after the flush, the id.
+#[test]
+fn a_table_id_waits_for_the_flush() {
+    let room = Room::new(&["One", "Two"]);
+    let (mut a, mut saver) = (room.open("alice"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut saver]);
+    a.caret(1, 0);
+    assert!(a.run("insert.table", json!({"rows": 2, "cols": 2})));
+    settle(&room, &mut [&mut a, &mut saver]);
+    let first = a.s.doc.body.iter().position(|bl| bl.as_table().is_some()).unwrap();
+    let id = a.le.table_id_at(&a.s, first).unwrap();
+    // A second table straight into the session, not flushed.
+    a.caret(0, 0);
+    a.s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+    let at = a.s.doc.body.iter().position(|bl| bl.as_table().is_some()).unwrap();
+    assert_eq!(a.le.table_id_at(&a.s, at), None, "the counts disagree");
+    a.le.flush(&mut a.s);
+    settle(&room, &mut [&mut a, &mut saver]);
+    let later = a.s.doc.body.iter().rposition(|bl| bl.as_table().is_some()).unwrap();
+    assert_eq!(a.le.table_id_at(&a.s, later), Some(id), "after the flush the first table keeps its id");
+}
+
 /// W2 review, P-6: every exit of a step that waited gives exactly one event; a queued command
 /// refused at its turn (the link ended while it waited) gives one `Failed` and no notice.
 #[test]
