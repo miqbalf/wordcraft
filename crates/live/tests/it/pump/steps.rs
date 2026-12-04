@@ -1247,3 +1247,62 @@ fn a_queued_step_refused_at_its_turn_fails_without_a_notice() {
     assert_eq!(a.le.take_notices(), Vec::<String>::new(), "no notice of its own");
     held.release(token);
 }
+
+/// Review Q-1: with multipart on, an unknown outcome of a staged part counts as not sent (a
+/// part is never ordered without its commit): the replica is rebuilt, and after the release the
+/// room holds nothing of the step.
+#[test]
+fn an_unknown_staged_part_is_put_back_and_the_room_holds_nothing() {
+    let room = Room::new(&["One", "Two"], 1024);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    a.le.set_steps_multipart(true);
+    a.caret(0, 0);
+    let before = a.s.doc.clone();
+    // The request, then part 1, whose outcome is unknown.
+    room.steps.fail_call_as(2, SendError::Unknown(StepFailure::LinkLost));
+    assert!(!a.run("design.scaleFontSizes", json!({"percent": 10})));
+    let outcomes = a.le.take_step_outcomes();
+    assert!(matches!(outcomes.first(), Some(StepOutcome::Failed { why: StepFailure::LinkLost, .. })), "{outcomes:?}");
+    assert!(room.steps.discarded() >= 1, "the staged part was discarded at the release");
+    assert_eq!((room.steps.ops(), room.steps.updates().len(), room.steps.held()), (0, 0, false));
+    assert_unchanged(&a, &before, "the holder");
+    assert_eq!(a.le.drift(&a.s), None, "the rebuilt replica is the window");
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    assert_unchanged(&b, &before, "the other editor");
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after an unknown part");
+}
+
+/// Review Q-1: with multipart on, an unknown outcome of the commit keeps the step's ops and
+/// values (the room may have applied it) and the step is submitted, waiting for the room.
+#[test]
+fn an_unknown_commit_keeps_the_ops_and_waits_submitted() {
+    // The same step in a room of its own: how many parts it stages.
+    let parts = {
+        let room = Room::new(&["One", "Two"], 1024);
+        let mut a = room.open("alice");
+        settle(&room.relay, &mut [&mut a]);
+        a.le.set_steps_multipart(true);
+        a.caret(0, 0);
+        assert!(a.run("design.scaleFontSizes", json!({"percent": 10})));
+        room.steps.parts().0 as u32
+    };
+    assert!(parts > 1, "staged in parts");
+    let room = Room::new(&["One", "Two"], 1024);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    a.le.set_steps_multipart(true);
+    a.caret(0, 0);
+    let before = a.s.doc.clone();
+    room.steps.never_order();
+    // The request, every part, then the commit, whose outcome is unknown.
+    room.steps.fail_call_as(parts + 2, SendError::Unknown(StepFailure::LinkLost));
+    assert!(a.run("design.scaleFontSizes", json!({"percent": 10})), "it ran");
+    assert_eq!(a.le.holding().map(|o| o.phase), Some(OwnPhase::Submitted), "waiting for the room");
+    assert!(a.le.take_step_outcomes().is_empty(), "no failure, no reset");
+    assert_eq!(room.steps.ops(), 1, "the room applied the commit");
+    assert!(a.s.doc.changed_outside_body(&before).is_some(), "the holder keeps the change");
+    assert_eq!(a.le.drift(&a.s), None, "the replica keeps its ops");
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after an unknown commit");
+}
