@@ -60,12 +60,24 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"url": string} | {"bookmark": name} | {"heading": block (see link.targets)} | {"top": true}, "text"?: string (Place in This Document: a bookmark, a heading or the top of the document)"#,
         ),
         CommandSpec::new("link.targets", "Link", "Insert › Links", link_targets).pure(),
-        CommandSpec::new("insert.removeLink", "Remove Hyperlink", "Insert › Links", |s, _| super::format::apply(s, &|c| {
-            c.link = None;
-            if c.style.as_deref() == Some("Hyperlink") {
-                c.style = None;
-            }
-        })),
+        CommandSpec::new("insert.removeLink", "Remove Hyperlink", "Insert › Links", |s, _| {
+            // A link without the Hyperlink style got its look as direct formatting (see
+            // `link_look`): that look goes with the link.
+            let look = wordcraft_doc::styles::StyleSheet::builtin().get("Hyperlink").map(|st| st.chr.clone()).unwrap_or_default();
+            super::format::apply(s, &|c| {
+                let linked = c.link.take().is_some();
+                if c.style.as_deref() == Some("Hyperlink") {
+                    c.style = None;
+                } else if linked {
+                    if look.color.is_some() && c.color == look.color {
+                        c.color = None;
+                    }
+                    if look.underline.is_some() && c.underline == look.underline {
+                        c.underline = None;
+                    }
+                }
+            })
+        }),
         CommandSpec::new("insert.bookmark", "Bookmark", "Insert › Links", bookmark).params(r#"{"name": string}"#).key("Mod+Shift+F5"),
         CommandSpec::new("insert.deleteBookmark", "Delete Bookmark", "Insert › Links", delete_bookmark).params(r#"{"name": string}"#),
         CommandSpec::new("insert.header", "Header", "Insert › Header & Footer", |s, v| header_footer(s, v, true)).params(r#"{"text"?: string, "preset"?: "blank|blankThree|title"}"#),

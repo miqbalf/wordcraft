@@ -418,3 +418,26 @@ fn a_link_in_a_file_without_the_hyperlink_style_is_shared_with_its_look() {
         },
     );
 }
+
+/// A link that took the Hyperlink look as direct formatting (the file lacks the style) loses
+/// that look with the link: after Remove Hyperlink the text is plain on both editors.
+#[test]
+fn removing_a_link_without_the_hyperlink_style_leaves_plain_text() {
+    let mut file = fruit();
+    std::sync::Arc::make_mut(&mut file.styles).remove("Hyperlink");
+    let (mut a, mut b) = (Peer::join(&file, 1), Peer::join(&file, 2));
+    a.select(0, 6, 12);
+    let out = a.run("insert.link", json!({"url": "https://example.com"}));
+    exchange(&mut a, &mut b, out, Vec::new());
+    assert!(para(&b.s.doc, 0).props_of_char(7).color.is_some(), "the link has the look");
+    a.select(0, 6, 12);
+    let out = a.run("insert.removeLink", json!({}));
+    assert_eq!(a.refused, 0);
+    exchange(&mut a, &mut b, out, Vec::new());
+    assert_converged(&a, &b, "link removed");
+    for d in [&a.s.doc, &b.s.doc] {
+        let c = para(d, 0).props_of_char(7);
+        assert!(c.link.is_none() && c.color.is_none() && c.underline.is_none() && c.style.is_none(), "{c:?}");
+    }
+}
+
