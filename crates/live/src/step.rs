@@ -125,6 +125,30 @@ pub enum LockAnswer {
     Failed(StepFailure),
 }
 
+/// How a fenced call ([`StepLock::submit`], [`StepLock::stage_part`], [`StepLock::commit`])
+/// failed (review P-1). The driver reuses the step's clocks (it rebuilds its replica from the
+/// state before the step) only when no byte of it can be ordered: `NotSent` and `Refused`. An
+/// `Unknown` submit or commit keeps the step's ops in the replica and waits for the room to
+/// settle it (ordered, refused as taken back, or the lease runs out).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendError {
+    /// Nothing was handed to the transport (the link was down before the write, a local check).
+    NotSent(StepFailure),
+    /// The room answered: it did not take the op, and never will (fence, lease, size, staging).
+    Refused(StepFailure),
+    /// The op was handed to the transport, then the link failed: the room may have ordered it.
+    Unknown(StepFailure),
+}
+
+impl SendError {
+    /// The failure to report.
+    pub fn why(self) -> StepFailure {
+        match self {
+            SendError::NotSent(f) | SendError::Refused(f) | SendError::Unknown(f) => f,
+        }
+    }
+}
+
 /// One fenced op: the step's body updates and its `extras` update, which leave together or not
 /// at all (review G-1). With R1 both are one yrs update and R3 sends it as the step's op.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -154,15 +178,20 @@ pub trait StepLock {
     /// The room's next answer, if one came.
     fn poll(&mut self) -> Option<LockAnswer>;
     /// Send the step as one fenced op under grant `token`: its body and its `extras` together.
-    /// `Err` means the room did not take it, and nothing of it reaches anyone.
-    fn submit(&mut self, token: u64, op: &StepOp) -> Result<(), StepFailure>;
+    /// `NotSent` and `Refused` mean nothing of it reaches anyone; `Unknown` that it may have
+    /// ([`SendError`]): then [`StepLock::poll`] answers `Ordered` or `Failed` for it later, or
+    /// nothing (the driver gives the grant back after the lease).
+    fn submit(&mut self, token: u64, op: &StepOp) -> Result<(), SendError>;
     /// Stage part `n` (from 1) of `of` of a step larger than [`StepLock::max_bytes`] under grant
     /// `token` (review G-2, `StagePart{grant, n, of}`): the room keeps it and applies nothing until
     /// [`StepLock::commit`]; staged parts are discarded when the grant ends without one. Used
     /// only with `steps_multipart` on, until R2 has it.
-    fn stage_part(&mut self, token: u64, n: u32, of: u32, op: &StepOp) -> Result<(), StepFailure>;
-    /// Apply every staged part of grant `token` as one step (`Commit{grant}`).
-    fn commit(&mut self, token: u64) -> Result<(), StepFailure>;
+    /// A staged part is never ordered without its commit, so any failure here leaves nothing in
+    /// the room once the grant is given back.
+    fn stage_part(&mut self, token: u64, n: u32, of: u32, op: &StepOp) -> Result<(), SendError>;
+    /// Apply every staged part of grant `token` as one step (`Commit{grant}`); its failures as
+    /// [`StepLock::submit`]'s.
+    fn commit(&mut self, token: u64) -> Result<(), SendError>;
     /// Give the grant back (staged parts not committed are discarded).
     fn release(&mut self, token: u64);
     /// The largest step op the room takes (`Joined.step.max_bytes`).
@@ -198,7 +227,7 @@ struct Room {
     drain_polls: u32,
     /// Calls of request, submit, stage_part and commit so far, and the call that fails.
     calls: u32,
-    fail_call: Option<(u32, StepFailure)>,
+    fail_call: Option<(u32, SendError)>,
     /// The holder drops after this many parts (its link went).
     drop_after_parts: Option<usize>,
     /// The body updates of the ops the room ordered, in order.
@@ -211,7 +240,7 @@ struct Room {
 
 impl Room {
     /// Count a call; the failure set for it, if this is the one.
-    fn call(&mut self) -> Option<StepFailure> {
+    fn call(&mut self) -> Option<SendError> {
         self.calls += 1;
         match self.fail_call {
             Some((n, f)) if n == self.calls => Some(f),
@@ -306,11 +335,18 @@ impl MemStepRoom {
         self.room().drain_polls = polls;
     }
     /// The `n`th call from now of request, submit, stage_part or commit (counting every peer's)
-    /// fails with `why`; a failed submit, part or commit also ends the grant.
+    /// fails with `why`, a definitive refusal; a refused submit, part or commit also ends the
+    /// grant.
     pub fn fail_call(&self, n: u32, why: StepFailure) {
+        self.fail_call_as(n, SendError::Refused(why));
+    }
+    /// The same with each outcome of [`SendError`] (review P-1). `NotSent`: the room never sees
+    /// the call and keeps the grant. `Unknown`: the room takes the op (it orders it, as it would
+    /// any other, see [`MemStepRoom::refuse_after_submit`]) but the caller hears the failure.
+    pub fn fail_call_as(&self, n: u32, how: SendError) {
         let mut r = self.room();
         let at = r.calls + n;
-        r.fail_call = Some((at, why));
+        r.fail_call = Some((at, how));
     }
     /// The holder's link drops after `parts` staged parts: its grant ends and its next call
     /// fails with [`StepFailure::LinkLost`].
@@ -340,24 +376,29 @@ impl MemStepLock {
         }
     }
 
-    /// The room's check before a fenced call under `token`.
-    fn fenced(&self, r: &mut Room, token: u64) -> Result<(), StepFailure> {
+    /// The room's check before a fenced call under `token`: `Err` when the call fails before
+    /// the room takes anything; an `Unknown` fault to give back after the room took the call.
+    fn fenced(&self, r: &mut Room, token: u64) -> Result<Option<SendError>, SendError> {
         if r.holder != Some((self.peer, token)) {
-            return Err(if r.drop_after_parts.is_some() { StepFailure::LinkLost } else { StepFailure::LockLost });
+            return Err(SendError::Refused(if r.drop_after_parts.is_some() { StepFailure::LinkLost } else { StepFailure::LockLost }));
         }
-        if let Some(f) = r.call() {
-            r.end_grant();
-            return Err(f);
+        match r.call() {
+            Some(e @ SendError::Refused(_)) => {
+                r.end_grant();
+                Err(e)
+            }
+            Some(e @ SendError::NotSent(_)) => Err(e),
+            Some(e @ SendError::Unknown(_)) => Ok(Some(e)),
+            None => Ok(None),
         }
-        Ok(())
     }
 }
 
 impl StepLock for MemStepLock {
     fn request(&mut self, _kind: &'static str, _slow: bool) {
         let mut r = self.room.room();
-        if let Some(f) = r.call() {
-            self.answers.push_back(LockAnswer::Failed(f));
+        if let Some(e) = r.call() {
+            self.answers.push_back(LockAnswer::Failed(e.why()));
             return;
         }
         if let Some((holder, _)) = r.holder {
@@ -387,11 +428,11 @@ impl StepLock for MemStepLock {
             None
         }
     }
-    fn submit(&mut self, token: u64, op: &StepOp) -> Result<(), StepFailure> {
+    fn submit(&mut self, token: u64, op: &StepOp) -> Result<(), SendError> {
         let mut r = self.room.room();
-        self.fenced(&mut r, token)?;
+        let fault = self.fenced(&mut r, token)?;
         if op.len() > r.max_bytes {
-            return Err(StepFailure::TooLarge);
+            return Err(SendError::Refused(StepFailure::TooLarge));
         }
         r.sizes.push(op.len());
         r.ops += 1;
@@ -402,14 +443,14 @@ impl StepLock for MemStepLock {
         if let Some(a) = self.after_submit(&r, token) {
             self.answers.push_back(a);
         }
-        Ok(())
+        fault.map_or(Ok(()), Err)
     }
-    fn stage_part(&mut self, token: u64, n: u32, of: u32, op: &StepOp) -> Result<(), StepFailure> {
+    fn stage_part(&mut self, token: u64, n: u32, of: u32, op: &StepOp) -> Result<(), SendError> {
         let mut r = self.room.room();
-        self.fenced(&mut r, token)?;
+        let fault = self.fenced(&mut r, token)?;
         if op.len() > r.max_bytes || n as usize != r.staged.len() + 1 || n > of {
             r.end_grant();
-            return Err(StepFailure::TooLarge);
+            return Err(SendError::Refused(StepFailure::TooLarge));
         }
         r.sizes.push(op.len());
         let seen = r.log.len();
@@ -418,11 +459,11 @@ impl StepLock for MemStepLock {
         if r.drop_after_parts == Some(r.staged.len()) {
             r.end_grant();
         }
-        Ok(())
+        fault.map_or(Ok(()), Err)
     }
-    fn commit(&mut self, token: u64) -> Result<(), StepFailure> {
+    fn commit(&mut self, token: u64) -> Result<(), SendError> {
         let mut r = self.room.room();
-        self.fenced(&mut r, token)?;
+        let fault = self.fenced(&mut r, token)?;
         let staged = std::mem::take(&mut r.staged);
         for op in staged {
             r.bodies.extend(op.body);
@@ -434,7 +475,7 @@ impl StepLock for MemStepLock {
         if let Some(a) = self.after_submit(&r, token) {
             self.answers.push_back(a);
         }
-        Ok(())
+        fault.map_or(Ok(()), Err)
     }
     fn release(&mut self, token: u64) {
         let mut r = self.room.room();

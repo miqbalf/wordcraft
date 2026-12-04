@@ -20,6 +20,8 @@ pub const STEP_NO_SERVICE: &str = "This feature needs the document service, whic
 /// [`crate::session::BLOB_STUCK_MS`]; the file is not saved meanwhile (review M-11).
 pub const STEP_BLOB_STUCK: &str =
     "Part of a change is still waiting for a picture or file from another editor. The file is not saved until it arrives.";
+/// A step the room did not take was put back, and Undo history went with it (review P-2).
+pub const STEP_UNDO_RESET: &str = "That change could not be made, and the Undo history was cleared. Try the change again.";
 pub const STEP_UNDO_CONFLICT: &str = "This Undo would change {what}, which someone else has changed since. It wasn't undone.";
 
 /// Why the room takes no steps now: the `reason` expected next to `steps_available()`
@@ -161,7 +163,7 @@ pub fn what_key(kind: &str) -> &'static str {
 /// The key of the one "not run yet" result (review X-5): a command [`crate::LiveEditing::run`]
 /// accepted as a step that runs on a later pump (asked for the lock, waiting for another
 /// editor's step, or for the room to drain), or one the window kept to run later (lane W2's
-/// queue). Its result comes later ([`crate::LiveEditing::take_step_results`]).
+/// queue). Its result comes later ([`crate::LiveEditing::take_step_outcomes`]).
 pub const PENDING: &str = "queued";
 
 /// The `step` value of a step command that [`crate::LiveEditing::run`] accepted and that waits

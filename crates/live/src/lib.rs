@@ -129,7 +129,8 @@ pub use session::{
 };
 pub use shareable::{SHAREABLE, is_shareable};
 pub use step::{
-    ExtrasReplica, LockAnswer, MemExtras, MemStepRoom, StepEdit, StepHistory, StepLock, StepOp, StepRecord, check_step, document_with_extras,
+    ExtrasReplica, LockAnswer, MemExtras, MemStepRoom, SendError, StepEdit, StepHistory, StepLock, StepOp, StepRecord, check_step,
+    document_with_extras,
 };
 pub use unmerged::{FULL_TEXT, UNMERGED_TEXT, UnmergedCopy};
 
