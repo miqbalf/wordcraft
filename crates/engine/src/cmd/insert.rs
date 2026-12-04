@@ -20,6 +20,7 @@ pub use items::{
     DropCapState, default_date_picture, drop_cap_state, format_date, format_date_at, format_date_in, format_date_parts, format_date_parts_in,
 };
 use items::{cover_page, date_time, drop_cap, drop_cap_off, field, page_number, symbol};
+pub(crate) use links::link_look;
 use links::{bookmark, delete_bookmark, link, link_targets};
 pub use links::{bookmark_name_ok, bookmark_range, bookmark_span};
 pub use objects::{base64_decode, base64_encode};
@@ -132,7 +133,8 @@ pub fn specs() -> Vec<CommandSpec> {
             .when(drop_cap_off),
         CommandSpec::new("insert.horizontalLine", "Horizontal Line", "Home › Paragraph › Borders", |s, _| {
             super::para::fmt(s, &|p| {
-                p.borders = Some(wordcraft_doc::props::Borders { bottom: Some(wordcraft_doc::props::Border::single(1.5)), ..Default::default() })
+                // The bottom border only: the paragraph's other borders stay.
+                p.borders.get_or_insert_default().bottom = Some(wordcraft_doc::props::Border::single(1.5));
             })
         }),
         CommandSpec::new("insert.textFromFile", "Text from File", "Insert › Text › Object", |s, v| {

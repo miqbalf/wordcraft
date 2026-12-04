@@ -121,9 +121,10 @@ pub fn autocorrect_word(s: &mut Session, on_enter: bool) -> Result<(), CmdError>
         let url = word.trim_end_matches(|c: char| ".,;:!?)]\"'”’".contains(c));
         let href = if lower.starts_with("www.") { format!("http://{url}") } else { url.to_string() };
         let url_end = start + url.len();
+        let look = crate::cmd::insert::link_look(s);
         s.doc.format_range(&at(start), &at(url_end), &|c| {
             c.link = Some(href.clone());
-            c.style = Some("Hyperlink".into());
+            look(c);
         })?;
         // Typing after the link isn't part of it (but keeps the text's other formatting, or
         // the formatting outside a `*bold*` or `_italic_` span).

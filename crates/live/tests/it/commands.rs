@@ -395,3 +395,26 @@ fn two_editors_sorting_the_same_range_converge() {
     want.sort();
     assert_eq!(got, want, "every paragraph once");
 }
+
+/// While live, a file without the Hyperlink style can't take it (styles aren't shared): the link
+/// gets that style's colour and underline as direct formatting, and is shared, not refused.
+#[test]
+fn a_link_in_a_file_without_the_hyperlink_style_is_shared_with_its_look() {
+    let mut file = fruit();
+    std::sync::Arc::make_mut(&mut file.styles).remove("Hyperlink");
+    let look = wordcraft_doc::styles::StyleSheet::builtin().get("Hyperlink").unwrap().chr.clone();
+    shared_and_converges(
+        &file,
+        |p| p.select(0, 6, 12),
+        "insert.link",
+        json!({"url": "https://example.com"}),
+        |d| {
+            let c = para(d, 0).props_of_char(7).clone();
+            c.link.as_deref() == Some("https://example.com")
+                && c.style.is_none()
+                && c.color == look.color
+                && c.underline == look.underline
+                && d.styles.get("Hyperlink").is_none()
+        },
+    );
+}

@@ -177,16 +177,34 @@ pub(super) fn sort(s: &mut Session, v: &Value) -> CmdResult {
     if slice.iter().any(|b| !matches!(**b, Block::Para(_))) {
         return Err(CmdError::Failed("sorting tables isn't supported here; use Table › Sort".into()));
     }
+    // A section break stays where it was (on the paragraph that ends its section), whichever
+    // paragraph sorts into that place.
+    let sections: Vec<_> = slice
+        .iter_mut()
+        .map(|b| {
+            if !b.as_para().is_some_and(|p| p.section.is_some()) {
+                return None;
+            }
+            let Block::Para(p) = Arc::make_mut(b) else { return None };
+            p.touch();
+            p.section.take()
+        })
+        .collect();
     let mut keyed: Vec<_> =
         slice.iter().map(|b| (natural_key(&b.as_para().map(|p| p.plain_text()).unwrap_or_default(), lang.as_deref()), b.clone())).collect();
     keyed.sort_by(|(x, _), (y, _)| {
         let o = natural_cmp(x, y);
         if desc { o.reverse() } else { o }
     });
-    for (dst, (_, blk)) in slice.iter_mut().zip(keyed) {
+    for ((dst, (_, blk)), section) in slice.iter_mut().zip(keyed).zip(sections) {
         *dst = blk;
+        if let Some(section) = section
+            && let Block::Para(p) = Arc::make_mut(dst)
+        {
+            p.section = Some(section);
+            p.touch();
+        }
     }
-    // Keep a section break on the last paragraph of the range where it was.
     s.sel = crate::Selection { anchor: Pos { off: 0, ..a }, focus: b };
     sel_result(s)
 }

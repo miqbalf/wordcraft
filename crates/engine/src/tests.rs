@@ -14552,3 +14552,46 @@ fn ignore_issue_keeps_the_same_rule_at_another_offset_in_the_paragraph() {
         issues.as_array().unwrap().iter().filter(|i| i["source"] == "remote").map(|i| i["text"].as_str().unwrap().to_string()).collect();
     assert_eq!(left, vec!["cat"], "the same rule at another offset stays visible");
 }
+
+/// Horizontal Line sets the bottom border only: the paragraph's other borders stay.
+#[test]
+fn horizontal_line_keeps_the_other_borders() {
+    use wordcraft_doc::props::{Border, Borders};
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Boxed"));
+    let side = Border::single(0.5);
+    if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut s.doc.body[0]) {
+        p.props.borders = Some(Borders { top: Some(side.clone()), left: Some(side.clone()), ..Default::default() });
+    }
+    run(&mut s, "insert.horizontalLine", json!({}));
+    let b = s.doc.body[0].as_para().unwrap().props.borders.clone().unwrap();
+    assert_eq!((b.top, b.left), (Some(side.clone()), Some(side)));
+    assert_eq!(b.bottom, Some(Border::single(1.5)));
+}
+
+/// Sort keeps a section break where it was, on the paragraph that ends the section.
+#[test]
+fn paragraph_sort_keeps_the_section_break_in_place() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("zebra\napple\nmango\nend"));
+    if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut s.doc.body[1]) {
+        p.section = Some(Box::default());
+    }
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "para.sort", json!({}));
+    assert_eq!(text(&s), "apple\nend\nmango\nzebra");
+    let sections: Vec<bool> = s.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.section.is_some()).collect();
+    assert_eq!(sections, [false, true, false, false]);
+}
+
+/// A link takes the Hyperlink style, brought in from the built-in styles when the file lacks it.
+#[test]
+fn a_link_brings_in_the_hyperlink_style_when_the_file_lacks_it() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Read the docs"));
+    std::sync::Arc::make_mut(&mut s.doc.styles).remove("Hyperlink");
+    run(&mut s, "select.text", json!({"text": "docs"}));
+    run(&mut s, "insert.link", json!({"url": "https://example.com"}));
+    let st = s.doc.styles.get("Hyperlink").expect("brought in");
+    assert!(st.kind == wordcraft_doc::styles::StyleKind::Character);
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.props_of_char(9).style.as_deref(), Some("Hyperlink"));
+    assert_eq!(p.props_of_char(9).link.as_deref(), Some("https://example.com"));
+}

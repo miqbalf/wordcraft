@@ -39,6 +39,33 @@ fn place_target(s: &mut Session, v: &Value) -> Result<Option<(String, String)>, 
     Ok(None)
 }
 
+/// How a new link looks: the `Hyperlink` character style, brought in from the built-in styles
+/// when the document lacks it. Where it can't be (while live, styles aren't shared), or where
+/// the document has a paragraph style by that name, the link gets the built-in style's colour
+/// and underline as direct formatting instead.
+pub(crate) fn link_look(s: &mut Session) -> impl Fn(&mut CharProps) + use<> {
+    const ID: &str = "Hyperlink";
+    let builtin = || wordcraft_doc::styles::StyleSheet::builtin().get(ID).cloned();
+    let direct = match s.doc.styles.get(ID) {
+        Some(st) if st.kind == wordcraft_doc::styles::StyleKind::Character => None,
+        Some(_) => builtin().map(|st| st.chr),
+        None if s.editing_live() => builtin().map(|st| st.chr),
+        None => {
+            if let Some(st) = builtin() {
+                std::sync::Arc::make_mut(&mut s.doc.styles).upsert(st);
+            }
+            None
+        }
+    };
+    move |c: &mut CharProps| match &direct {
+        None => c.style = Some(ID.into()),
+        Some(look) => {
+            c.color = look.color.clone();
+            c.underline = look.underline.clone();
+        }
+    }
+}
+
 pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
     let (url, label) = match p::str(v, "url") {
         Some(url) => (url.to_string(), url.to_string()),
@@ -53,12 +80,12 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
     if url.is_empty() || url.len() > 4096 {
         return Err(CmdError::Params("`url` must be non-empty and at most 4096 UTF-8 bytes".into()));
     }
-    let style = Some("Hyperlink".to_string());
+    let look = link_look(s);
     if s.sel.is_collapsed() {
         let text = p::str(v, "text").unwrap_or(&label).to_string();
         let mut props = s.typing_props();
         props.link = Some(url.clone());
-        props.style = style;
+        look(&mut props);
         let at = s.sel.focus.clone();
         let end = s.doc.insert_text(&at, &text, &props)?;
         s.sel = Selection::caret(end);
@@ -70,7 +97,7 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
         let start = Pos { off: end.off.saturating_sub(text.len()), ..end.clone() };
         s.doc.format_range(&start, &end, &|c| {
             c.link = Some(url.clone());
-            c.style = style.clone();
+            look(c);
         })?;
         s.sel = Selection::caret(end);
         s.pending = Some(CharProps::default());
@@ -78,7 +105,7 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
         let (a, b) = s.sel.ordered();
         s.doc.format_range(&a, &b, &|c| {
             c.link = Some(url.clone());
-            c.style = style.clone();
+            look(c);
         })?;
     }
     sel_result(s)
