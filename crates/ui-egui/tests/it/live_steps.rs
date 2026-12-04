@@ -506,3 +506,101 @@ fn a_click_after_a_kept_multi_paragraph_paste_is_left_out() {
     h.step();
     assert!(h.query_by_role_and_label(Role::Status, LEFT_OUT).is_some(), "and the person is told");
 }
+
+/// A kept step command that finds the lock busy stops the replay: the typing kept after it waits
+/// until it ran, so "set the font, then type" stays in that order, and the step command gets its
+/// follow-up once it ran (J-1).
+#[test]
+fn a_kept_step_that_waits_for_the_lock_keeps_what_came_after_it() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, 0);
+    steps.busy("format.font");
+    steps.pause(0.0, bobs_step(21, "layout", 10_000));
+    h.step();
+    assert!(is_queued(&h.state_mut().run("format.font", json!({"name": "Georgia"})).unwrap()));
+    type_text(&mut h, "X");
+    steps.land(100.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(!h.state().live_paused(), "Bob's step is over");
+    assert!(!first_para(&mut h).starts_with('X'), "the typing waits for the step before it");
+    assert!(h.state().live_queued() >= 1, "kept");
+    assert!(!h.state().ui.recent_fonts.iter().any(|f| f == "Georgia"), "the step has not run");
+    // Typed now, it waits behind them too.
+    type_text(&mut h, "Y");
+    steps.run_waiting(300.0, Ok(json!({})));
+    settle(&relay, &mut h, &mut bob);
+    assert!(first_para(&mut h).starts_with("XY"), "then the typing, in order: {}", first_para(&mut h));
+    assert_eq!(h.state().live_queued(), 0);
+    assert!(h.state().ui.recent_fonts.iter().any(|f| f == "Georgia"), "and the step got its follow-up");
+    assert_eq!(bob.text(), alice_text(&mut h));
+}
+
+/// The same without a pause: a step command typed while the lock is busy keeps the typing after
+/// it until it ran.
+#[test]
+fn typing_after_a_waiting_step_command_lands_after_it() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, 0);
+    steps.busy("format.font");
+    let r = h.state_mut().run("format.font", json!({"name": "Georgia"})).unwrap();
+    assert_eq!(r["step"], "waiting");
+    type_text(&mut h, "X");
+    settle(&relay, &mut h, &mut bob);
+    assert!(!first_para(&mut h).starts_with('X'), "kept behind the waiting step");
+    steps.run_waiting(200.0, Ok(json!({})));
+    settle(&relay, &mut h, &mut bob);
+    assert!(first_para(&mut h).starts_with('X'));
+    assert!(h.state().ui.recent_fonts.iter().any(|f| f == "Georgia"));
+}
+
+/// Enter inside a table cell splits its paragraph: a click kept after it, past the split, lands
+/// in the new paragraph of the cell (J-3).
+#[test]
+fn a_click_after_a_kept_enter_in_a_cell_lands_in_the_new_paragraph() {
+    let (bytes, t) = table_file();
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_in(Services::default(), &bytes);
+    settle(&relay, &mut h, &mut bob);
+    h.state_mut().session.sel = Selection::caret(in_cell(t, "ce".len()));
+    steps.pause(0.0, bobs_step(22, "layout", 10_000));
+    h.step();
+    h.state_mut().run("text.newParagraph", json!({})).unwrap();
+    h.state_mut().run("caret.set", json!({"pos": in_cell(t, "cell".len())})).unwrap();
+    type_text(&mut h, "Z");
+    steps.land(200.0);
+    settle(&relay, &mut h, &mut bob);
+    let block = |h: &Harness<'static, WordApp>, b: u32| {
+        let pos = Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![t as u32, 1, 1, b]), 0);
+        h.state().session.doc.para_at(&pos).map(|p| p.text.to_string())
+    };
+    // AutoCorrect may capitalise the start of the first paragraph on Enter.
+    assert_eq!(block(&h, 0).map(|t| t.to_lowercase()).as_deref(), Some("ce"));
+    assert_eq!(block(&h, 1).as_deref(), Some("llZ"), "the click past the split, in the new paragraph");
+    assert!(h.query_by_role_and_label(Role::Status, LEFT_OUT).is_none(), "nothing left out");
+}
+
+/// An edit at its own positions (the improved text put over a range) moves a click kept after
+/// it in that paragraph, measured at its range, not at the selection (J-3).
+#[test]
+fn a_click_after_a_kept_edit_at_its_own_range_is_measured_there() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 1, 0);
+    steps.pause(0.0, bobs_step(23, "layout", 10_000));
+    h.step();
+    let r = h
+        .state_mut()
+        .run(
+            "review.improveApply",
+            json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, "Hello".len()), "original": "Hello", "proposal": "Goodbye"}),
+        )
+        .unwrap();
+    assert!(is_queued(&r));
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(0, "Hello wor".len())})).unwrap();
+    type_text(&mut h, "Z");
+    steps.land(200.0);
+    settle(&relay, &mut h, &mut bob);
+    assert_eq!(first_para(&mut h), "Goodbye worZld");
+    assert_eq!(bob.text(), alice_text(&mut h));
+}
