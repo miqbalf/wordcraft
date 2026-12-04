@@ -92,12 +92,16 @@ mod check;
 #[cfg(feature = "native-hub")]
 pub mod desktop;
 mod diff;
+pub mod extras;
+pub mod failure;
+pub mod gate;
 mod local;
 pub mod map;
 mod ops;
 mod remote;
 pub mod session;
 mod shareable;
+pub mod step;
 mod unmerged;
 /// An in-memory relay for host tests (craft-live's); feature `test-util`, never in a release build.
 #[cfg(feature = "test-util")]
@@ -109,13 +113,25 @@ use craft_collab::{BlockChange, LiveDoc, LiveError};
 use wordcraft_doc::Document;
 use wordcraft_engine::{CmdError, Session};
 
+pub use failure::{STEP_WAITING, StepFailure, StepsOff, is_pending, pending_outcome};
+pub use gate::{Class, class_of, kind_of};
 pub use map::{RECOVERED_STYLE, RECOVERED_STYLE_ID, assign_seed_pids, seed_blocks, seed_ids, write_pids};
+#[cfg(feature = "test-util")]
+pub use session::CheckpointDocError;
 pub use session::{
     Access, ENDED_KIND, LIST_AND, LiveEditing, LiveFail, LiveNotice, LiveStatus, NOT_PASTED, NOTICE_KIND, PASTE_ITEM_CONTEXT, PASTE_REFUSED,
-    PASTED_AS_TEXT, PASTED_ITEMS, PASTED_WITHOUT_FORMATTING, PICTURE_SHRUNK, PasteNotice, Peer, REPLACE_REFUSED, SAVED_KIND, SERVICE_UID, SaveEvent,
-    TRACKED_ONLY, TRACKING_PAUSED, Tap, Word, document_from_state, paste_notice,
+    PASTED_AS_TEXT, PASTED_ITEMS, PASTED_WITHOUT_FORMATTING, PICTURE_SHRUNK, PasteNotice, Peer, REPLACE_REFUSED, SAVED_KIND, SERVICE_UID, STEP_FAILED,
+    SaveEvent, TRACKED_ONLY, TRACKING_PAUSED, Tap, Word, document_from_state, paste_notice,
+};
+pub use session::{
+    BLOB_STUCK_MS, BlobNotice, OwnPhase, OwnStep, STEP_GIVE_UP_MS, STEP_LEASE_MS, STEP_ORDER_SLACK_MS, STEP_QUEUE, STEP_SLOW_LEASE_MS, StepOutcome,
+    StepRan,
 };
 pub use shareable::{SHAREABLE, is_shareable};
+pub use step::{
+    ExtrasReplica, LockAnswer, MemExtras, MemStepRoom, SendError, StepEdit, StepHistory, StepLock, StepOp, StepRecord, check_step,
+    document_with_extras,
+};
 pub use unmerged::{FULL_TEXT, UNMERGED_TEXT, UnmergedCopy};
 
 /// How many removals and moves a peer remembers for recovering and forwarding text.
@@ -145,6 +161,10 @@ pub enum MapError {
     /// The command changed something live editing does not share. Put `before` back.
     #[error("{command} is not available while editing live: {reason:?}")]
     NotShareable { command: String, reason: Refusal },
+    /// A step's change outside the body could not be carried exactly by `extras` values
+    /// ([`step::check_step`]). Nothing was sent: put `before` back.
+    #[error("{command} could not be shared as a step: {why}")]
+    Step { command: String, why: extras::ExtrasError },
 }
 
 impl MapError {
@@ -152,7 +172,7 @@ impl MapError {
     /// edit's `before`.
     pub fn refused(&self) -> Option<&str> {
         match self {
-            MapError::NoSpace { command } | MapError::NotShareable { command, .. } => Some(command),
+            MapError::NoSpace { command } | MapError::NotShareable { command, .. } | MapError::Step { command, .. } => Some(command),
             MapError::Live(_) => None,
         }
     }
@@ -269,7 +289,23 @@ pub struct LiveMap {
     file_media: std::collections::HashSet<String>,
 }
 
+/// A table's stable id: the id of its opaque block in the shared document, the same on every
+/// replica and for the table's whole life (its cells change, its id does not).
+pub type TableId = u64;
+
 impl LiveMap {
+    /// The stable id of body block `block` of `doc` (the session's document this map follows),
+    /// when that block is a table. `None` when `doc` and the map disagree on how many tables
+    /// there are (a command ran and was not flushed yet): call it after a flush (review M-10).
+    pub fn table_id_at(&self, doc: &Document, block: usize) -> Option<TableId> {
+        doc.body.get(block)?.as_table()?;
+        if doc.body.iter().filter(|b| b.as_table().is_some()).count() != self.tables.len() {
+            return None;
+        }
+        let n = doc.body[..block].iter().filter(|b| b.as_table().is_some()).count();
+        self.tables.get(n).copied()
+    }
+
     /// The map for `doc`, the session's document right after seeding (its ids written), as
     /// client `space` (0 until the relay grants one; see [`LiveMap::grant`]).
     pub fn new(doc: &Document, space: u32) -> LiveMap {

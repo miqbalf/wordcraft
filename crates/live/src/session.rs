@@ -42,8 +42,8 @@
 //! Recovered and forwarded text (see the crate documentation) is made outside the replica's
 //! undo history, so the user's Undo never takes it back.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 
 use craft_collab::{BlockChange, Hub, Live, LiveDoc, LiveError};
 pub use craft_live::{Access, CURSOR_INTERVAL_MS, CURSOR_KIND, ENDED_KIND, LiveStatus, NOTICE_KIND, SAVED_KIND, SERVICE_UID, SaveEvent, Tap};
@@ -52,7 +52,342 @@ use serde_json::{Value, json};
 use wordcraft_doc::Document;
 use wordcraft_engine::{CmdError, EditObserver, Registry, Session};
 
+use crate::extras::{self, BlobStore, INLINE_MAX, NoBlobs, Opts, Write};
+pub use crate::failure::STEP_FAILED;
+use crate::failure::{StepFailure, StepsOff, pending_outcome};
+use crate::gate::{Class, class_of, kind_of, may_upload};
+use crate::step::{
+    ExtrasReplica, LockAnswer, MemExtras, SendError, StepHistory, StepLock, StepOp, StepRecord, apply_extras, extras_len, fit_values, read_all,
+    split_op, write_step,
+};
 use crate::{LiveMap, LocalEdit, MapError, Refusal, assign_seed_pids, is_shareable, seed_blocks, share_pids};
+
+/// How long a step waits for the lock before it gives up, in milliseconds on the link's clock
+/// (design 2.7, `GIVE_UP_MS`; review G-6).
+pub const STEP_GIVE_UP_MS: f64 = 10_000.0;
+
+/// The relay's lease for a step's grant (design 2.5), and the long one (`STEP_SLOW`, uploads).
+pub const STEP_LEASE_MS: f64 = 10_000.0;
+pub const STEP_SLOW_LEASE_MS: f64 = 30_000.0;
+
+/// After its lease, how long a sent step waits for the room to order it before the driver gives
+/// its grant back (review M-4).
+pub const STEP_ORDER_SLACK_MS: f64 = 2_000.0;
+
+/// How many step commands wait behind the one that runs (review M-2); one more is
+/// [`StepFailure::Retry`].
+///
+/// A safety net only (ruling P-4): from the R3 merge the window holds step commands itself
+/// while [`LiveEditing::holding`] is `Some`, in any phase, so its anchors apply. A command
+/// queued here keeps the params of its `run`: positions in them are not rebased over steps the
+/// room orders before its grant.
+pub const STEP_QUEUE: usize = 16;
+
+/// How long a value may wait for its blob before the host is told it is stuck (review M-11).
+pub const BLOB_STUCK_MS: f64 = 60_000.0;
+
+/// The step side of a link: the `extras` replica, the blob store, the lock and the step history
+/// (see [`crate::step`] for which lane each stands in for).
+pub(crate) struct StepSide {
+    extras: Box<dyn ExtrasReplica + Send>,
+    blobs: Arc<dyn BlobStore + Send + Sync>,
+    lock: Option<Box<dyn StepLock + Send>>,
+    history: Arc<Mutex<HistState>>,
+    /// The step whose command is being shared now.
+    run: Option<StepRun>,
+    /// craft-live rebuilt the session from the replica since this was cleared: an Undo or Redo
+    /// it took went through.
+    resynced: bool,
+    /// Whether a step over the room's cap goes in staged parts (review G-2). Off until R2 has
+    /// `StagePart`/`Commit`; such a step is [`StepFailure::TooLarge`] meanwhile.
+    multipart: bool,
+    /// `extras` keys whose blob the store has not given back yet: tried again every pump, and no
+    /// checkpoint is taken while one is left (review G-3).
+    unresolved: BTreeSet<String>,
+}
+
+/// The step history, shared with the engine's undo hook.
+#[derive(Default)]
+struct HistState {
+    hist: StepHistory,
+    /// The driver runs a step's Undo or Redo: the hook lets it through.
+    driving: bool,
+    /// The `extras` writes of that Undo, for its record's way back.
+    writes: Vec<Write>,
+    /// Whether the last edit in flight went through.
+    settled: Option<bool>,
+}
+
+/// A step command that ran at a pump after its [`LiveEditing::run`], which answered
+/// [`crate::failure::pending_outcome`] (review W2: the window resumes its queue with it).
+#[derive(Debug)]
+pub struct StepRan {
+    /// The command id.
+    pub command: String,
+    /// Its parameters, as given to [`LiveEditing::run`].
+    pub params: Value,
+    /// What the command returned.
+    pub result: Result<Value, CmdError>,
+}
+
+/// How a step command that [`LiveEditing::run`] answered with
+/// [`crate::failure::pending_outcome`] ended. Each such command gives exactly one of `Ran` or
+/// `Failed`, in the order the commands were run; a `TakenBack` can follow its `Ran`.
+#[derive(Debug)]
+pub enum StepOutcome {
+    /// It ran ([`StepRan`]).
+    Ran(StepRan),
+    /// It did not run, or what it sent was not taken: nothing of it is anywhere.
+    Failed { command: String, params: Value, why: StepFailure },
+    /// It ran (its `Ran` came first), then the room refused its op after all (review M-6: a
+    /// lease or fence lost before the order came). This window keeps the change until R3's
+    /// take-back returns the replica to the room's state; the window says the change was undone.
+    TakenBack { command: String, params: Value, why: StepFailure },
+    /// A step the room did not take put the replica back, and with it Undo history was dropped
+    /// (review P-2): show the user `text_key` ([`crate::failure::STEP_UNDO_RESET`]). It follows
+    /// that command's `Failed`.
+    UndoReset { text_key: &'static str },
+}
+
+/// The host's view of values waiting for their blob (review M-11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlobNotice {
+    /// Values name blobs the store has not given back yet; tried again every pump, and the
+    /// saver takes no checkpoint meanwhile.
+    Waiting { keys: Vec<String> },
+    /// Still waiting after [`BLOB_STUCK_MS`]: show the user [`crate::failure::STEP_BLOB_STUCK`]
+    /// (a translation key); it is logged as an error too.
+    Stuck { keys: Vec<String>, text_key: &'static str },
+    /// Every blob came.
+    Resolved,
+}
+
+/// This editor's own step while it is open ([`LiveEditing::holding`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnStep {
+    /// The command id.
+    pub command: String,
+    /// Its step kind ([`crate::kind_of`]).
+    pub kind: &'static str,
+    /// Whether it asked for the long lease.
+    pub slow: bool,
+    pub phase: OwnPhase,
+}
+
+/// Where this editor's own step is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnPhase {
+    /// Asked for the lock, no answer yet.
+    Asked,
+    /// Waiting for `holder`'s step to finish (the window's "Waiting for {name}'s change").
+    Waiting { holder: String },
+    /// Granted; the room drains, then the command runs.
+    Granted,
+    /// Ran and sent; the room orders it, then the grant goes back.
+    Submitted,
+}
+
+/// What [`StepSide::send`] made of a step that may be in the room.
+enum Sent {
+    /// The room took it.
+    Taken(StepRecord),
+    /// It was handed to the transport, then the link failed with this: the room may have it.
+    Unknown(StepRecord, StepFailure),
+}
+
+impl Sent {
+    fn record(self) -> StepRecord {
+        match self {
+            Sent::Taken(r) | Sent::Unknown(r, _) => r,
+        }
+    }
+}
+
+/// One step whose command runs now: its grant and kind, and what came of sending it.
+struct StepRun {
+    token: u64,
+    kind: &'static str,
+    /// The room took its op (or committed its parts).
+    sent: bool,
+    failure: Option<StepFailure>,
+    /// The replica was rebuilt from its state before the step: its undo history is gone.
+    reset: bool,
+}
+
+/// A step the driver runs, from the request to the grant going back: a state machine over
+/// several pumps (review G-5), advanced by [`LiveEditing::run`] and every pump.
+struct Driving {
+    id: String,
+    params: Value,
+    class: Class,
+    kind: &'static str,
+    slow: bool,
+    /// When its phase started, on the link's clock (ms): asked, granted, submitted.
+    since: f64,
+    phase: Phase,
+    /// The editor whose step it waits for, after a busy answer.
+    holder: Option<String>,
+    /// Its `run` is still on the stack: its result goes back from there, not as an event.
+    sync: bool,
+}
+
+impl Driving {
+    /// The lease the relay gives it.
+    fn lease(&self) -> f64 {
+        if self.slow { STEP_SLOW_LEASE_MS } else { STEP_LEASE_MS }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Asked for the lock. `again`: the room said another step runs, so ask again next pump.
+    Asked { again: bool },
+    /// Granted; the room drains the other editors.
+    Granted(u64),
+    /// The command ran and its op was sent; waiting for the room to order it.
+    Submitted(u64),
+}
+
+fn hist(h: &Mutex<HistState>) -> std::sync::MutexGuard<'_, HistState> {
+    h.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl StepSide {
+    fn new() -> StepSide {
+        StepSide {
+            extras: Box::new(MemExtras::default()),
+            blobs: Arc::new(NoBlobs),
+            lock: None,
+            history: Arc::default(),
+            run: None,
+            resynced: false,
+            multipart: false,
+            unresolved: BTreeSet::new(),
+        }
+    }
+
+    /// Write `writes` into the replica and send them with `body` under grant `token`: one fenced
+    /// op when it fits the room's cap; with `steps_multipart`, staged parts and one commit. On
+    /// any failure every value written is put back and the room has nothing of it (review G-1,
+    /// G-2). The step's record for Undo.
+    fn send(&mut self, token: u64, kind: &'static str, body: &[Vec<u8>], writes: &[Write], has_body: bool) -> Result<Sent, SendError> {
+        let Some(lock) = self.lock.as_mut() else { return Err(SendError::NotSent(StepFailure::Unavailable)) };
+        let max = lock.max_bytes();
+        let body_len: usize = body.iter().map(Vec::len).sum();
+        let parts = if body_len.saturating_add(extras_len(writes)) <= max {
+            vec![(body.to_vec(), writes.to_vec())]
+        } else if self.multipart {
+            split_op(body, writes, max).ok_or(SendError::NotSent(StepFailure::TooLarge))?
+        } else {
+            return Err(SendError::NotSent(StepFailure::TooLarge));
+        };
+        let of = u32::try_from(parts.len()).map_err(|_| SendError::NotSent(StepFailure::TooLarge))?;
+        let mut record = StepRecord { kind, body: has_body, steps: body.len(), keys: Vec::new() };
+        let mut priors = Vec::new();
+        let mut sent = Ok(());
+        for (n, (b, w)) in (1..).zip(parts) {
+            let update = if w.is_empty() {
+                Vec::new()
+            } else {
+                match write_step(&mut *self.extras, kind, &w, has_body) {
+                    Ok((u, r)) => {
+                        priors.extend(r.prior_entries());
+                        record.keys.extend(r.keys);
+                        u
+                    }
+                    Err(e) => {
+                        log::warn!("live: a step's values were not written: {e}");
+                        sent = Err(SendError::NotSent(StepFailure::ReplicaBroken));
+                        break;
+                    }
+                }
+            };
+            let op = StepOp { body: b, extras: update };
+            // Measured as encoded, not planned (review M-9): a part the relay would refuse is
+            // not sent.
+            let size = op.len();
+            if size > max {
+                log::warn!("live: a step's part is {size} bytes encoded, over the room's {max}");
+                sent = Err(SendError::NotSent(StepFailure::TooLarge));
+                break;
+            }
+            sent = if of == 1 {
+                lock.submit(token, &op)
+            } else {
+                // A staged part is never ordered without its commit: whatever became of it, the
+                // room has nothing of the step once the grant goes back (review P-1).
+                lock.stage_part(token, n, of, &op).map_err(|e| match e {
+                    SendError::Unknown(f) => SendError::NotSent(f),
+                    e => e,
+                })
+            };
+            if sent.is_err() {
+                break;
+            }
+        }
+        if sent.is_ok() && of > 1 {
+            sent = lock.commit(token);
+        }
+        match sent {
+            Ok(()) => Ok(Sent::Taken(record)),
+            Err(SendError::Unknown(f)) => {
+                // Handed over, then the link failed: the room may have ordered it. Its values
+                // stay, and the room's answer (or the lease) settles it (review P-1).
+                log::warn!("live: a step was sent, then the link failed ({}): waiting for the room's answer", f.code());
+                Ok(Sent::Unknown(record, f))
+            }
+            Err(e) => {
+                log::warn!("live: the room did not take a step: {}", e.why().code());
+                self.extras.restore(&priors);
+                Err(e)
+            }
+        }
+    }
+
+    /// `doc`'s parts outside the body rebuilt from `base` with every `extras` value over them;
+    /// keys whose blob is not there yet are kept to try again.
+    fn rebuild(&mut self, d: &mut Document, base: &Document) {
+        let values = read_all(&*self.extras);
+        let blobs = &*self.blobs;
+        // Pictures added while live (W12) stay as every other editor keeps them: their bytes are
+        // never taken out by a remote edit either.
+        let live_media: Vec<(String, Arc<Vec<u8>>)> =
+            d.media.iter().filter(|(k, _)| !base.media.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        extras::rebuild_outside_body(d, base, values.iter().map(|(k, v)| (k.as_str(), v)), blobs);
+        for (k, v) in live_media {
+            if !values.contains_key(&format!("{}{k}", extras::MEDIA)) {
+                d.media.entry(k).or_insert(v);
+            }
+        }
+        self.unresolved = extras::unresolved(values.iter().map(|(k, v)| (k.as_str(), v)), blobs).into_iter().collect();
+    }
+
+    /// `base` with every `extras` value of the replica over it, its body kept.
+    fn over(&self, base: &Document) -> Document {
+        let mut doc = base.clone();
+        let values = read_all(&*self.extras);
+        extras::overlay_with(&mut doc, values.iter().map(|(k, v)| (k.as_str(), v)), &*self.blobs);
+        doc
+    }
+}
+
+/// The engine's live undo hook, with the step history kept in step: an Undo (or Redo) that
+/// would take back a step is left to the driver ([`LiveEditing::run`]), which runs it as a step.
+fn undo_hook(mut inner: Box<dyn FnMut(bool) -> bool + Send>, state: Arc<Mutex<HistState>>) -> Box<dyn FnMut(bool) -> bool + Send> {
+    Box::new(move |redo| {
+        let mut h = hist(&state);
+        if !h.driving && h.hist.next_is_step(redo) {
+            log::info!("live: the Undo of a step runs as a step; LiveEditing::run routes it");
+            return false;
+        }
+        let taken = inner(redo);
+        if taken {
+            let writes = std::mem::take(&mut h.writes);
+            h.hist.take(redo, writes);
+        }
+        taken
+    })
+}
 
 /// The notice after a paste that brought pictures and tables, which live editing does not
 /// share: their text came in ([`crate::SHAREABLE`]). See [`paste_notice`] for every case.
@@ -214,16 +549,123 @@ struct App<'a> {
     unmerged: &'a mut Vec<Vec<u8>>,
     /// Set when a batch was refused (and put back).
     refused: &'a mut bool,
+    /// The room's file as opened: what is outside the body until `extras` say otherwise.
+    base: &'a Document,
+    steps: &'a mut StepSide,
+}
+
+impl App<'_> {
+    /// A step's edit: body ops and `extras` as one fenced op under the grant (or staged parts
+    /// and one commit, `steps_multipart`).
+    ///
+    /// The body ops are made once, on the replica itself (so they are in its undo history, for
+    /// Undo of the step), and the op the room takes carries exactly those update bytes: there is
+    /// no second computation that could mint other content under the same (client, clock)
+    /// (review M-3).
+    ///
+    /// How the send ended decides what happens to them (review P-1):
+    /// - taken: they stay, and go out;
+    /// - not sent, or refused by the room (nothing of the step can be ordered): the replica is
+    ///   rebuilt from its state before the step, with the same client id, so the clocks of ops
+    ///   that never left are used again; the mapping and the `extras` are put back, the session
+    ///   goes back to the document before the command, and the failure is recorded (G-1, G-7).
+    ///   The rebuilt replica has no undo history, so this editor's step history is dropped too
+    ///   and the host is told ([`StepOutcome::UndoReset`], P-2). craft-live is told nothing
+    ///   changed;
+    /// - unknown (handed over, then the link failed): they stay, as if taken. The step is
+    ///   submitted, and the room settles it: its order, its refusal (taken back), or the lease.
+    fn local_step(&mut self, live: &mut LiveDoc, before: &Document, after: &Document, command: &str) -> Result<Vec<Vec<u8>>, LocalError> {
+        let Some((token, kind)) = self.steps.run.as_ref().map(|r| (r.token, r.kind)) else {
+            return Err(LocalError::Failed("no step is open".into()));
+        };
+        let (state_before, map_before) = (live.state(), self.map.clone());
+        let outcome = self.make_step(live, before, after, command, token, kind);
+        let run = self.steps.run.as_mut().unwrap_or_else(|| unreachable!("the step stays open while it is shared"));
+        match outcome {
+            Ok((edit, mut record)) => {
+                let changed = !edit.body.updates.is_empty() || !edit.extras.is_empty();
+                run.sent |= changed;
+                record.steps = edit.body.updates.len();
+                if changed {
+                    hist(&self.steps.history).hist.pushed(Some(record));
+                }
+                let updates = edit.body.updates.clone();
+                *self.pending = Some(edit.body);
+                Ok(updates)
+            }
+            Err((why, wrote)) => {
+                run.failure = Some(why.why());
+                if wrote {
+                    let space = self.map.space();
+                    match LiveDoc::from_state(&state_before).and_then(|mut d| d.set_client(space).map(|()| d)) {
+                        Ok(d) => *live = d,
+                        Err(e) => log::warn!("live: the replica was not put back after a step the room did not take: {e}"),
+                    }
+                    *self.map = map_before;
+                    hist(&self.steps.history).hist.clear();
+                    run.reset = true;
+                }
+                let before = before.clone();
+                if let Err(e) = self.session.apply_remote(|d| *d = before) {
+                    log::warn!("live: the document was not put back after a step the room did not take: {e}");
+                }
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// The step's change, made on the replica and sent: its edit and its record (also when the
+    /// send's outcome is unknown), or why not ([`SendError::NotSent`] or
+    /// [`SendError::Refused`]) and whether its body ops are in the replica.
+    fn make_step(
+        &mut self,
+        live: &mut LiveDoc,
+        before: &Document,
+        after: &Document,
+        command: &str,
+        token: u64,
+        kind: &'static str,
+    ) -> Result<(crate::StepEdit, StepRecord), (SendError, bool)> {
+        let blobs = self.steps.blobs.clone();
+        let max = self.steps.lock.as_ref().map_or(0, |l| l.max_bytes());
+        let failure = |e: &MapError| SendError::NotSent(StepFailure::of_map_error(e).unwrap_or(StepFailure::NotShared));
+        // Refused before any op when it cannot be carried.
+        let mut edit = self.map.step_updates_with(live, before, after, command, &*blobs, INLINE_MAX).map_err(|e| {
+            log::warn!("live: {e}");
+            (failure(&e), false)
+        })?;
+        let wrote = !edit.body.updates.is_empty();
+        let body_len: usize = edit.body.updates.iter().map(Vec::len).sum();
+        if body_len.saturating_add(extras_len(&edit.extras)) > max {
+            // Over the cap: every byte value goes to the blob store first.
+            let (carried, _) = crate::step::carried_media(before, after, &self.map.file_media, INLINE_MAX);
+            let opts = Opts { blobs: &*blobs, inline_max: 0, carried: Some(&carried) };
+            edit.extras = crate::step::check_step_with(before, after, command, opts).map_err(|e| (failure(&e), wrote))?;
+        }
+        // A value no part can hold goes to the blob store as a whole.
+        fit_values(&mut edit.extras, max, &*blobs).map_err(|f| (SendError::NotSent(f), wrote))?;
+        if edit.is_empty() {
+            return Ok((edit, StepRecord { kind, body: false, steps: 0, keys: Vec::new() }));
+        }
+        let sent = self.steps.send(token, kind, &edit.body.updates, &edit.extras, wrote).map_err(|e| (e, wrote))?;
+        Ok((edit, sent.record()))
+    }
 }
 
 impl LiveApp<Word> for App<'_> {
     fn local(&mut self, live: &mut LiveDoc, edits: &[Box<(Document, Document, String)>]) -> Result<Vec<Vec<u8>>, LocalError> {
         let command = edits.iter().map(|e| &e.2).find(|c| !is_shareable(c)).or_else(|| edits.last().map(|e| &e.2)).cloned();
         let (Some(command), Some(last), Some(first)) = (command, edits.last(), edits.first()) else { return Ok(Vec::new()) };
+        if self.steps.run.is_some() {
+            return self.local_step(live, &first.0, &last.1, &command);
+        }
         match self.map.local_updates(live, &first.0, &last.1, &command) {
             Ok(edit) => {
                 let updates = edit.updates.clone();
                 *self.pending = Some(edit);
+                if !updates.is_empty() {
+                    hist(&self.steps.history).hist.pushed(None);
+                }
                 Ok(updates)
             }
             Err(e) if e.refused().is_some() => {
@@ -267,13 +709,24 @@ impl LiveApp<Word> for App<'_> {
         self.session.apply_remote(|d| map.apply_changes(d, live, changes)).map_err(|e| e.to_string())
     }
 
+    /// The whole document from the replica: outside the body the file as opened with every
+    /// `extras` value over it (so a peer that missed a step catches up on it), then the body.
     fn resync(&mut self, live: &LiveDoc) -> Result<(), String> {
+        self.steps.resynced = true;
         let all: Vec<BlockChange> = live.order().into_iter().enumerate().map(|(at, id)| BlockChange::Inserted { at, id }).collect();
-        self.apply(live, &all)
+        let (map, base, side) = (&mut *self.map, self.base, &mut *self.steps);
+        self.session
+            .apply_remote(|d| {
+                side.rebuild(d, base);
+                map.apply_changes(d, live, &all);
+            })
+            .map_err(|e| e.to_string())
     }
 
+    /// The mapping starts again on the file as opened with the replica's `extras` over it; the
+    /// resync that follows fills the body.
     fn reset(&mut self, space: u32) {
-        let mut base = self.session.doc.clone();
+        let mut base = self.steps.over(self.base);
         base.body.clear();
         self.map.renew(&base, space);
     }
@@ -380,6 +833,32 @@ pub struct LiveEditing<H: Hub> {
     tracked_only: bool,
     /// How many of them compared the body with the shared copy ([`LiveEditing::compared`]).
     compared: u64,
+    /// Whether the room takes steps now (the relay's `Joined.step.available` and `RoomCaps`,
+    /// lane R3): off until the relay says so, and then every command that is not shared runs as
+    /// a step instead of being refused.
+    steps: bool,
+    /// Why the room takes no steps, when it said ([`LiveEditing::steps_off`]).
+    steps_off: Option<StepsOff>,
+    /// The `extras` replica, the blob store, the lock and the step history.
+    side: StepSide,
+    /// The step the driver runs now, from its request until its grant goes back.
+    step: Option<Driving>,
+    /// Step commands waiting behind the one that runs, oldest first (review M-2).
+    queued: std::collections::VecDeque<(String, Value, Class)>,
+    /// How this editor's step commands ended, oldest first ([`LiveEditing::take_step_outcomes`]).
+    outcomes: Vec<StepOutcome>,
+    /// Values waiting for their blob: since when, and whether the host was told it is stuck.
+    blob_wait: Option<(f64, bool)>,
+    blob_notices: Vec<BlobNotice>,
+    /// Test-util: craft-live keeps the next body undo of a step (review M-13).
+    #[cfg(feature = "test-util")]
+    keep_next_body_undo: bool,
+    /// Pumps so far: the step clock of a browser build the host gave no clock.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pumps: u64,
+    /// When the link started: the step clock of a native build the host gave no clock.
+    #[cfg(not(target_arch = "wasm32"))]
+    started: std::time::Instant,
 }
 
 /// A clock both this link and its core read.
@@ -422,8 +901,9 @@ impl<H: Hub> LiveEditing<H> {
             core.push_notice(TRACKED_ONLY.to_owned());
         }
         let map = LiveMap::new(&session.doc, 0);
+        let side = StepSide::new();
         session.set_observer(Some(Box::new(Observer(core.queue()))));
-        session.live_undo_hook(Some(core.queue().history_hook()));
+        session.live_undo_hook(Some(undo_hook(core.queue().history_hook(), side.history.clone())));
         Ok(LiveEditing {
             core,
             map,
@@ -448,20 +928,44 @@ impl<H: Hub> LiveEditing<H> {
             tracking_paused,
             tracked_only,
             compared: 0,
+            steps: false,
+            steps_off: None,
+            side,
+            step: None,
+            queued: std::collections::VecDeque::new(),
+            outcomes: Vec::new(),
+            blob_wait: None,
+            blob_notices: Vec::new(),
+            #[cfg(feature = "test-util")]
+            keep_next_body_undo: false,
+            pumps: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            started: std::time::Instant::now(),
         })
     }
 
     /// One frame: share the local edits, take in the other editors' edits, carets and saves,
     /// and say who else is here.
     pub fn pump(&mut self, session: &mut Session) -> Vec<Peer> {
+        self.pumps = self.pumps.saturating_add(1);
+        self.take_remote_steps(session);
+        self.retry_blobs(session);
+        self.side.resynced = false;
         let peers = self.core.pump(&mut App {
             session,
             map: &mut self.map,
             pending: &mut self.pending,
             unmerged: &mut self.unmerged,
             refused: &mut self.refused,
+            base: &self.base,
+            steps: &mut self.side,
         });
+        self.settle_history();
         self.keep_when_full();
+        if session.document_id() == self.document {
+            let _ = self.advance(session);
+        }
+        self.watch_blobs();
         self.since_verify = self.since_verify.saturating_add(1);
         let at = self.now();
         let now = (session.rev(), self.core.newest_seq());
@@ -531,8 +1035,16 @@ impl<H: Hub> LiveEditing<H> {
         self.repairs = self.repairs.saturating_add(1);
         log::warn!("live: the window's document drifted from the shared copy ({why}); it is rebuilt from the shared copy");
         let Some(doc) = self.core.live().doc() else { return true };
-        if let Err(e) =
-            (App { session, map: &mut self.map, pending: &mut self.pending, unmerged: &mut self.unmerged, refused: &mut self.refused }).resync(doc)
+        if let Err(e) = (App {
+            session,
+            map: &mut self.map,
+            pending: &mut self.pending,
+            unmerged: &mut self.unmerged,
+            refused: &mut self.refused,
+            base: &self.base,
+            steps: &mut self.side,
+        })
+        .resync(doc)
         {
             log::warn!("live: the rebuild from the shared copy did not land: {e}");
         }
@@ -587,11 +1099,25 @@ impl<H: Hub> LiveEditing<H> {
     /// Run a command on the session, refused when live editing does not allow it now, and
     /// share its edit right away. A paste that lost what live editing does not share says so
     /// ([`paste_notice`]) once it is shared, or when nothing was left to paste.
+    ///
+    /// Once the room takes steps, a command whose [`class`](Self::class) is a step runs as one:
+    /// the room's step lock, what was typed before shared on its own, the command run once on
+    /// the whole document, its change (body ops and `extras`) shared under the grant, the lock
+    /// given back. While another editor's step runs it waits ([`LiveEditing::step_waiting`]) and
+    /// runs once that is done. Undo and Redo of a step run as a step too.
     pub fn run(&mut self, session: &mut Session, id: &str, params: &Value) -> Result<Value, CmdError> {
+        let class = self.class(id);
+        if class.is_step() && self.editable() && self.side.lock.is_some() && !self.steps_available() {
+            // The window greys it out; the host is told why ([`LiveEditing::steps_off`]).
+            return Err(self.report(id, params, StepFailure::Unavailable));
+        }
         if !self.allows(id) {
             let why = self.refusal_for(id);
             self.core.push_notice(why.clone());
             return Err(CmdError::Disabled(why));
+        }
+        if class.is_step() {
+            return self.start_step(session, id, params, class);
         }
         self.refused = false;
         let result = session.run(id, params);
@@ -613,13 +1139,17 @@ impl<H: Hub> LiveEditing<H> {
     /// Share the edits the session made since the last flush, and run the Undo and Redo it
     /// asked for. Refused edits are put back, with a notice.
     pub fn flush(&mut self, session: &mut Session) {
+        self.side.resynced = false;
         self.core.flush(&mut App {
             session,
             map: &mut self.map,
             pending: &mut self.pending,
             unmerged: &mut self.unmerged,
             refused: &mut self.refused,
+            base: &self.base,
+            steps: &mut self.side,
         });
+        self.settle_history();
         self.keep_when_full();
     }
 
@@ -650,7 +1180,7 @@ impl<H: Hub> LiveEditing<H> {
         if !self.full_kept {
             self.core.push_notice(crate::UNMERGED_TEXT.to_owned());
         }
-        crate::unmerged::build(&self.base, &states)
+        crate::unmerged::build(&self.side.over(&self.base), &states)
     }
 
     /// Whether kept edits wait to be taken ([`LiveEditing::take_unmerged`]).
@@ -684,11 +1214,639 @@ impl<H: Hub> LiveEditing<H> {
     /// Whether command `command_id` may run now: a command that changes nothing always may;
     /// one that edits only while [`editable`](Self::editable) and only when its edit is
     /// shared ([`is_shareable`]).
+    ///
+    /// Once the room takes steps ([`LiveEditing::set_steps_available`]), every other command
+    /// that edits may run too, as a step: nothing is left out ([`crate::gate`]).
     pub fn allows(&self, command_id: &str) -> bool {
-        match self.registry.get(command_id) {
-            Some(spec) if !spec.mutates => true,
-            _ => self.editable() && is_shareable(command_id),
+        match self.class(command_id) {
+            Class::View => true,
+            Class::Shared => self.editable(),
+            Class::Step | Class::StepSlow | Class::Generic => self.editable() && self.steps_available(),
         }
+    }
+
+    /// How command `command_id` runs now ([`crate::gate::class_of`]). Undo and Redo are a step
+    /// when the edit they take back (or make again) was one.
+    pub fn class(&self, command_id: &str) -> Class {
+        let h = hist(&self.side.history);
+        match command_id {
+            "edit.undo" if h.hist.next_is_step(false) => Class::Step,
+            "edit.redo" if h.hist.next_is_step(true) => Class::Step,
+            id => class_of(&self.registry, id),
+        }
+    }
+
+    /// The room takes steps now, or no longer does (the relay's `Joined.step.available`,
+    /// `RoomCaps`; lane R3 calls this). Off by default: a room without a step-capable document
+    /// service refuses them, as before. Steps run only with a lock attached
+    /// ([`LiveEditing::attach_steps`]).
+    pub fn set_steps_available(&mut self, on: bool) {
+        self.set_step_caps(on, None);
+    }
+
+    /// [`LiveEditing::set_steps_available`] with the room's reason when it takes none
+    /// (`Joined.step.reason`, `RoomCaps.reason`: `old_client`, `no_service`; review X-1).
+    pub fn set_step_caps(&mut self, available: bool, reason: Option<StepsOff>) {
+        self.steps = available;
+        self.steps_off = if available { None } else { reason };
+    }
+
+    /// Whether the room takes steps now and this link can run them.
+    pub fn steps_available(&self) -> bool {
+        self.steps && self.side.lock.is_some()
+    }
+
+    /// Why the room takes no steps now, when it said: the text a step command's refusal gives
+    /// ([`StepFailure::text_key`] with it). `None` while steps run, or when no reason was given.
+    pub fn steps_off(&self) -> Option<StepsOff> {
+        if self.steps_available() { None } else { self.steps_off }
+    }
+
+    /// Run steps through `lock` (R3's machine; [`crate::step::MemStepRoom`] in tests), with the
+    /// `extras` root `extras` (R1's; a [`MemExtras`] in tests) and the blob store `blobs`. Other
+    /// editors' steps already in the room are taken in at the next pump.
+    pub fn attach_steps(&mut self, lock: Box<dyn StepLock + Send>, extras: Box<dyn ExtrasReplica + Send>, blobs: Arc<dyn BlobStore + Send + Sync>) {
+        self.side.lock = Some(lock);
+        self.side.extras = extras;
+        self.side.blobs = blobs;
+    }
+
+    /// The step command that has not run yet (asked for the lock, waiting for another editor's
+    /// step, or for the room to drain), if one is.
+    pub fn step_waiting(&self) -> Option<&str> {
+        self.step.as_ref().filter(|d| !matches!(d.phase, Phase::Submitted(_))).map(|d| d.id.as_str())
+    }
+
+    /// This editor's own step from its request until its grant goes back, including while it
+    /// waits for another editor's step (the window's "waiting" text and grace start from it).
+    /// Every way out of it gives one event ([`LiveEditing::take_step_outcomes`]).
+    pub fn holding(&self) -> Option<OwnStep> {
+        let d = self.step.as_ref()?;
+        let phase = match (d.phase, &d.holder) {
+            (Phase::Asked { .. }, Some(holder)) => OwnPhase::Waiting { holder: holder.clone() },
+            (Phase::Asked { .. }, None) => OwnPhase::Asked,
+            (Phase::Granted(_), _) => OwnPhase::Granted,
+            (Phase::Submitted(_), _) => OwnPhase::Submitted,
+        };
+        Some(OwnStep { command: d.id.clone(), kind: d.kind, slow: d.slow, phase })
+    }
+
+    /// Step commands that ran at a pump after their [`LiveEditing::run`] (which gave
+    /// [`crate::failure::pending_outcome`]), oldest first, with their results: the window
+    /// resumes its queue and finishes each as it would a command's own result. A step that did
+    /// not run comes as a [`StepFailure`] instead ([`LiveEditing::take_step_failures`]).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn take_step_ran(&mut self) -> Vec<StepRan> {
+        let mut out = Vec::new();
+        self.outcomes.retain_mut(|o| match o {
+            StepOutcome::Ran(r) => {
+                out.push(StepRan {
+                    command: std::mem::take(&mut r.command),
+                    params: r.params.take(),
+                    result: std::mem::replace(&mut r.result, Ok(Value::Null)),
+                });
+                false
+            }
+            _ => true,
+        });
+        out
+    }
+
+    /// How this editor's step commands ended since the last call, in order: one `Ran` or
+    /// `Failed` per command [`LiveEditing::run`] answered with
+    /// [`crate::failure::pending_outcome`] (and for each one refused at once), a `TakenBack`
+    /// after its `Ran` when the room refused the op it had taken (review M-6), and an
+    /// `UndoReset` after a `Failed` that dropped Undo history (P-2). The window's one consumer
+    /// of step events (P-3); the filtered views below are for tests only.
+    pub fn take_step_outcomes(&mut self) -> Vec<StepOutcome> {
+        std::mem::take(&mut self.outcomes)
+    }
+
+    /// Commands values waiting for their blob, for the host ([`BlobNotice`], review M-11).
+    pub fn take_blob_notices(&mut self) -> Vec<BlobNotice> {
+        std::mem::take(&mut self.blob_notices)
+    }
+
+    /// Tell the host when values start waiting for a blob, when they have waited
+    /// [`BLOB_STUCK_MS`], and when every blob came.
+    fn watch_blobs(&mut self) {
+        let now = self.step_clock();
+        match (self.side.unresolved.is_empty(), self.blob_wait) {
+            (true, Some(_)) => {
+                self.blob_wait = None;
+                self.blob_notices.push(BlobNotice::Resolved);
+            }
+            (false, None) => {
+                self.blob_wait = Some((now, false));
+                self.blob_notices.push(BlobNotice::Waiting { keys: self.unresolved_blobs() });
+            }
+            (false, Some((since, false))) if now - since >= BLOB_STUCK_MS => {
+                let keys = self.unresolved_blobs();
+                log::error!("live: step values have waited {} s for their blob, the file is not saved: {keys:?}", (now - since) / 1000.0);
+                self.blob_wait = Some((since, true));
+                self.blob_notices.push(BlobNotice::Stuck { keys, text_key: crate::failure::STEP_BLOB_STUCK });
+            }
+            _ => {}
+        }
+    }
+
+    /// The stable id of body block `block` of the session's document, when it is a table: the
+    /// id of its block in the shared document, the same on every editor ([`crate::TableId`]).
+    /// Call it after [`LiveEditing::flush`] (or a pump): `None` while the document holds tables
+    /// the shared copy has not got yet (review M-10).
+    pub fn table_id_at(&self, session: &Session, block: usize) -> Option<crate::TableId> {
+        if session.document_id() != self.document {
+            return None;
+        }
+        self.map.table_id_at(&session.doc, block)
+    }
+
+    /// Send a step over the room's cap in staged parts and one commit (review G-2). Off by
+    /// default until the relay (R2) has `StagePart`/`Commit`: such a step is
+    /// [`StepFailure::TooLarge`] meanwhile.
+    pub fn set_steps_multipart(&mut self, on: bool) {
+        self.side.multipart = on;
+    }
+
+    /// Steps of this editor that did not happen since the last call, oldest first.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn take_step_failures(&mut self) -> Vec<StepFailure> {
+        let mut out = Vec::new();
+        self.outcomes.retain(|o| match o {
+            StepOutcome::Failed { why, .. } => {
+                out.push(*why);
+                false
+            }
+            _ => true,
+        });
+        out
+    }
+
+    /// Step commands that ran and were then taken back (review M-6), oldest first.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn take_step_taken_back(&mut self) -> Vec<(String, StepFailure)> {
+        let mut out = Vec::new();
+        self.outcomes.retain(|o| match o {
+            StepOutcome::TakenBack { command, why, .. } => {
+                out.push((command.clone(), *why));
+                false
+            }
+            _ => true,
+        });
+        out
+    }
+
+    /// The document this link's replica holds for checkpoint `state`: the file as opened with the
+    /// replica's `extras` over it, the body from `state`. Refused while a blob a value names is
+    /// not there yet: such a file would lack it (review G-3).
+    ///
+    /// Tests only (review G-4): it pairs the checkpoint's body with the `extras` replica as it is
+    /// now, which may hold steps after the checkpoint.
+    // TODO(R1): read the `extras` from the checkpoint's own state (R1's `extras` root in the
+    // `LiveDoc` restored from `state`, through `document_from_state`), never from the link's
+    // replica, then offer this to the saver (W3).
+    #[cfg(feature = "test-util")]
+    pub fn document_from_checkpoint(&self, state: &[u8]) -> Result<Document, CheckpointDocError> {
+        let live = LiveDoc::from_state(state).map_err(CheckpointDocError::State)?;
+        let values = read_all(&*self.side.extras);
+        let missing = extras::unresolved(values.iter().map(|(k, v)| (k.as_str(), v)), &*self.side.blobs);
+        if !missing.is_empty() {
+            return Err(CheckpointDocError::Unresolved(missing));
+        }
+        Ok(crate::step::document_with_extras(&self.base, &live, &*self.side.extras, &*self.side.blobs))
+    }
+
+    /// `extras` keys whose blob this replica has not been able to read yet.
+    pub fn unresolved_blobs(&self) -> Vec<String> {
+        self.side.unresolved.iter().cloned().collect()
+    }
+
+    /// Try again the values whose blob was not there: once any resolves, everything outside the
+    /// body is rebuilt from the file and the values, in their order.
+    fn retry_blobs(&mut self, session: &mut Session) {
+        if self.side.unresolved.is_empty() || session.document_id() != self.document {
+            return;
+        }
+        let values = read_all(&*self.side.extras);
+        let still: BTreeSet<String> =
+            extras::unresolved(values.iter().filter(|(k, _)| self.side.unresolved.contains(*k)).map(|(k, v)| (k.as_str(), v)), &*self.side.blobs)
+                .into_iter()
+                .collect();
+        if still.len() == self.side.unresolved.len() {
+            return;
+        }
+        let (side, base) = (&mut self.side, &self.base);
+        if let Err(e) = session.apply_remote(|d| side.rebuild(d, base)) {
+            log::warn!("live: the values whose blob came were not applied: {e}");
+        }
+    }
+
+    /// Take in the `extras` of other editors' steps (R1: part of the replica's own updates).
+    fn take_remote_steps(&mut self, session: &mut Session) {
+        let Some(lock) = self.side.lock.as_mut() else { return };
+        let updates = lock.take_remote();
+        if updates.is_empty() || session.document_id() != self.document {
+            return;
+        }
+        for u in updates {
+            let keys = match self.side.extras.receive(&u) {
+                Ok(keys) => keys,
+                Err(e) => {
+                    log::warn!("live: a step's values did not read: {e}");
+                    continue;
+                }
+            };
+            let (replica, blobs) = (&*self.side.extras, &*self.side.blobs);
+            let mut missing = Vec::new();
+            match session.apply_remote(|d| missing = apply_extras(d, replica, &keys, blobs)) {
+                Ok(()) => {
+                    // A later write of a key settles it; a blob not there yet is tried again.
+                    for k in &keys {
+                        self.side.unresolved.remove(k);
+                    }
+                    self.side.unresolved.extend(missing);
+                }
+                Err(e) => log::warn!("live: a step's values did not land: {e}"),
+            }
+        }
+    }
+
+    /// An Undo or Redo craft-live took went through (it rebuilt the session), or it kept it.
+    fn settle_history(&mut self) {
+        let mut h = hist(&self.side.history);
+        if h.hist.in_flight() {
+            let done = self.side.resynced;
+            h.hist.settle(done);
+            h.settled = Some(done);
+        }
+    }
+
+    /// The step clock, in milliseconds: the host's ([`LiveEditing::set_clock`]); else the time
+    /// since the link started (native) or the page's clock (browser, `Date.now()`; review M-8).
+    fn step_clock(&self) -> f64 {
+        if let Some(t) = self.now() {
+            return t;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.started.elapsed().as_secs_f64() * 1000.0
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            js_sys::Date::now()
+        }
+    }
+
+    /// Record how a step command ended without running, for the host (the window shows and
+    /// translates it, lane W2): the only report, no notice of its own (review G-7).
+    fn report(&mut self, command: &str, params: &Value, why: StepFailure) -> CmdError {
+        log::info!("live: {command} did not happen as a step: {}", why.code());
+        self.outcomes.push(StepOutcome::Failed { command: command.to_owned(), params: params.clone(), why });
+        CmdError::Disabled(why.code().to_owned())
+    }
+
+    /// Every queued step command ends with `why`.
+    fn drop_queued(&mut self, why: StepFailure) {
+        while let Some((id, params, _)) = self.queued.pop_front() {
+            let _ = self.report(&id, &params, why);
+        }
+    }
+
+    /// Run `id` as a step (see [`LiveEditing::run`]): asked for now when no step is open, else
+    /// queued behind it ([`STEP_QUEUE`]). The command's result when it ran in this call, else
+    /// [`pending_outcome`] and an outcome later ([`LiveEditing::take_step_outcomes`]).
+    fn start_step(&mut self, session: &mut Session, id: &str, params: &Value, class: Class) -> Result<Value, CmdError> {
+        if self.step.is_some() || !self.queued.is_empty() {
+            if self.queued.len() >= STEP_QUEUE {
+                return Err(self.report(id, params, StepFailure::Retry));
+            }
+            self.queued.push_back((id.to_owned(), params.clone(), class));
+            return Ok(pending_outcome());
+        }
+        let outcomes = self.outcomes.len();
+        if !self.begin(id, params, class, true) {
+            return Err(CmdError::Disabled(StepFailure::Unavailable.code().to_owned()));
+        }
+        let ran = self.advance(session);
+        if let Some(d) = self.step.as_mut() {
+            d.sync = false;
+        }
+        match ran {
+            Some(result) => result,
+            // It ended in this call without running: its failure is the event.
+            None if self.step.is_none() && self.outcomes.len() > outcomes => {
+                let why = self.outcomes.iter().rev().find_map(|o| if let StepOutcome::Failed { why, .. } = o { Some(*why) } else { None });
+                Err(CmdError::Disabled(why.map_or("failed", |w| w.code()).to_owned()))
+            }
+            None => Ok(pending_outcome()),
+        }
+    }
+
+    /// Ask for the lock for `id`; false (with its outcome) when there is no lock.
+    fn begin(&mut self, id: &str, params: &Value, class: Class, sync: bool) -> bool {
+        let undo = matches!(id, "edit.undo" | "edit.redo");
+        let kind = if undo { hist(&self.side.history).hist.next(id == "edit.redo").map_or("document", |r| r.kind) } else { kind_of(id) };
+        // A command that can bring new bytes may upload them under the grant: the long lease.
+        let slow = class == Class::StepSlow || may_upload(id);
+        let Some(lock) = self.side.lock.as_mut() else {
+            let _ = self.report(id, params, StepFailure::Unavailable);
+            return false;
+        };
+        lock.request(kind, slow);
+        let since = self.step_clock();
+        self.step = Some(Driving {
+            id: id.to_owned(),
+            params: params.clone(),
+            class,
+            kind,
+            slow,
+            since,
+            phase: Phase::Asked { again: false },
+            holder: None,
+            sync,
+        });
+        true
+    }
+
+    /// Drive the steps as far as the room's answers go: ask again after a busy answer, give up
+    /// after [`STEP_GIVE_UP_MS`] without a grant, run the command once the room drained (bounded
+    /// by the lease), give the grant back once the room ordered the op (or at the lease plus
+    /// [`STEP_ORDER_SLACK_MS`]), then ask for the next queued command. The result of the
+    /// command whose `run` is on the stack, when it ran in this call; the others' go to the
+    /// outcomes.
+    fn advance(&mut self, session: &mut Session) -> Option<Result<Value, CmdError>> {
+        let mut ran = None;
+        if let Some(d) = self.step.as_mut()
+            && d.phase == (Phase::Asked { again: true })
+            && let Some(lock) = self.side.lock.as_mut()
+        {
+            d.phase = Phase::Asked { again: false };
+            lock.request(d.kind, d.slow);
+        }
+        loop {
+            if self.step.is_none() {
+                if self.next_queued(session) {
+                    continue;
+                }
+                break;
+            }
+            let Some(d) = self.step.as_ref() else { break };
+            let (phase, since, lease) = (d.phase, d.since, d.lease());
+            let token = match phase {
+                Phase::Granted(t) | Phase::Submitted(t) => Some(t),
+                Phase::Asked { .. } => None,
+            };
+            let now = self.step_clock();
+            if self.side.lock.is_none() || (!self.steps_available() && !matches!(phase, Phase::Submitted(_))) {
+                // Steps went off while it waited: it is dropped, and the host is told.
+                self.end_step(token, Some(StepFailure::Unavailable));
+                continue;
+            }
+            match phase {
+                Phase::Asked { .. } if now - since >= STEP_GIVE_UP_MS => {
+                    // No grant in 10 s, however often the room said busy.
+                    self.end_step(None, Some(StepFailure::GaveUp));
+                    continue;
+                }
+                Phase::Granted(_) if now - since >= lease => {
+                    // The drain took the whole lease (review M-5).
+                    self.end_step(token, Some(StepFailure::Timeout));
+                    continue;
+                }
+                Phase::Submitted(_) if now - since >= lease + STEP_ORDER_SLACK_MS => {
+                    // The room's order never came (review M-4): the grant goes back. Its `Ran`
+                    // was given; no second event.
+                    log::warn!("live: no order came for a step within its lease; its grant is given back");
+                    self.end_step(token, None);
+                    continue;
+                }
+                _ => {}
+            }
+            let answer = self.side.lock.as_mut().and_then(|l| l.poll());
+            match answer {
+                None => break,
+                Some(LockAnswer::Busy { holder }) => {
+                    log::info!("live: a step waits for {holder}'s");
+                    if let Some(d) = self.step.as_mut() {
+                        d.phase = Phase::Asked { again: true };
+                        d.holder = Some(holder);
+                    }
+                    break;
+                }
+                Some(LockAnswer::Granted { token }) => {
+                    if let Some(d) = self.step.as_mut() {
+                        // The drain gets the whole lease, whatever the wait for the grant took.
+                        (d.phase, d.since, d.holder) = (Phase::Granted(token), now, None);
+                    }
+                }
+                Some(LockAnswer::Drained { token }) => {
+                    let Some(d) = self.step.as_ref() else { break };
+                    let (id, params, sync) = (d.id.clone(), d.params.clone(), d.sync);
+                    let before = self.outcomes.len();
+                    let result = self.run_step(session, token);
+                    if sync {
+                        ran = Some(result);
+                    } else if self.outcomes.len() == before {
+                        self.outcomes.push(StepOutcome::Ran(StepRan { command: id, params, result }));
+                    } else if let Err(e) = result {
+                        // A failure it recorded is that command's event, not a result too
+                        // (review P-5: counted, not matched by command id).
+                        log::debug!("live: {e}");
+                    }
+                }
+                Some(LockAnswer::Ordered { token: t }) if Some(t) == token && matches!(phase, Phase::Submitted(_)) => {
+                    self.end_step(token, None);
+                }
+                Some(LockAnswer::Ordered { .. }) => {}
+                Some(LockAnswer::Failed(why)) if matches!(phase, Phase::Submitted(_)) => {
+                    // It ran and its op went out, then the room refused it: R3's take-back
+                    // returns the replica to the room's state (review M-6).
+                    if let Some(d) = self.step.take() {
+                        if let Some(t) = token
+                            && let Some(lock) = self.side.lock.as_mut()
+                        {
+                            lock.release(t);
+                        }
+                        log::warn!("live: the room refused {} after it ran: {}", d.id, why.code());
+                        self.outcomes.push(StepOutcome::TakenBack { command: d.id, params: d.params, why });
+                    }
+                }
+                Some(LockAnswer::Failed(why)) => {
+                    // Before the op went out: nothing was sent.
+                    self.end_step(token, Some(why));
+                }
+            }
+        }
+        ran
+    }
+
+    /// No step is open: start the oldest queued command, if any (false when none is left).
+    fn next_queued(&mut self, session: &mut Session) -> bool {
+        if !self.steps_available() {
+            self.drop_queued(StepFailure::Unavailable);
+            return false;
+        }
+        let Some((id, params, class)) = self.queued.pop_front() else { return false };
+        // Undo and Redo are a step only while the edit they take back is one.
+        let class = if matches!(id.as_str(), "edit.undo" | "edit.redo") { self.class(&id) } else { class };
+        if !class.is_step() {
+            // Not a step any more: it runs as `run` runs it, and its result is its one event.
+            let result = self.run(session, &id, &params);
+            self.outcomes.push(StepOutcome::Ran(StepRan { command: id, params, result }));
+        } else if self.allows(&id) {
+            self.begin(&id, &params, class, false);
+        } else {
+            // Refused at its turn (read-only, the link down): its failure is its one event,
+            // with no notice of W1's own (review P-6, G-7).
+            let why = if self.editable() { StepFailure::Unavailable } else { StepFailure::LinkLost };
+            let _ = self.report(&id, &params, why);
+        }
+        true
+    }
+
+    /// The step is over: its grant goes back, and the failure, if any, is its outcome.
+    fn end_step(&mut self, token: Option<u64>, why: Option<StepFailure>) {
+        if let (Some(t), Some(lock)) = (token, self.side.lock.as_mut()) {
+            lock.release(t);
+        }
+        if let Some(d) = self.step.take()
+            && let Some(why) = why
+        {
+            let _ = self.report(&d.id, &d.params, why);
+        }
+    }
+
+    /// The room drained under grant `token`: what was typed before is shared on its own (the
+    /// step is an undo step alone), the command runs once, and its change is sent as one op.
+    fn run_step(&mut self, session: &mut Session, token: u64) -> Result<Value, CmdError> {
+        let Some(d) = self.step.as_ref() else { return Ok(Value::Null) };
+        let (id, params, class, kind) = (d.id.clone(), d.params.clone(), d.class, d.kind);
+        // Drained: every step the room ordered before this grant is taken in first, so this
+        // step's values are written over them, the same as every other replica will order them.
+        self.take_remote_steps(session);
+        self.flush(session);
+        let undo = matches!(id.as_str(), "edit.undo" | "edit.redo") && class == Class::Step;
+        let mut reset = false;
+        let (result, sent, failure) = if undo {
+            self.step_history(session, id == "edit.redo", token)
+        } else {
+            self.side.run = Some(StepRun { token, kind, sent: false, failure: None, reset: false });
+            self.refused = false;
+            let r = session.run(&id, &params);
+            self.flush(session);
+            let run = self.side.run.take().unwrap_or_else(|| unreachable!("the step stays open while it is shared"));
+            if run.reset {
+                reset = true;
+            }
+            (r, run.sent, run.failure)
+        };
+        if let Some(why) = failure {
+            self.end_step(Some(token), Some(why));
+            if reset {
+                self.outcomes.push(StepOutcome::UndoReset { text_key: crate::failure::STEP_UNDO_RESET });
+            }
+            return Err(CmdError::Disabled(why.code().to_owned()));
+        }
+        if sent {
+            let now = self.step_clock();
+            if let Some(d) = self.step.as_mut() {
+                (d.phase, d.since) = (Phase::Submitted(token), now);
+            }
+        } else {
+            // Nothing changed: the grant goes back at once.
+            self.end_step(Some(token), None);
+        }
+        result
+    }
+
+    /// Undo (or Redo) the newest step under grant `token`: its `extras` back to the values
+    /// before it, sent as the step's op, and its body through the replica's own undo. Checked
+    /// first, so neither half goes alone: refused when someone else wrote one of its keys since,
+    /// or when the body's undo would take their text (craft-live's own check, made here before
+    /// anything is sent). In this build the body's undo goes out through craft-live right after
+    /// the op the room took; with R3 it is part of that op.
+    fn step_history(&mut self, session: &mut Session, redo: bool, token: u64) -> (Result<Value, CmdError>, bool, Option<StepFailure>) {
+        let refused = |why: StepFailure| (Err(CmdError::Disabled(why.code().to_owned())), false, Some(why));
+        let Some(record) = hist(&self.side.history).hist.next(redo).cloned() else { return (Ok(Value::Null), false, None) };
+        let opts = Opts { blobs: &*self.side.blobs, inline_max: INLINE_MAX, carried: None };
+        let mut writes = match record.undo(&*self.side.extras, &self.base, opts) {
+            Ok(w) => w,
+            Err(kind) => return refused(StepFailure::UndoConflict { kind }),
+        };
+        if record.body {
+            let n = record.steps.max(1);
+            let live = self.core.live();
+            if if redo { live.redo_takes_others_text(n) } else { live.undo_takes_others_text(n) } {
+                return refused(StepFailure::UndoConflict { kind: record.kind });
+            }
+        }
+        let max = self.side.lock.as_ref().map_or(0, |l| l.max_bytes());
+        if let Err(why) = fit_values(&mut writes, max, &*self.side.blobs) {
+            return refused(why);
+        }
+        // The step's one op, even with no values: with R3 it carries the body's undo.
+        match self.side.send(token, record.kind, &[], &writes, record.body) {
+            Ok(Sent::Taken(_)) => {}
+            // Its values may be in the room: it goes on as sent, and the room settles it.
+            Ok(Sent::Unknown(_, why)) => log::warn!("live: an Undo's values op may not have reached the room: {}", why.code()),
+            Err(e) => return refused(e.why()),
+        }
+        if record.body {
+            {
+                let mut h = hist(&self.side.history);
+                h.driving = true;
+                h.writes = writes.clone();
+                h.settled = None;
+            }
+            #[cfg(feature = "test-util")]
+            let keep = std::mem::take(&mut self.keep_next_body_undo);
+            #[cfg(not(feature = "test-util"))]
+            let keep = false;
+            let r = if keep {
+                Ok(Value::Null)
+            } else {
+                let r = session.run(if redo { "edit.redo" } else { "edit.undo" }, &json!({}));
+                self.flush(session);
+                r
+            };
+            let mut h = hist(&self.side.history);
+            h.driving = false;
+            h.writes.clear();
+            if h.settled.take() != Some(true) {
+                drop(h);
+                // craft-live kept it after all (the link broke between the check and the undo):
+                // the values go back to what the step wrote, under the same grant. A second op
+                // under one grant: the known exception to "one fenced op per grant" until R3
+                // carries the body's undo inside the op (review M-13, test-pinned).
+                let again: Vec<Write> = record.keys.iter().map(|(k, _, wrote)| (k.clone(), wrote.clone())).collect();
+                if let Err(e) = self.side.send(token, record.kind, &[], &again, true) {
+                    log::warn!("live: the values of an Undo that did not happen were not put back: {}", e.why().code());
+                }
+                return (r, true, Some(StepFailure::ReplicaBroken));
+            }
+        } else {
+            hist(&self.side.history).hist.moved(redo, &writes);
+        }
+        let keys: Vec<String> = writes.iter().map(|(k, _)| k.clone()).collect();
+        let (replica, blobs) = (&*self.side.extras, &*self.side.blobs);
+        let mut missing = Vec::new();
+        if let Err(e) = session.apply_remote(|d| missing = apply_extras(d, replica, &keys, blobs)) {
+            log::warn!("live: an Undo's values did not land in the window: {e}");
+        }
+        self.side.unresolved.extend(missing);
+        (Ok(json!({"step": "undone"})), true, None)
+    }
+
+    /// Test-util: craft-live keeps the next body undo of a step, as when the link breaks between
+    /// the driver's check and the undo (review M-13).
+    #[cfg(feature = "test-util")]
+    pub fn keep_next_body_undo(&mut self) {
+        self.keep_next_body_undo = true;
+    }
+
+    /// This editor's step history, for a host that records steps it published itself.
+    pub fn with_step_history<R>(&mut self, f: impl FnOnce(&mut StepHistory) -> R) -> R {
+        f(&mut hist(&self.side.history).hist)
     }
 
     /// Whether the newest save announced holds every local edit this replica made: each one
@@ -742,7 +1900,13 @@ impl<H: Hub> LiveEditing<H> {
 
     /// Checkpoint the shared document (the saver only): returns the state snapshotted. See
     /// the [module documentation](self) and `Live::checkpoint`.
+    ///
+    /// Refused while a value names a blob this replica could not read yet (review G-3): a file
+    /// written then would lack it. Try again once [`LiveEditing::unresolved_blobs`] is empty.
     pub fn checkpoint(&mut self) -> craft_collab::Result<Vec<u8>> {
+        if !self.side.unresolved.is_empty() {
+            return Err(craft_collab::Error::Hub(format!("{} step values wait for their blob", self.side.unresolved.len())));
+        }
         self.core.checkpoint()
     }
 
@@ -769,6 +1933,12 @@ impl<H: Hub> LiveEditing<H> {
     /// has not confirmed is kept for a copy first ([`LiveEditing::take_unmerged`]): the room is
     /// being left, so what was sent to it may never be ordered.
     pub fn end(&mut self, reason: &str) {
+        if self.step.as_ref().is_some_and(|d| !matches!(d.phase, Phase::Submitted(_))) {
+            // A step that has not run is dropped with the link: the host is told.
+            let token = self.step.as_ref().and_then(|d| if let Phase::Granted(t) = d.phase { Some(t) } else { None });
+            self.end_step(token, Some(StepFailure::LinkLost));
+        }
+        self.drop_queued(StepFailure::LinkLost);
         self.keep_unconfirmed();
         self.core.end(reason);
     }
@@ -898,6 +2068,7 @@ fn refusal_text(e: &MapError) -> &'static str {
             "parts" => "Headers and footers are locked during live editing.",
             _ => "This change can't be shared while others are editing.",
         },
+        MapError::Step { .. } => STEP_FAILED,
         MapError::Live(_) => PARTIAL,
     }
 }
@@ -953,13 +2124,31 @@ fn follow(old: &str, new: &str, at: usize) -> usize {
 /// The document a checkpoint's state holds, with everything that is not shared (styles,
 /// settings…) taken from `base` (the session's document). For the saver, which writes the file
 /// from this once the checkpoint is acknowledged.
+///
+/// It is [`crate::step::document_with_extras`] over the state's own `extras`: none in this
+/// collab-craft revision (R1 adds the root; `&live` is then the replica). A link's saver with
+/// steps on uses [`LiveEditing::document_from_checkpoint`] meanwhile.
 pub fn document_from_state(base: &Document, state: &[u8]) -> Result<Document, LiveError> {
     let live = LiveDoc::from_state(state)?;
-    let mut doc = base.clone();
+    Ok(crate::step::document_with_extras(base, &live, &MemExtras::default(), &NoBlobs))
+}
+
+/// Why [`LiveEditing::document_from_checkpoint`] gave no document.
+#[cfg(feature = "test-util")]
+#[derive(Debug, thiserror::Error)]
+pub enum CheckpointDocError {
+    #[error("the checkpoint did not read: {0}")]
+    State(LiveError),
+    /// Values name blobs the store has not given back yet: no file may be written now.
+    #[error("step values wait for their blob: {0:?}")]
+    Unresolved(Vec<String>),
+}
+
+/// Replace `doc`'s body with the one `live` holds.
+pub(crate) fn fill_body(doc: &mut Document, live: &LiveDoc) {
     doc.body.clear();
-    let mut map = LiveMap::new(&doc, 0);
+    let mut map = LiveMap::new(doc, 0);
     let all: Vec<BlockChange> = live.order().into_iter().enumerate().map(|(at, id)| BlockChange::Inserted { at, id }).collect();
-    map.apply_changes(&mut doc, &live, &all);
+    map.apply_changes(doc, live, &all);
     doc.ensure_nonempty();
-    Ok(doc)
 }

@@ -1,0 +1,201 @@
+//! How live editing runs each command: shared as it goes, or as a step.
+//!
+//! Nothing is left out. A command whose edit the body mapping shares on its own
+//! ([`SHAREABLE`](crate::SHAREABLE)) runs at once, as before. Every other command that changes
+//! the document runs as a **step**: a short room-wide lock (scope `doc/step`), the command run
+//! once on the whole document, and its change (body ops plus `extras` values, see
+//! [`crate::extras`]) sent as one ordered op. The difference between [`Class::Step`] and
+//! [`Class::Generic`] is only how well it is known: a `Step` command has its own convergence and
+//! saved-file tests (lanes W4a-d add them, each in its own block of [`STEP`]); a `Generic` one
+//! is covered by the command sweep alone. Both run the same way.
+//!
+//! A command that changes nothing (`CommandSpec::mutates` false) is [`Class::View`] and always
+//! runs.
+
+use wordcraft_engine::Registry;
+
+/// How live editing runs a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Class {
+    /// Changes nothing: runs at once, live or not.
+    View,
+    /// Its edit is shared as it goes ([`SHAREABLE`](crate::SHAREABLE)).
+    Shared,
+    /// Runs as a step and has tests of its own ([`STEP`]).
+    Step,
+    /// Runs as a step whose command may take longer than the usual lease ([`STEP_SLOW`]): the
+    /// relay gives it the long lease.
+    StepSlow,
+    /// Runs as a step through the generic before/after difference; covered by the sweep.
+    Generic,
+}
+
+impl Class {
+    /// Whether the command runs as a step.
+    pub fn is_step(self) -> bool {
+        matches!(self, Class::Step | Class::StepSlow | Class::Generic)
+    }
+}
+
+/// Commands classed as steps with their own tests. Each command lane keeps its rows in its own
+/// block, so merges stay trivial. A command here that is also in
+/// [`SHAREABLE`](crate::SHAREABLE) is shared: the shared list wins.
+pub const STEP: &[&str] = &[
+    // W1: the first commands the exclusive-steps design names (page numbers, headers and
+    // footers, page setup, lists, tables, styles), tested in `tests/it/step.rs`.
+    "insert.pageNumber",
+    "insert.header",
+    "insert.footer",
+    "layout.margins",
+    "layout.orientation",
+    "layout.size",
+    "layout.columns",
+    "layout.break",
+    "para.bullets",
+    "para.numbering",
+    "insert.table",
+    "styles.create",
+    "styles.modify",
+    // W4a: layout and page numbers.
+    // W4b: lists.
+    // W4c: tables and pictures.
+    // W4d: styles, links, fields, header and footer presets.
+];
+
+/// Steps whose command lays the whole document out, or updates every field: they get the long
+/// lease. Also classed by [`class_of`] when not in [`STEP`].
+pub const STEP_SLOW: &[&str] = &[
+    "references.toc",
+    "references.updateToc",
+    "references.updateFields",
+    "references.updateFigures",
+    "references.updateIndex",
+    "references.updateAuthorities",
+    "layout.fitOnePage",
+    "document.setText",
+    "styles.copyFrom",
+];
+
+/// Whether command `id` can bring new bytes (a picture, a file, a paste) that may go to the blob
+/// store under its grant: it asks for the long lease (review G-3).
+pub fn may_upload(id: &str) -> bool {
+    kind_of(id) == "picture" || id.starts_with("edit.paste") || ["picture", "image", "media", "object", "file"].iter().any(|w| id.contains(w))
+}
+
+/// The class of command `id` in `registry`. An id the registry does not know is
+/// [`Class::Generic`]: it may change anything, so it may only run as a step.
+pub fn class_of(registry: &Registry, id: &str) -> Class {
+    match registry.get(id) {
+        Some(spec) if !spec.mutates => Class::View,
+        _ if crate::is_shareable(id) => Class::Shared,
+        _ if STEP_SLOW.contains(&id) => Class::StepSlow,
+        _ if STEP.contains(&id) => Class::Step,
+        _ => Class::Generic,
+    }
+}
+
+/// The step `kind` of each command (design 4.1): an exact id, or a whole family as `family.*`.
+/// [`kind_of`] takes the first row that matches; the exact ids come first. Every family of the
+/// registry has a row (test `every_command_has_a_step_kind`).
+pub const KINDS: &[(&str, &str)] = &[
+    // Insert, by what it inserts.
+    ("insert.table", "table"),
+    ("insert.picture", "picture"),
+    ("insert.shape", "picture"),
+    ("insert.chart", "picture"),
+    ("insert.textBox", "picture"),
+    ("insert.equation", "picture"),
+    ("insert.canvas", "picture"),
+    ("insert.smartArt", "picture"),
+    ("insert.wordArt", "picture"),
+    ("insert.icon", "picture"),
+    ("insert.object", "picture"),
+    ("insert.signatureLine", "picture"),
+    ("insert.horizontalLine", "picture"),
+    ("insert.header", "headers"),
+    ("insert.footer", "headers"),
+    ("insert.createHeader", "headers"),
+    ("insert.createFooter", "headers"),
+    ("insert.removeHeader", "headers"),
+    ("insert.removeFooter", "headers"),
+    ("insert.removeEmptyHeaders", "headers"),
+    ("insert.pageNumber", "layout"),
+    ("insert.pageBreak", "layout"),
+    ("insert.blankPage", "layout"),
+    ("insert.coverPage", "layout"),
+    ("insert.crossReference", "refs"),
+    ("insert.field", "refs"),
+    ("insert.dateField", "refs"),
+    ("insert.timeField", "refs"),
+    ("insert.pageField", "refs"),
+    ("insert.docProperty", "refs"),
+    ("insert.link", "refs"),
+    ("insert.removeLink", "refs"),
+    ("insert.bookmark", "refs"),
+    ("insert.deleteBookmark", "refs"),
+    // Paragraph commands that are list or style changes.
+    ("para.bullets", "lists"),
+    ("para.numbering", "lists"),
+    ("para.defineBullet", "lists"),
+    ("para.defineNumber", "lists"),
+    ("para.multilevel", "lists"),
+    ("para.listLevel", "lists"),
+    ("para.restartNumbering", "lists"),
+    ("para.setNumberingValue", "lists"),
+    ("para.heading1", "styles"),
+    ("para.heading2", "styles"),
+    ("para.heading3", "styles"),
+    ("format.charStyle", "styles"),
+    ("review.restrict", "document"),
+    // Whole families.
+    ("layout.*", "layout"),
+    ("hf.*", "headers"),
+    ("styles.*", "styles"),
+    ("design.*", "styles"),
+    ("list.*", "lists"),
+    ("table.*", "table"),
+    ("picture.*", "picture"),
+    ("arrange.*", "picture"),
+    ("shape.*", "picture"),
+    ("draw.*", "picture"),
+    ("canvas.*", "picture"),
+    ("chart.*", "picture"),
+    ("smartArt.*", "picture"),
+    ("wordArt.*", "picture"),
+    ("object.*", "picture"),
+    ("equation.*", "picture"),
+    ("references.*", "refs"),
+    ("fields.*", "refs"),
+    ("mailings.*", "refs"),
+    ("review.*", "review"),
+    ("insert.*", "document"),
+    ("para.*", "document"),
+    ("format.*", "document"),
+    ("text.*", "document"),
+    ("edit.*", "document"),
+    ("outline.*", "document"),
+    ("file.*", "document"),
+    ("document.*", "document"),
+    ("view.*", "document"),
+    ("caret.*", "document"),
+    ("select.*", "document"),
+    ("developer.*", "document"),
+    ("tools.*", "document"),
+    ("readAloud.*", "document"),
+    ("font.*", "document"),
+    ("test.*", "document"),
+    ("proof.*", "document"),
+    ("link.*", "refs"),
+];
+
+/// The [`KINDS`] row for command `id`, if one matches.
+pub fn kind_rule(id: &str) -> Option<(&'static str, &'static str)> {
+    let family = id.split('.').next().unwrap_or("");
+    KINDS.iter().copied().find(|(pat, _)| *pat == id || pat.strip_suffix(".*") == Some(family))
+}
+
+/// The step's `kind`, for the notice the other editors see ("{name} is changing {what}…"), from
+/// [`KINDS`]; `document` for a command no row names.
+pub fn kind_of(id: &str) -> &'static str {
+    kind_rule(id).map_or("document", |(_, kind)| kind)
+}

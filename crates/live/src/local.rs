@@ -129,8 +129,15 @@ impl LiveMap {
     /// [`LiveMap::local_updates`] once a space is known.
     pub(crate) fn diff(&mut self, live: &mut LiveDoc, before: &Document, after: &Document, command: &str) -> Result<LocalEdit, MapError> {
         check_shareable(before, after, command, &self.file_media)?;
+        Ok(self.body_ops(live, before, after))
+    }
+
+    /// The replica steps that take the body from `before` to `after`, with no check of what
+    /// changed: the caller checked it ([`check_shareable`], or [`crate::step::check_step`] under
+    /// a step fence).
+    pub(crate) fn body_ops(&mut self, live: &mut LiveDoc, before: &Document, after: &Document) -> LocalEdit {
         if same_body(before, after) {
-            return Ok(LocalEdit::default());
+            return LocalEdit::default();
         }
         if let Some(changed) = in_place(before, after) {
             // Typing and formatting: no block came or went, so the order is not needed.
@@ -140,7 +147,7 @@ impl LiveMap {
                     ops.reconcile(&have, &map::para_seed_with(p.pid, p, map::Pics { media: &after.media, file: &self.file_media }));
                 }
             }
-            return Ok(ops.out);
+            return ops.out;
         }
         let old = Ids::of(before, &self.tables);
         let mut ops = Ops::new(live);
@@ -152,7 +159,7 @@ impl LiveMap {
         let fresh = self.insert_new(&mut ops, &old, after, &mut want, &mut dirty);
         Self::update_kept(&mut ops, &old, after, &want, &fresh, &dirty, &self.file_media);
         self.tables = after.body.iter().zip(&want).filter(|(b, _)| b.as_table().is_some()).map(|(_, id)| *id).collect();
-        Ok(ops.out)
+        ops.out
     }
 
     /// The id each block of `after` should have, and the paragraphs that need a new one.

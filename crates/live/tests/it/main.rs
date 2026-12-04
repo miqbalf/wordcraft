@@ -14,6 +14,7 @@ mod commands;
 mod pump;
 #[cfg(feature = "native-hub")]
 mod relay;
+mod step;
 
 /// The dev stack's seed files (craft-office-nextcloud `dev/seed/*.md`, our own text), which it
 /// converts to `.docx` with `wordcraft-cli convert`.

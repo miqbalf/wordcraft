@@ -8101,6 +8101,7 @@ dependencies = [
  "craft-collab",
  "craft-live",
  "hmac",
+ "js-sys",
  "log",
  "serde",
  "serde_json",
