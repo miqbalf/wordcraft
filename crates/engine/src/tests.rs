@@ -14560,11 +14560,11 @@ fn horizontal_line_keeps_the_other_borders() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("Boxed"));
     let side = Border::single(0.5);
     if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut s.doc.body[0]) {
-        p.props.borders = Some(Borders { top: Some(side.clone()), left: Some(side.clone()), ..Default::default() });
+        p.props.borders = Some(Borders { top: Some(side), left: Some(side), ..Default::default() });
     }
     run(&mut s, "insert.horizontalLine", json!({}));
-    let b = s.doc.body[0].as_para().unwrap().props.borders.clone().unwrap();
-    assert_eq!((b.top, b.left), (Some(side.clone()), Some(side)));
+    let b = s.doc.body[0].as_para().unwrap().props.borders.unwrap();
+    assert_eq!((b.top, b.left), (Some(side), Some(side)));
     assert_eq!(b.bottom, Some(Border::single(1.5)));
 }
 

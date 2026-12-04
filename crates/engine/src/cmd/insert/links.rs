@@ -60,8 +60,8 @@ pub(crate) fn link_look(s: &mut Session) -> impl Fn(&mut CharProps) + use<> {
     move |c: &mut CharProps| match &direct {
         None => c.style = Some(ID.into()),
         Some(look) => {
-            c.color = look.color.clone();
-            c.underline = look.underline.clone();
+            c.color = look.color;
+            c.underline = look.underline;
         }
     }
 }
