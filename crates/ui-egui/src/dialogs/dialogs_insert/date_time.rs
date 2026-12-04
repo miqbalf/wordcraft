@@ -113,12 +113,21 @@ pub(super) fn date_time_ui(app: &mut WordApp, ui: &mut Ui, f: &mut DateTimeForm)
         });
     });
     ui.add_space(8.0);
-    ui.checkbox(&mut f.update, tl!("Update automatically"));
+    // A field can't be shared while others are editing: the date goes in as text, and the
+    // remembered choice is kept for later.
+    let live = app.live_link().is_some();
+    if live {
+        ui.add_enabled(false, egui::Checkbox::new(&mut false, tl!("Update automatically")));
+    } else {
+        ui.checkbox(&mut f.update, tl!("Update automatically"));
+    }
     ui.add_space(6.0);
     if ui.button(tl!("Set as Default")).clicked() {
         app.ui.date_time_format = f.format.clone();
         app.ui.date_time_language = f.language.clone();
-        app.ui.date_time_update = f.update;
+        if !live {
+            app.ui.date_time_update = f.update;
+        }
         f.status = Some(tl!("Default format saved."));
     }
     if let Some(status) = f.status {
@@ -129,7 +138,11 @@ pub(super) fn date_time_ui(app: &mut WordApp, ui: &mut Ui, f: &mut DateTimeForm)
     }
     let (ok, cancel) = buttons(ui, "OK", "Cancel", true);
     if ok {
-        match app.run("insert.dateTime", f.params()) {
+        let mut params = f.params();
+        if live {
+            params["update"] = json!(false);
+        }
+        match app.run("insert.dateTime", params) {
             Ok(_) => return true,
             Err(error) => {
                 f.error = Some(error.to_string());

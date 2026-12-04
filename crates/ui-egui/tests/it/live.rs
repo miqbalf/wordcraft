@@ -1280,3 +1280,62 @@ fn every_save_of_a_tracked_file_while_live_keeps_track_changes_on() {
     }
     assert!(!h.state().session.doc.settings.track_changes, "the window stays paused");
 }
+
+/// Date & Time remembers "Update automatically", but a field can't be shared while others are
+/// editing: the box is off and greyed, and OK inserts the date as text, which Bob gets.
+#[test]
+fn date_and_time_while_live_inserts_text_with_update_off() {
+    let relay = MemRelay::new();
+    let mut bob = Bob::join(&relay);
+    let (mut h, _hub) = alice_set_up(&relay, Access::Edit, true, Services::default(), |app| app.ui.date_time_update = true);
+    settle(&relay, &mut h, &mut bob);
+    h.state_mut().run("ui.dialog", json!({"name": "dateTime"})).unwrap();
+    h.run_steps(4);
+    assert!(h.get_by_label("Update automatically").accesskit_node().is_disabled(), "greyed while live");
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    settle(&relay, &mut h, &mut bob);
+    assert_ne!(bob.text(), "Hello world\nSecond", "the date reached Bob");
+    assert_eq!(bob.text(), alice_text(&mut h));
+    let fields = |d: &Document| {
+        d.body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .flat_map(|p| p.objects.iter())
+            .filter(|o| matches!(o, wordcraft_doc::para::InlineObject::Field { .. }))
+            .count()
+    };
+    assert_eq!(fields(&bob.s.doc), 0, "text, not a field");
+    assert!(h.state().ui.date_time_update, "the remembered choice is kept");
+}
+
+/// A file that allows only tracked changes is read-only while live: the status bar and the host
+/// say so, not "Live".
+#[test]
+fn a_tracked_changes_only_file_shows_read_only_while_live() {
+    let protected = {
+        let mut d = Document::from_text("Hello world\nSecond");
+        d.settings.track_changes = true;
+        d.settings.protection = Some("trackedChanges".into());
+        wordcraft_engine::io::save_bytes("plan.docx", &d).unwrap()
+    };
+    let relay = MemRelay::new();
+    let (services, reports) = recorded_reports();
+    let mut app = WordApp::new(Session::new(Document::new()), services);
+    app.ui.language = "en".into();
+    app.start_live(Box::new(relay.connect("alice", "Alice", true)), ROOM, &protected, "plan.docx", Access::Edit).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    for _ in 0..5 {
+        h.step();
+    }
+    assert!(matches!(status(&h), LiveStatus::Live { .. }), "in the room");
+    assert!(has_label(&h, "Read-only"), "the status bar says read-only");
+    assert_eq!(reports.borrow().last().map(|r| r.state), Some("readonly"));
+}

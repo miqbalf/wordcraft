@@ -553,6 +553,8 @@ impl WordApp {
             LiveStatus::Connecting => (tl!("Connecting…").to_string(), None),
             LiveStatus::Reconnecting => (tl!("Reconnecting…").to_string(), None),
             LiveStatus::ReadOnly => (tl!("Read-only").to_string(), None),
+            // In the room but not editing (a file that allows only tracked changes).
+            LiveStatus::Live { .. } if !link.editing.editable() => (tl!("Read-only").to_string(), None),
             LiveStatus::Live { .. } if link.editing.saver_missing() => (tl!(NOT_SAVING).to_string(), None),
             LiveStatus::Live { .. } => match &link.saved {
                 Some((_, secs)) => (i18n::fmt(tl!("Live · saved {time}"), &[("time", &crate::local_time::clock_time(*secs))]), None),
@@ -599,6 +601,7 @@ fn saves_the_file(id: &str) -> bool {
 fn report_of(link: &LiveLink) -> LiveReport {
     let (state, reason) = match link.editing.status() {
         LiveStatus::Connecting => ("connecting", None),
+        LiveStatus::Live { .. } if !link.editing.editable() => ("readonly", None),
         LiveStatus::Live { .. } => ("live", None),
         LiveStatus::ReadOnly => ("readonly", None),
         LiveStatus::Reconnecting => ("reconnecting", None),
