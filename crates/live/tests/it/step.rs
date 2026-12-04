@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use wordcraft_doc::{Document, Path, Pos, StoryRef};
 use wordcraft_engine::io::{open_bytes, save_bytes};
 use wordcraft_engine::{Selection, Session};
-use wordcraft_live::extras::{self, ExtrasError};
-use wordcraft_live::step::{ExtrasReplica, MemExtras, StepRecord, apply_extras, as_entries, document_with_extras};
+use wordcraft_live::extras::{self, ExtrasError, NoBlobs, Opts};
+use wordcraft_live::step::{ExtrasReplica, MemExtras, StepRecord, apply_extras, document_with_extras, write_step};
 use wordcraft_live::{Class, LiveMap, assign_seed_pids, class_of, seed_blocks, share_pids};
 
 use super::{Edits, Watch};
@@ -410,6 +410,8 @@ struct Sent {
     body: Vec<Vec<u8>>,
     extras: Option<Vec<u8>>,
     writes: Vec<extras::Write>,
+    /// Its record for Undo, made as its values were written.
+    record: StepRecord,
 }
 
 impl Ed {
@@ -438,8 +440,10 @@ impl Ed {
             return Err(format!("the replica refused steps: {:?}", edit.body.failed));
         }
         share_pids(&mut self.s, &edit.body).map_err(|e| e.to_string())?;
-        let extras = if edit.extras.is_empty() { None } else { Some(self.extras.set_extras(&as_entries(&edit.extras)).map_err(|e| e.to_string())?) };
-        Ok(Some(Sent { body: edit.body.updates, extras, writes: edit.extras }))
+        let body = !edit.body.updates.is_empty();
+        let (update, record) = write_step(&mut self.extras, wordcraft_live::kind_of(id), &edit.extras, body).map_err(|e| e.to_string())?;
+        let extras = if edit.extras.is_empty() { None } else { Some(update) };
+        Ok(Some(Sent { body: edit.body.updates, extras, writes: edit.extras, record }))
     }
 
     /// Take another editor's step: its `extras` first, then its body.
@@ -447,7 +451,7 @@ impl Ed {
         if let Some(u) = &sent.extras {
             let keys = self.extras.receive(u).unwrap();
             let replica = &self.extras;
-            self.s.apply_remote(|d| apply_extras(d, replica, &keys)).unwrap();
+            self.s.apply_remote(|d| apply_extras(d, replica, &keys, &NoBlobs)).unwrap();
         }
         for u in &sent.body {
             let remote = self.map.receive(&mut self.live, u).unwrap();
@@ -561,7 +565,7 @@ fn candidates(desc: &str) -> Vec<Value> {
 
 /// Hand-picked parameters for commands whose description alone does not make them change
 /// anything on the fixture.
-fn known(id: &str) -> Vec<Value> {
+fn known(id: &str, file: &Document) -> Vec<Value> {
     let comment = |extra: Value| -> Vec<Value> {
         (0..3)
             .map(|i| {
@@ -575,7 +579,20 @@ fn known(id: &str) -> Vec<Value> {
         "insert.pageNumber" => vec![json!({"position": "bottom", "align": "center"})],
         "insert.header" | "insert.footer" => vec![json!({"preset": "blank"})],
         "insert.table" => vec![json!({"rows": 2, "cols": 2})],
-        "insert.createHeader" | "insert.createFooter" => vec![json!({"page": 0})],
+        "insert.createHeader" | "insert.createFooter" => vec![json!({"page": 0}), json!({})],
+        "layout.pageSetup" => {
+            let mut section = serde_json::to_value(&file.last_section).unwrap_or_default();
+            if let Some(m) = section.get_mut("marginTop") {
+                *m = json!(50.0);
+            }
+            vec![json!({ "section": section })]
+        }
+        "table.modifyStyle" => vec![json!({"style": "Swept", "name": "Swept again"})],
+        "table.deleteStyle" => vec![json!({"style": "Swept"})],
+        "outline.level" => vec![json!({"level": 2}), json!({"level": "body"})],
+        "chart.editData" => vec![json!({"categories": ["North", "South"]})],
+        "arrange.wrapText" => vec![json!({"side": "left"})],
+        "insert.icon" => vec![json!({"id": "heart"}), json!({"query": "heart"})],
         "insert.crossReference" => vec![json!({"to": "heading", "target": "Why share a studio?"}), json!({"to": "bookmark", "target": "mark"})],
         "insert.deleteBookmark" => vec![json!({"name": "mark"})],
         "insert.quickParts" | "insert.autoText" => vec![json!({"save": "Part", "in": "document"})],
@@ -633,6 +650,31 @@ fn known(id: &str) -> Vec<Value> {
     }
 }
 
+/// What runs before a command so it has something to change (a header to create needs none
+/// there yet): made on the file both editors open, not part of the step.
+fn prep(id: &str) -> Option<(&'static str, Value)> {
+    match id {
+        "insert.createHeader" => Some(("insert.removeHeader", json!({}))),
+        "insert.createFooter" => Some(("insert.removeFooter", json!({}))),
+        "table.modifyStyle" | "table.deleteStyle" => Some(("table.newStyle", json!({"name": "Swept"}))),
+        "fields.unlock" => Some(("fields.lock", json!({}))),
+        "arrange.wrapText" => Some(("arrange.wrap", json!({"wrap": "square"}))),
+        "picture.reset" => Some(("picture.color", json!({"mode": "grayscale"}))),
+        _ => None,
+    }
+}
+
+/// `file` with `prep` run on it at `sel` (saved and opened again, as a file is), or `file`.
+fn prepared(file: &Document, id: &str, sel: &Selection) -> Document {
+    let Some((cmd, params)) = prep(id) else { return file.clone() };
+    let mut s = Session::new(file.clone());
+    s.sel = sel.clone();
+    if s.run(cmd, &params).is_err() {
+        return file.clone();
+    }
+    open_bytes("file.docx", &save_bytes("file.docx", &s.doc).unwrap()).unwrap()
+}
+
 /// One command's outcome in the sweep.
 #[derive(Debug)]
 enum Outcome {
@@ -645,9 +687,10 @@ enum Outcome {
 /// Run `id` on the fixture in each context with each parameter set until it changes the
 /// document; apply its step on a second editor; compare both saved files and a late joiner's.
 fn sweep_one(file: &Document, id: &str, desc: &str) -> Result<Outcome, String> {
-    let mut params = known(id);
+    let mut params = known(id, file);
     params.extend(candidates(desc));
     for (context, sel) in contexts(file) {
+        let file = &prepared(file, id, &sel);
         for p in &params {
             let mut a = Ed::join(file, 1);
             a.s.sel = sel.clone();
@@ -660,7 +703,7 @@ fn sweep_one(file: &Document, id: &str, desc: &str) -> Result<Outcome, String> {
             // from the room.
             let mut base = file.clone();
             assign_seed_pids(&mut base);
-            let joiner = document_with_extras(&base, &b.live, &b.extras);
+            let joiner = document_with_extras(&base, &b.live, &b.extras, &NoBlobs);
             same_saved(&a.s.doc, &joiner).map_err(|e| format!("{what}: a late joiner: {e}"))?;
             return Ok(Outcome::Converged { context, keys: sent.writes.len() });
         }
@@ -715,9 +758,24 @@ fn every_command_that_was_off_converges_as_a_step() {
     eprintln!("converged: {converged:#?}");
     eprintln!("unchanged: {unchanged:?}");
     assert!(failures.is_empty(), "{} commands did not converge as steps:\n{}", failures.len(), failures.join("\n"));
-    // Most commands change the fixture with what is tried; the rest need a pointer drag on the
-    // laid-out page, the clipboard ring, a mail merge data source or a second call.
-    assert!(converged.len() * 3 > APPENDIX_A.len() * 2, "the sweep reaches most commands ({} of {})", converged.len(), APPENDIX_A.len());
+    // The commands the sweep does not reach are pinned, one a line: a command that joins the
+    // list (it stopped changing the fixture) or leaves it fails here until the list is blessed
+    // with `WORDCRAFT_BLESS_SWEEP=1` and the change reviewed. Why each is not reached is in
+    // REPORT-W1.md (a pointer drag, the clipboard ring, a mail merge source, a second call).
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it/step-unchanged.txt");
+    let now = unchanged.join("\n") + "\n";
+    if std::env::var_os("WORDCRAFT_BLESS_SWEEP").is_some() {
+        std::fs::write(&path, &now).unwrap();
+    }
+    let pinned = std::fs::read_to_string(&path).unwrap_or_default();
+    let (was, is): (Vec<&str>, Vec<&str>) = (pinned.lines().collect(), now.lines().collect());
+    let joined: Vec<&&str> = is.iter().filter(|c| !was.contains(c)).collect();
+    let left: Vec<&&str> = was.iter().filter(|c| !is.contains(c)).collect();
+    assert!(
+        joined.is_empty() && left.is_empty(),
+        "the commands the sweep does not reach changed: now unchanged {joined:?}, now reached {left:?} ({})",
+        path.display()
+    );
 }
 
 /// No command that edits is left out: every one is shared, or runs as a step.
@@ -888,9 +946,10 @@ fn kept_markup_never_outlives_a_remote_value() {
     }
 }
 
-/// The JSON shape of the `extras` values is pinned for [`extras::EXTRAS_FORMAT`]: a change of
-/// shape without a bump of the format would let two builds read each other's values wrongly in
-/// one room. Bless a deliberate change (after the bump) with `WORDCRAFT_BLESS_EXTRAS=1`.
+/// The JSON shape of the `extras` values of the fixture is pinned for
+/// [`extras::EXTRAS_FORMAT`] (the encoding: keys, entries, bytes); the types themselves are
+/// pinned from their declarations by `extras_types_are_pinned`. Bless a deliberate change
+/// (after the bump) with `WORDCRAFT_BLESS_EXTRAS=1`.
 #[test]
 fn extras_shape_is_pinned() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/it/extras-shape-x{}.txt", extras::EXTRAS_FORMAT));
@@ -913,10 +972,11 @@ fn undo_of_a_step_puts_back_or_is_refused() {
     let before = a.s.doc.clone();
     let sent = a.step("layout.orientation", &json!({"value": "landscape"})).unwrap().expect("a page turn");
     // The record is made over the values before the step: none were in `extras` yet.
-    let record = StepRecord::new("layout", &sent.writes, &MemExtras::default());
+    let record = sent.record.clone();
+    assert!(record.keys.iter().all(|(_, was, _)| was.is_none()), "{record:?}");
     b.receive(&sent);
     // Nobody wrote since: the undo puts the file's page back.
-    let undo = record.undo(&a.extras, &file).unwrap();
+    let undo = record.undo(&a.extras, &file, Opts::plain()).unwrap();
     let mut probe = a.s.doc.clone();
     for (k, v) in &undo {
         extras::apply(&mut probe, k, v).unwrap();
@@ -925,5 +985,259 @@ fn undo_of_a_step_puts_back_or_is_refused() {
     // Bob changes the margins (the same key) in a step of his own: Alice's undo is refused.
     let theirs = b.step("layout.margins", &json!({"top": 20, "bottom": 20, "left": 20, "right": 20})).unwrap().expect("new margins");
     a.receive(&theirs);
-    assert_eq!(record.undo(&a.extras, &file), Err("layout"));
+    assert_eq!(record.undo(&a.extras, &file, Opts::plain()), Err("layout"));
+}
+
+/// W1-2: twelve style entries with one id, changed, removed and added, keep apart whatever order
+/// their values arrive in: a step's writes shuffled, and every value over the file (a late
+/// joiner's BTreeMap order puts `#10` before `#2`).
+#[test]
+fn twelve_twins_in_any_order_land_the_same() {
+    let mut file = fixture();
+    let twin = file.styles.styles.iter().find(|s| s.id == "Quote").cloned().unwrap();
+    for i in 0..11 {
+        let mut t = twin.clone();
+        t.name = format!("Quote {i}");
+        Arc::make_mut(&mut file.styles).styles.push(t);
+    }
+    let cases: Vec<(&str, Box<dyn Fn(&mut Document)>)> = vec![
+        (
+            "rename the last three",
+            Box::new(|d: &mut Document| {
+                let sheet = Arc::make_mut(&mut d.styles);
+                let at: Vec<usize> = sheet.styles.iter().enumerate().filter(|(_, s)| s.id == "Quote").map(|(i, _)| i).collect();
+                for i in &at[at.len() - 3..] {
+                    sheet.styles[*i].name = format!("Renamed {i}");
+                }
+            }),
+        ),
+        (
+            "drop the last five",
+            Box::new(|d: &mut Document| {
+                let sheet = Arc::make_mut(&mut d.styles);
+                for _ in 0..5 {
+                    let i = sheet.styles.iter().rposition(|s| s.id == "Quote").unwrap();
+                    sheet.styles.remove(i);
+                }
+            }),
+        ),
+        (
+            "add four more",
+            Box::new(move |d: &mut Document| {
+                let sheet = Arc::make_mut(&mut d.styles);
+                for i in 0..4 {
+                    let mut t = sheet.styles.iter().find(|s| s.id == "Quote").cloned().unwrap();
+                    t.name = format!("Added {i}");
+                    sheet.styles.push(t);
+                }
+            }),
+        ),
+    ];
+    for (what, change) in cases {
+        let mut after = file.clone();
+        change(&mut after);
+        let writes = extras::diff(&file, &after).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let mut rng = super::Rng(7);
+        for round in 0..8 {
+            let mut shuffled = writes.clone();
+            for i in (1..shuffled.len()).rev() {
+                shuffled.swap(i, rng.below(i + 1));
+            }
+            let mut copy = file.clone();
+            let skipped = extras::overlay(&mut copy, shuffled.iter().map(|(k, v)| (k.as_str(), v)));
+            assert!(skipped.is_empty(), "{what}: {skipped:?}");
+            assert_eq!(copy.changed_outside_body(&after), None, "{what}, order {round}");
+        }
+        // A late joiner: every value of the room over the file, in key order.
+        let mut all: std::collections::BTreeMap<String, Value> = extras::all(&file).unwrap().into_iter().collect();
+        all.extend(writes.iter().cloned());
+        let mut joiner = file.clone();
+        extras::overlay(&mut joiner, all.iter().map(|(k, v)| (k.as_str(), v)));
+        assert_eq!(joiner.changed_outside_body(&after), None, "{what}: a late joiner");
+    }
+}
+
+/// W1-8: a style whose id is `_defaults` (a file can name one so) is a style like any other,
+/// never the sheet's defaults key.
+#[test]
+fn a_style_named_like_an_order_key_is_its_own_entry() {
+    let file = fixture();
+    let mut after = file.clone();
+    let mut odd = file.styles.styles.iter().find(|s| s.id == "Quote").cloned().unwrap();
+    odd.id = "_defaults".into();
+    Arc::make_mut(&mut after.styles).styles.push(odd);
+    let writes = extras::diff(&file, &after).unwrap();
+    let keys: Vec<&str> = writes.iter().map(|w| w.0.as_str()).collect();
+    assert!(keys.contains(&"style/%5Fdefaults"), "{keys:?}");
+    // The undo's way back for that key is the file's: no such style.
+    assert_eq!(extras::value_of(&file, "style/%5Fdefaults", Opts::plain()).unwrap(), Value::Null);
+    assert!(extras::value_of(&file, "style/_defaults", Opts::plain()).unwrap().get("order").is_some());
+}
+
+/// W1-3: bytes over 256 KiB go to the blob store and only their reference is written; every
+/// replica reads them back from it.
+#[test]
+fn large_bytes_go_to_the_blob_store() {
+    let file = fixture();
+    let blobs = extras::MemBlobs::default();
+    let mut after = file.clone();
+    after.media.insert("big.png".into(), Arc::new(vec![7; extras::INLINE_MAX + 1]));
+    after.media.insert("small.png".into(), Arc::new(vec![8; 100]));
+    let opts = Opts { blobs: &blobs, inline_max: extras::INLINE_MAX, carried: None };
+    let writes = extras::diff_with(&file, &after, opts).unwrap();
+    let big = &writes.iter().find(|w| w.0 == "media/big.png").unwrap().1;
+    assert_eq!(big["len"], json!(extras::INLINE_MAX + 1), "{big}");
+    assert!(writes.iter().find(|w| w.0 == "media/small.png").unwrap().1.is_string());
+    assert_eq!(blobs.len(), 1);
+    let mut copy = file.clone();
+    for (k, v) in &writes {
+        extras::apply_with(&mut copy, k, v, &blobs).unwrap();
+    }
+    assert_eq!(copy.changed_outside_body(&after), None);
+    assert!(matches!(extras::apply(&mut file.clone(), "media/big.png", big), Err(ExtrasError::Read { .. })), "no store, no bytes");
+}
+
+/// W1-9: every registered command has a step kind from the table (design 4.1).
+#[test]
+fn every_command_has_a_step_kind() {
+    let registry = wordcraft_engine::cmd::registry();
+    for spec in registry.all() {
+        assert!(wordcraft_live::gate::kind_rule(spec.id).is_some(), "{} has no row in gate::KINDS", spec.id);
+    }
+    let expect = [
+        ("insert.table", "table"),
+        ("insert.picture", "picture"),
+        ("insert.shape", "picture"),
+        ("insert.chart", "picture"),
+        ("insert.textBox", "picture"),
+        ("insert.equation", "picture"),
+        ("table.style", "table"),
+        ("table.newStyle", "table"),
+        ("insert.header", "headers"),
+        ("insert.pageNumber", "layout"),
+        ("layout.margins", "layout"),
+        ("para.bullets", "lists"),
+        ("styles.modify", "styles"),
+        ("design.theme", "styles"),
+        ("references.toc", "refs"),
+        ("review.newComment", "review"),
+        ("document.setText", "document"),
+    ];
+    for (id, kind) in expect {
+        assert_eq!(wordcraft_live::kind_of(id), kind, "{id}");
+    }
+    let kinds = ["layout", "headers", "styles", "lists", "table", "picture", "refs", "review", "document"];
+    for id in APPENDIX_A {
+        assert!(kinds.contains(&wordcraft_live::kind_of(id)), "{id}");
+    }
+}
+
+/// X-2: the refusals of a step's mapping read as the shared failure codes.
+#[test]
+fn step_refusals_have_failure_codes() {
+    use wordcraft_live::{MapError, StepFailure};
+    let not_exact = MapError::Step { command: "x".into(), why: ExtrasError::NotExact("styles") };
+    assert_eq!(StepFailure::of_map_error(&not_exact), Some(StepFailure::NotShared));
+    assert_eq!(StepFailure::of_map_error(&MapError::NoSpace { command: "x".into() }), Some(StepFailure::NotShared));
+    assert_eq!(StepFailure::NotShared.code(), "not_shared");
+    assert_eq!(StepFailure::TooLarge.text_key(None), "That change is too large to make while others are editing.");
+    assert_eq!(StepFailure::NotShared.text_key(None), wordcraft_live::STEP_FAILED);
+}
+
+/// W1-4: the types of every `extras` value are pinned for [`extras::EXTRAS_FORMAT`], read from
+/// their declarations (every serde type of `wordcraft-doc`, each field and variant with its
+/// serde attributes), not from a fixture: a field or variant added, renamed or retyped fails
+/// here until the format is bumped. Bless the new format's list (never an old one) with
+/// `WORDCRAFT_BLESS_EXTRAS=1`.
+#[test]
+fn extras_types_are_pinned() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../doc/src");
+    let now = serde_types(&dir).join("\n") + "\n";
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/it/extras-types-x{}.txt", extras::EXTRAS_FORMAT));
+    if std::env::var_os("WORDCRAFT_BLESS_EXTRAS").is_some() && !path.exists() {
+        std::fs::write(&path, &now).unwrap();
+    }
+    let pinned = std::fs::read_to_string(&path).unwrap_or_default();
+    if pinned != now {
+        let (was, is): (Vec<&str>, Vec<&str>) = (pinned.lines().collect(), now.lines().collect());
+        let gone: Vec<&&str> = was.iter().filter(|l| !is.contains(l)).take(5).collect();
+        let new: Vec<&&str> = is.iter().filter(|l| !was.contains(l)).take(5).collect();
+        panic!(
+            "the types of the extras values changed: bump EXTRAS_FORMAT, then bless the new list with WORDCRAFT_BLESS_EXTRAS=1 ({})\ngone: {gone:#?}\nnew: {new:#?}",
+            path.display()
+        );
+    }
+}
+
+/// Every serde type declared under `dir`, one a line: `file: item` with its serde attributes,
+/// fields and variants, comments and spacing left out; and each hand-written `Serialize` or
+/// `Deserialize` impl.
+fn serde_types(dir: &std::path::Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+    let mut out = Vec::new();
+    for f in files {
+        let name = f.strip_prefix(dir).unwrap().display().to_string();
+        let text = std::fs::read_to_string(&f).unwrap();
+        let lines: Vec<String> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//"))
+            .map(|l| match l.find(" //") {
+                Some(i) if l[..i].matches('"').count() % 2 == 0 => l[..i].trim_end().to_owned(),
+                _ => l.to_owned(),
+            })
+            .collect();
+        let mut i = 0;
+        while i < lines.len() {
+            let l = &lines[i];
+            let derive = l.starts_with("#[derive(") && (l.contains("Serialize") || l.contains("Deserialize"));
+            let by_hand = l.starts_with("impl") && (l.contains("Deserialize<'de> for") || l.contains("Serialize for"));
+            if !derive && !by_hand {
+                i += 1;
+                continue;
+            }
+            let mut item = Vec::new();
+            if derive {
+                item.push(format!("derive({}{})", if l.contains("Serialize") { "S" } else { "" }, if l.contains("Deserialize") { "D" } else { "" }));
+                i += 1;
+            }
+            let (mut depth, mut opened) = (0i32, false);
+            while i < lines.len() {
+                let l = &lines[i];
+                i += 1;
+                if !l.starts_with("#[derive(") {
+                    item.push(l.clone());
+                }
+                depth += l.matches('{').count() as i32 - l.matches('}').count() as i32;
+                opened |= l.contains('{');
+                let header = l.contains("struct ") || l.contains("enum ") || by_hand;
+                if (opened && depth <= 0) || (!opened && header && l.ends_with(';')) {
+                    break;
+                }
+            }
+            if by_hand {
+                out.push(format!("{name}: {}", item.first().cloned().unwrap_or_default()));
+                out.push(format!("{name}:   body {:016x}", fnv(&item.join(" "))));
+            } else {
+                out.push(format!("{name}: {}", item.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")));
+            }
+        }
+    }
+    out
+}
+
+fn fnv(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
