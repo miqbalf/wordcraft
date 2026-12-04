@@ -92,12 +92,15 @@ mod check;
 #[cfg(feature = "native-hub")]
 pub mod desktop;
 mod diff;
+pub mod extras;
+pub mod gate;
 mod local;
 pub mod map;
 mod ops;
 mod remote;
 pub mod session;
 mod shareable;
+pub mod step;
 mod unmerged;
 /// An in-memory relay for host tests (craft-live's); feature `test-util`, never in a release build.
 #[cfg(feature = "test-util")]
@@ -109,13 +112,15 @@ use craft_collab::{BlockChange, LiveDoc, LiveError};
 use wordcraft_doc::Document;
 use wordcraft_engine::{CmdError, Session};
 
+pub use gate::{Class, class_of, kind_of};
 pub use map::{RECOVERED_STYLE, RECOVERED_STYLE_ID, assign_seed_pids, seed_blocks, seed_ids, write_pids};
 pub use session::{
     Access, ENDED_KIND, LIST_AND, LiveEditing, LiveFail, LiveNotice, LiveStatus, NOT_PASTED, NOTICE_KIND, PASTE_ITEM_CONTEXT, PASTE_REFUSED,
-    PASTED_AS_TEXT, PASTED_ITEMS, PASTED_WITHOUT_FORMATTING, PICTURE_SHRUNK, PasteNotice, Peer, SAVED_KIND, SERVICE_UID, SaveEvent, Tap, Word,
-    document_from_state, paste_notice,
+    PASTED_AS_TEXT, PASTED_ITEMS, PASTED_WITHOUT_FORMATTING, PICTURE_SHRUNK, PasteNotice, Peer, SAVED_KIND, SERVICE_UID, STEP_FAILED, SaveEvent, Tap,
+    Word, document_from_state, paste_notice,
 };
 pub use shareable::{SHAREABLE, is_shareable};
+pub use step::{ExtrasReplica, MemExtras, StepEdit, StepHistory, StepRecord, check_step, document_with_extras};
 pub use unmerged::{FULL_TEXT, UNMERGED_TEXT, UnmergedCopy};
 
 /// How many removals and moves a peer remembers for recovering and forwarding text.
@@ -145,6 +150,10 @@ pub enum MapError {
     /// The command changed something live editing does not share. Put `before` back.
     #[error("{command} is not available while editing live: {reason:?}")]
     NotShareable { command: String, reason: Refusal },
+    /// A step's change outside the body could not be carried exactly by `extras` values
+    /// ([`step::check_step`]). Nothing was sent: put `before` back.
+    #[error("{command} could not be shared as a step: {why}")]
+    Step { command: String, why: extras::ExtrasError },
 }
 
 impl MapError {
@@ -152,7 +161,7 @@ impl MapError {
     /// edit's `before`.
     pub fn refused(&self) -> Option<&str> {
         match self {
-            MapError::NoSpace { command } | MapError::NotShareable { command, .. } => Some(command),
+            MapError::NoSpace { command } | MapError::NotShareable { command, .. } | MapError::Step { command, .. } => Some(command),
             MapError::Live(_) => None,
         }
     }

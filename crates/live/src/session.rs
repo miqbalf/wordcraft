@@ -52,7 +52,13 @@ use serde_json::{Value, json};
 use wordcraft_doc::Document;
 use wordcraft_engine::{CmdError, EditObserver, Registry, Session};
 
+use crate::gate::{Class, class_of};
+use crate::step::StepHistory;
 use crate::{LiveMap, LocalEdit, MapError, Refusal, assign_seed_pids, is_shareable, seed_blocks, share_pids};
+
+/// The holder's text when a step could not be made: the lock was lost or timed out, the link
+/// dropped, the relay refused it, or its change could not be carried exactly.
+pub const STEP_FAILED: &str = "That change could not be made, try again.";
 
 /// The notice after a paste that brought pictures and tables, which live editing does not
 /// share: their text came in ([`crate::SHAREABLE`]). See [`paste_notice`] for every case.
@@ -360,6 +366,12 @@ pub struct LiveEditing<H: Hub> {
     pastes: Vec<PasteNotice>,
     /// How many of them compared the body with the shared copy ([`LiveEditing::compared`]).
     compared: u64,
+    /// Whether the room takes steps now (the relay's `Joined.step.available` and `RoomCaps`,
+    /// lane R3): off until the relay says so, and then every command that is not shared runs as
+    /// a step instead of being refused.
+    steps: bool,
+    /// Which of this editor's edits were steps, for Undo and Redo ([`LiveEditing::class`]).
+    history: StepHistory,
 }
 
 /// A clock both this link and its core read.
@@ -409,6 +421,8 @@ impl<H: Hub> LiveEditing<H> {
             checks: 0,
             pastes: Vec::new(),
             compared: 0,
+            steps: false,
+            history: StepHistory::default(),
         })
     }
 
@@ -645,11 +659,48 @@ impl<H: Hub> LiveEditing<H> {
     /// Whether command `command_id` may run now: a command that changes nothing always may;
     /// one that edits only while [`editable`](Self::editable) and only when its edit is
     /// shared ([`is_shareable`]).
+    ///
+    /// Once the room takes steps ([`LiveEditing::set_steps_available`]), every other command
+    /// that edits may run too, as a step: nothing is left out ([`crate::gate`]).
     pub fn allows(&self, command_id: &str) -> bool {
-        match self.registry.get(command_id) {
-            Some(spec) if !spec.mutates => true,
-            _ => self.editable() && is_shareable(command_id),
+        match self.class(command_id) {
+            Class::View => true,
+            Class::Shared => self.editable(),
+            Class::Step | Class::StepSlow | Class::Generic => self.editable() && self.steps,
         }
+    }
+
+    /// How command `command_id` runs now ([`crate::gate::class_of`]). Undo and Redo are a step
+    /// when the edit they take back (or make again) was one.
+    pub fn class(&self, command_id: &str) -> Class {
+        match command_id {
+            "edit.undo" if self.history.next_is_step(false) => Class::Step,
+            "edit.redo" if self.history.next_is_step(true) => Class::Step,
+            id => class_of(&self.registry, id),
+        }
+    }
+
+    /// The room takes steps now, or no longer does (the relay's `Joined.step.available`,
+    /// `RoomCaps`; lane R3 calls this). Off by default: a room without a step-capable document
+    /// service refuses them, as before.
+    ///
+    /// Turn it on only with the step driver in place: a command whose [`LiveEditing::class`]
+    /// is a step must go through the driver (lock, drain, [`LiveMap::step_updates`], one fenced
+    /// op). [`LiveEditing::run`] alone still shares only what the body mapping shares, and its
+    /// safety net puts a step command's edit back.
+    pub fn set_steps_available(&mut self, on: bool) {
+        self.steps = on;
+    }
+
+    /// Whether the room takes steps now.
+    pub fn steps_available(&self) -> bool {
+        self.steps
+    }
+
+    /// This editor's step history, for the step driver (lane R3) to record a step it published
+    /// and an Undo or Redo of one.
+    pub fn step_history_mut(&mut self) -> &mut StepHistory {
+        &mut self.history
     }
 
     /// Whether the newest save announced holds every local edit this replica made: each one
@@ -841,6 +892,7 @@ fn refusal_text(e: &MapError) -> &'static str {
             "parts" => "Headers and footers are locked during live editing.",
             _ => "This change can't be shared while others are editing.",
         },
+        MapError::Step { .. } => STEP_FAILED,
         MapError::Live(_) => PARTIAL,
     }
 }
@@ -899,10 +951,15 @@ fn follow(old: &str, new: &str, at: usize) -> usize {
 pub fn document_from_state(base: &Document, state: &[u8]) -> Result<Document, LiveError> {
     let live = LiveDoc::from_state(state)?;
     let mut doc = base.clone();
-    doc.body.clear();
-    let mut map = LiveMap::new(&doc, 0);
-    let all: Vec<BlockChange> = live.order().into_iter().enumerate().map(|(at, id)| BlockChange::Inserted { at, id }).collect();
-    map.apply_changes(&mut doc, &live, &all);
-    doc.ensure_nonempty();
+    fill_body(&mut doc, &live);
     Ok(doc)
+}
+
+/// Replace `doc`'s body with the one `live` holds.
+pub(crate) fn fill_body(doc: &mut Document, live: &LiveDoc) {
+    doc.body.clear();
+    let mut map = LiveMap::new(doc, 0);
+    let all: Vec<BlockChange> = live.order().into_iter().enumerate().map(|(at, id)| BlockChange::Inserted { at, id }).collect();
+    map.apply_changes(doc, live, &all);
+    doc.ensure_nonempty();
 }
