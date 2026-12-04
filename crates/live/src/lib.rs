@@ -113,7 +113,7 @@ use craft_collab::{BlockChange, LiveDoc, LiveError};
 use wordcraft_doc::Document;
 use wordcraft_engine::{CmdError, Session};
 
-pub use failure::{StepFailure, StepsOff, is_pending, pending_outcome};
+pub use failure::{STEP_WAITING, StepFailure, StepsOff, is_pending, pending_outcome};
 pub use gate::{Class, class_of, kind_of};
 pub use map::{RECOVERED_STYLE, RECOVERED_STYLE_ID, assign_seed_pids, seed_blocks, seed_ids, write_pids};
 #[cfg(feature = "test-util")]
@@ -123,7 +123,10 @@ pub use session::{
     PASTED_AS_TEXT, PASTED_ITEMS, PASTED_WITHOUT_FORMATTING, PICTURE_SHRUNK, PasteNotice, Peer, SAVED_KIND, SERVICE_UID, STEP_FAILED, SaveEvent, Tap,
     Word, document_from_state, paste_notice,
 };
-pub use session::{OwnPhase, OwnStep, STEP_GIVE_UP_MS, StepRan};
+pub use session::{
+    BLOB_STUCK_MS, BlobNotice, OwnPhase, OwnStep, STEP_GIVE_UP_MS, STEP_LEASE_MS, STEP_ORDER_SLACK_MS, STEP_QUEUE, STEP_SLOW_LEASE_MS, StepOutcome,
+    StepRan,
+};
 pub use shareable::{SHAREABLE, is_shareable};
 pub use step::{
     ExtrasReplica, LockAnswer, MemExtras, MemStepRoom, StepEdit, StepHistory, StepLock, StepOp, StepRecord, check_step, document_with_extras,
@@ -291,9 +294,13 @@ pub type TableId = u64;
 
 impl LiveMap {
     /// The stable id of body block `block` of `doc` (the session's document this map follows),
-    /// when that block is a table.
+    /// when that block is a table. `None` when `doc` and the map disagree on how many tables
+    /// there are (a command ran and was not flushed yet): call it after a flush (review M-10).
     pub fn table_id_at(&self, doc: &Document, block: usize) -> Option<TableId> {
         doc.body.get(block)?.as_table()?;
+        if doc.body.iter().filter(|b| b.as_table().is_some()).count() != self.tables.len() {
+            return None;
+        }
         let n = doc.body[..block].iter().filter(|b| b.as_table().is_some()).count();
         self.tables.get(n).copied()
     }

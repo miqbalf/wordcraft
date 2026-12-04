@@ -201,6 +201,12 @@ struct Room {
     fail_call: Option<(u32, StepFailure)>,
     /// The holder drops after this many parts (its link went).
     drop_after_parts: Option<usize>,
+    /// The body updates of the ops the room ordered, in order.
+    bodies: Vec<Vec<u8>>,
+    /// What the room answers after a submit or commit: `None` orders it; `Some(None)` never
+    /// answers (an order lost); `Some(Some(why))` refuses it after all (a lease or fence lost
+    /// before the order).
+    after_submit: Option<Option<StepFailure>>,
 }
 
 impl Room {
@@ -263,6 +269,22 @@ impl MemStepRoom {
         let r = self.room();
         (r.sizes.len(), r.sizes.iter().copied().max().unwrap_or(0))
     }
+    /// The body updates of every op the room ordered, in order (what the holders sent).
+    pub fn bodies(&self) -> Vec<Vec<u8>> {
+        self.room().bodies.clone()
+    }
+    /// From now, the room never answers a submit or commit: the order is lost (review M-4).
+    pub fn never_order(&self) {
+        self.room().after_submit = Some(None);
+    }
+    /// From now, the room refuses each submitted op after it took it (review M-6).
+    pub fn refuse_after_submit(&self, why: StepFailure) {
+        self.room().after_submit = Some(Some(why));
+    }
+    /// The room orders submitted ops again.
+    pub fn order_again(&self) {
+        self.room().after_submit = None;
+    }
     /// How many ops the room ordered (a submit, or a commit of parts).
     pub fn ops(&self) -> usize {
         self.room().ops
@@ -309,6 +331,15 @@ pub struct MemStepLock {
 }
 
 impl MemStepLock {
+    /// The room's answer to an op it took under `token`, if any.
+    fn after_submit(&self, r: &Room, token: u64) -> Option<LockAnswer> {
+        match r.after_submit {
+            None => Some(LockAnswer::Ordered { token }),
+            Some(None) => None,
+            Some(Some(why)) => Some(LockAnswer::Failed(why)),
+        }
+    }
+
     /// The room's check before a fenced call under `token`.
     fn fenced(&self, r: &mut Room, token: u64) -> Result<(), StepFailure> {
         if r.holder != Some((self.peer, token)) {
@@ -364,10 +395,13 @@ impl StepLock for MemStepLock {
         }
         r.sizes.push(op.len());
         r.ops += 1;
+        r.bodies.extend(op.body.iter().cloned());
         if !op.extras.is_empty() {
             r.log.push((self.peer, op.extras.clone()));
         }
-        self.answers.push_back(LockAnswer::Ordered { token });
+        if let Some(a) = self.after_submit(&r, token) {
+            self.answers.push_back(a);
+        }
         Ok(())
     }
     fn stage_part(&mut self, token: u64, n: u32, of: u32, op: &StepOp) -> Result<(), StepFailure> {
@@ -391,12 +425,15 @@ impl StepLock for MemStepLock {
         self.fenced(&mut r, token)?;
         let staged = std::mem::take(&mut r.staged);
         for op in staged {
+            r.bodies.extend(op.body);
             if !op.extras.is_empty() {
                 r.log.push((self.peer, op.extras));
             }
         }
         r.ops += 1;
-        self.answers.push_back(LockAnswer::Ordered { token });
+        if let Some(a) = self.after_submit(&r, token) {
+            self.answers.push_back(a);
+        }
         Ok(())
     }
     fn release(&mut self, token: u64) {
@@ -745,11 +782,22 @@ pub fn split_writes(writes: &[Write], max: usize) -> Vec<Vec<Write>> {
 /// One part of a staged step: some of its body updates and some of its `extras` writes.
 pub type Part = (Vec<Vec<u8>>, Vec<Write>);
 
-/// A step's body updates and `extras` writes in parts of at most `max` bytes each, body first,
-/// in order (review G-2: staged, then one commit). `None` when one update or value alone is
-/// larger than `max`: no part holds it (a value goes to the blob store before this,
-/// [`extras::blob_value`]).
+/// What a part of a step may plan for under the room's cap `max`: 90 % of it. The `extras`
+/// update a part's writes encode to is larger than their JSON (review M-9); the sender also
+/// measures each encoded part against `max` and fails the step as [`StepFailure::TooLarge`]
+/// rather than send one the relay would refuse.
+pub fn part_budget(max: usize) -> usize {
+    max - max / 10
+}
+
+/// A step's body updates and `extras` writes in parts of at most [`part_budget`]`(max)` bytes
+/// each, body first, in order (review G-2: staged, then one commit). `None` when one update or
+/// value alone is larger than that: no part holds it. A value goes to the blob store before this
+/// ([`extras::blob_value`]); a single body update that large has no such path until R2 stages
+/// body updates through the blob store, a known limit (review M-9): the step is
+/// [`StepFailure::TooLarge`].
 pub fn split_op(body: &[Vec<u8>], writes: &[Write], max: usize) -> Option<Vec<Part>> {
+    let max = part_budget(max);
     let mut parts: Vec<(Part, usize)> = Vec::new();
     let room_for = |n: usize, parts: &mut Vec<(Part, usize)>| -> Option<()> {
         if n > max {
@@ -778,6 +826,7 @@ pub fn split_op(body: &[Vec<u8>], writes: &[Write], max: usize) -> Option<Vec<Pa
 /// `{"valueBlob": …}` (design 12, review G-2). Without a store such a step is
 /// [`StepFailure::TooLarge`]; an upload that fails is [`StepFailure::UploadFailed`].
 pub fn fit_values(writes: &mut [Write], max: usize, blobs: &dyn BlobStore) -> Result<(), StepFailure> {
+    let max = part_budget(max);
     for w in writes.iter_mut() {
         if extras_len(std::slice::from_ref(w)) <= max {
             continue;

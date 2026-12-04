@@ -31,6 +31,11 @@ sha2 = { workspace = true }
 # the build through craft-collab's native hub.
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"], optional = true }
 
+# The browser's clock for the step driver (review M-8); already in the build through egui's web
+# backend.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+
 [dev-dependencies]
 # Mint relay tickets (HMAC-SHA256 over the base64url payload) and drive the native hub.
 base64 = "0.23"

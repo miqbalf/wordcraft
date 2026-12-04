@@ -16,6 +16,10 @@ pub const STEP_OLD_CLIENT: &str =
 /// Steps are off because no document service that can save them is in the room.
 pub const STEP_NO_SERVICE: &str = "This feature needs the document service, which is not running right now. Try again in a moment.";
 /// An Undo of a step that someone else's later step overlaps; `{what}` from [`what_key`].
+/// Values of a change wait for a picture or file that has not arrived after
+/// [`crate::session::BLOB_STUCK_MS`]; the file is not saved meanwhile (review M-11).
+pub const STEP_BLOB_STUCK: &str =
+    "Part of a change is still waiting for a picture or file from another editor. The file is not saved until it arrives.";
 pub const STEP_UNDO_CONFLICT: &str = "This Undo would change {what}, which someone else has changed since. It wasn't undone.";
 
 /// Why the room takes no steps now: the `reason` expected next to `steps_available()`
@@ -160,9 +164,16 @@ pub fn what_key(kind: &str) -> &'static str {
 /// queue). Its result comes later ([`crate::LiveEditing::take_step_results`]).
 pub const PENDING: &str = "queued";
 
-/// The result of a command that has not run yet ([`PENDING`]).
+/// The `step` value of a step command that [`crate::LiveEditing::run`] accepted and that waits
+/// for its turn: the window's `waits_for_step` (lane W2) holds the input typed after it
+/// (review M-1).
+pub const STEP_WAITING: &str = "waiting";
+
+/// The result of a step command that has not run yet: `{"queued": true, "step": "waiting"}`
+/// ([`PENDING`], [`STEP_WAITING`]). Its outcome comes later
+/// ([`crate::LiveEditing::take_step_outcomes`]).
 pub fn pending_outcome() -> serde_json::Value {
-    serde_json::json!({ PENDING: true })
+    serde_json::json!({ PENDING: true, "step": STEP_WAITING })
 }
 
 /// Whether `result` says the command has not run yet ([`pending_outcome`]), so nothing that
