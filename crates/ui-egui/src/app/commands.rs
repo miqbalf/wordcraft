@@ -380,6 +380,11 @@ impl WordApp {
         if self.services.download.is_some() && matches!(id, "file.save" | "file.saveAs" | "file.exportPdf" | "file.exportPng") {
             return self.web_save(id, &params);
         }
+        // Someone else's exclusive step pauses this window: an edit (or a selection move after
+        // one) waits for it and is replayed in order once it ends.
+        if let Some(r) = self.live_step_hold(id, &params) {
+            return r;
+        }
         let document = self.session.document_id();
         let body_epoch = self.session.ime_body_epoch();
         let math_session = self.session.math.as_ref().map(|m| m.session);

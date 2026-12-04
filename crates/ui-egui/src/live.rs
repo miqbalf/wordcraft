@@ -15,6 +15,9 @@
 //! - tells the host (`Services::live_state`) at once when the state changes, and at most once a
 //!   second when only the save time or the roster changed.
 //!
+//! - holds input during someone else's exclusive step and replays it after, with a bar under the
+//!   ribbon, announcements and latency marks ([`steps`]).
+//!
 //! A file whose live session speaks a newer protocol ([`WordApp::live_newer`]) opens nothing
 //! and refuses every edit.
 
@@ -26,6 +29,8 @@ use wordcraft_live::LiveEditing;
 pub use wordcraft_live::{Access, LiveStatus, Peer};
 
 use crate::{WordApp, i18n, now_ms};
+
+pub mod steps;
 
 /// The status bar's offer of a waiting copy of live edits the other editors never got
 /// ([`WordApp::live_save_copy`]).
@@ -111,6 +116,8 @@ pub struct LiveReport {
     pub saved_at_ms: Option<i64>,
     /// The other editors: `(peer id, display name)`.
     pub peers: Vec<(String, String)>,
+    /// Latency marks of the last exclusive step this window took part in (`lastStep`).
+    pub last_step: Option<steps::StepMark>,
 }
 
 /// The window's live session.
@@ -143,6 +150,10 @@ pub struct LiveLink {
     clock: Box<dyn Fn() -> f64>,
     /// The hub wakes the window when the relay sends something: pump on [`SAFETY_MS`].
     woken: bool,
+    /// The exclusive-step machine ([`steps::NoSteps`] until `wordcraft-live` has one).
+    steps: Box<dyn steps::StepLink>,
+    /// What the window shows and keeps for steps.
+    step_ui: steps::StepUi,
 }
 
 impl LiveLink {
@@ -227,6 +238,8 @@ impl WordApp {
             told_broken: false,
             clock: Box::new(now_ms),
             woken: false,
+            steps: Box::new(steps::NoSteps),
+            step_ui: steps::StepUi::default(),
         })));
         Ok(())
     }
@@ -474,6 +487,9 @@ impl WordApp {
             }
             return;
         }
+        // A selection changed outside a command while input waits for a step is kept with it.
+        self.live_steps_before_pump();
+        let Some(LiveMode::Linked(link)) = &mut self.live else { return };
         let document = self.session.document_id();
         link.peers = link.editing.pump(&mut self.session);
         self.live_copies.extend(link.editing.take_unmerged());
@@ -537,6 +553,11 @@ impl WordApp {
             log::info!("live: notice shown: {n}");
             self.status_long(n);
         }
+        // Steps: start or end a pause, replay what waited, tell failures.
+        self.live_steps_after_pump();
+        // A pause or an own step changes its text on time: keep the frames coming.
+        let busy = self.live_link().is_some_and(|l| l.step_ui.paused() || l.step_link().holding().is_some());
+        let pump = if busy { PUMP_MS.min(pump) } else { pump };
         ctx.request_repaint_after(std::time::Duration::from_millis(pump));
     }
 
@@ -549,10 +570,13 @@ impl WordApp {
             Some(LiveMode::Left { .. }) => return None,
             Some(LiveMode::Linked(link)) => link,
         };
+        let step = self.live_step_text();
         Some(match link.editing.status() {
             LiveStatus::Connecting => (tl!("Connecting…").to_string(), None),
             LiveStatus::Reconnecting => (tl!("Reconnecting…").to_string(), None),
             LiveStatus::ReadOnly => (tl!("Read-only").to_string(), None),
+            // A step pausing this window, or its own step taking a moment: the bar's text.
+            LiveStatus::Live { .. } if step.is_some() => (step.unwrap_or_default(), None),
             LiveStatus::Live { .. } if link.editing.saver_missing() => (tl!(NOT_SAVING).to_string(), None),
             LiveStatus::Live { .. } => match &link.saved {
                 Some((_, secs)) => (i18n::fmt(tl!("Live · saved {time}"), &[("time", &crate::local_time::clock_time(*secs))]), None),
@@ -580,7 +604,20 @@ impl WordApp {
             who: tl!("Who is here").to_string(),
         };
         let mut bar = craft_ui::presence::PresenceBar::new().with_labels(labels).badges_only();
-        bar.set(link.peers.iter().map(|p| craft_ui::presence::Peer::new(p.id.clone(), p.display.clone())).collect());
+        // The holder of a step pausing this window: its badge says what it changes.
+        let changing = self.live_changing();
+        bar.set(
+            link.peers
+                .iter()
+                .map(|p| {
+                    let peer = craft_ui::presence::Peer::new(p.id.clone(), p.display.clone());
+                    match &changing {
+                        Some((id, text)) if *id == p.id => peer.at(text.clone()),
+                        _ => peer,
+                    }
+                })
+                .collect(),
+        );
         bar.show(ui);
     }
 }
@@ -610,6 +647,7 @@ fn report_of(link: &LiveLink) -> LiveReport {
         reason,
         saved_at_ms: link.saved.as_ref().map(|(_, s)| s.saturating_mul(1000)),
         peers: link.peers.iter().map(|p| (p.id.clone(), p.display.clone())).collect(),
+        last_step: link.step_ui.last().cloned(),
     }
 }
 

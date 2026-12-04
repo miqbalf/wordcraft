@@ -121,6 +121,7 @@ impl WordApp {
                         return;
                     }
                 }
+                self.live_step_bar(ui);
                 crate::language_packs::bar(self, ui);
                 chrome::status_bar(self, ui);
                 panes::show(self, ui);
@@ -154,6 +155,7 @@ impl WordApp {
         let window = self.windows.shown();
         let moved = |app: &WordApp| app.windows.shown() != window;
         content_controls::popup(self, ctx);
+        self.live_step_announcer(ctx);
         crate::font_download::tick(self);
         dialogs::show(self, ctx);
         if moved(self) {
