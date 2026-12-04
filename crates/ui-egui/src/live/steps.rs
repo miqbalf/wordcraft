@@ -13,7 +13,10 @@
 //! The holder side shows "Making this change for everyone…" after [`HOLDER_QUIET_MS`], "Waiting
 //! for {name}'s change…" while another step runs, and a failure text when its step did not
 //! happen. Each finished step leaves latency marks in the host report (`lastStep`) and one
-//! `live: step {…}` log line, which the page shows in its console.
+//! `live: step {…}` debug log line, which the page shows in its console in debug mode.
+//!
+//! Why a step failed and what the holder reads come from one table, [`super::step_failure`],
+//! written to move into `wordcraft-live` (lane W1).
 //!
 //! The step machine itself is collab-craft R3 (`crates/live/src/step.rs`), reached through
 //! `wordcraft-live` (lane W1). The window reads it through [`StepLink`], so the two meet at one
@@ -28,7 +31,11 @@ use serde_json::{Value, json};
 use wordcraft_doc::Pos;
 use wordcraft_engine::Selection;
 
-use super::{LiveMode, blocks_by_pid, caret_of, pos_of};
+pub use super::step_failure::{
+    STEP_FAILED as FAILED, STEP_NO_SERVICE as NO_SERVICE, STEP_OFFLINE as OFFLINE, STEP_OLD_CLIENT as OLD_CLIENT, STEP_TOO_LARGE as TOO_LARGE,
+    STEP_UNDO_CONFLICT as UNDO_CONFLICT, StepFailure, StepsOff, what_key,
+};
+use super::{LiveMode, caret_of};
 use crate::{WordApp, i18n};
 
 // ---------------------------------------------------------------------------------------------
@@ -62,71 +69,13 @@ pub enum Resume {
     Closing,
 }
 
-/// Why this window's own step did not happen (design 2.7 holder table and section 3).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StepFailure {
-    /// Asked for 10 s without a grant (`GIVE_UP_MS`).
-    GaveUp,
-    /// The lease ran out before the op was ordered.
-    Timeout,
-    /// `lock_lost`, or the relay fenced the op.
-    LockLost,
-    /// The link dropped before the op was ordered.
-    LinkLost,
-    /// The replica broke while the step ran.
-    ReplicaBroken,
-    /// The relay could not take the lock now (`retry`; Valkey unreachable).
-    Retry,
-    /// The change is larger than the room takes in one step (`max_bytes`, `step_too_large`).
-    TooLarge,
-    /// No link to the other editors.
-    Offline,
-    /// `step_unavailable`: someone in the room runs an older editor.
-    OldClient,
-    /// `step_unavailable`: no document service that can save steps is in the room.
-    NoService,
-    /// `step_rate`: the guard against a client looping. Section 12 of the design: no
-    /// user-visible rate limit, so it reads as any other failure.
-    Rate,
-    /// An Undo (or Redo) of a step would change `kind`, which someone else changed since.
-    UndoConflict { kind: String },
-}
-
-impl StepFailure {
-    /// The outcome named in the host report and the log.
-    pub fn code(&self) -> &'static str {
-        match self {
-            StepFailure::GaveUp => "gave_up",
-            StepFailure::Timeout => "timeout",
-            StepFailure::LockLost => "lock_lost",
-            StepFailure::LinkLost => "link_lost",
-            StepFailure::ReplicaBroken => "replica_broken",
-            StepFailure::Retry => "retry",
-            StepFailure::TooLarge => "too_large",
-            StepFailure::Offline => "offline",
-            StepFailure::OldClient => "old_client",
-            StepFailure::NoService => "no_service",
-            StepFailure::Rate => "rate",
-            StepFailure::UndoConflict { .. } => "undo_conflict",
-        }
-    }
-
-    /// What the holder is told, in the interface language.
-    pub fn text(&self) -> String {
-        match self {
-            StepFailure::TooLarge => tl!(TOO_LARGE).to_string(),
-            StepFailure::Offline => tl!(OFFLINE).to_string(),
-            StepFailure::OldClient => tl!(OLD_CLIENT).to_string(),
-            StepFailure::NoService => tl!(NO_SERVICE).to_string(),
-            StepFailure::UndoConflict { kind } => i18n::fmt(tl!(UNDO_CONFLICT), &[("what", &what(kind))]),
-            StepFailure::GaveUp
-            | StepFailure::Timeout
-            | StepFailure::LockLost
-            | StepFailure::LinkLost
-            | StepFailure::ReplicaBroken
-            | StepFailure::Retry
-            | StepFailure::Rate => tl!(FAILED).to_string(),
-        }
+/// What the holder is told when its step failed, in the interface language. `off` is why the
+/// room takes no steps, when it said ([`StepLink::steps_off`]).
+pub fn failure_text(why: StepFailure, off: Option<StepsOff>) -> String {
+    let key = tl!(why.text_key(off));
+    match why {
+        StepFailure::UndoConflict { kind } => i18n::fmt(key, &[("what", &what(kind))]),
+        _ => key.to_string(),
     }
 }
 
@@ -228,6 +177,11 @@ pub trait StepLink {
     fn set_standby(&mut self, on: bool);
     /// The page is closing: end any pause at once.
     fn closing(&mut self);
+    /// Why the room takes no steps now, when it said: the `reason` expected next to
+    /// `LiveEditing::steps_available()` (review X-1). Unknown until W1/R1 carry it.
+    fn steps_off(&self) -> Option<StepsOff> {
+        None
+    }
 }
 
 /// No steps: never paused, never holding. A linked window's machine until W1 provides one.
@@ -255,6 +209,7 @@ struct StubState {
     events: Vec<StepEvent>,
     standby: Option<bool>,
     closed: bool,
+    off: Option<StepsOff>,
 }
 
 /// A step machine driven by hand: the stub of the R3 API for this lane's tests, and a model of
@@ -335,6 +290,11 @@ impl StubSteps {
         s.events.push(StepEvent::Failed { at_ms, why });
     }
 
+    /// Why the room takes no steps now.
+    pub fn set_steps_off(&self, off: Option<StepsOff>) {
+        self.0.borrow_mut().off = off;
+    }
+
     /// The last standby the window sent.
     pub fn standby(&self) -> Option<bool> {
         self.0.borrow().standby
@@ -366,6 +326,9 @@ impl StepLink for StubSteps {
             s.events.push(StepEvent::Resumed { at_ms: 0.0, token: p.token, why: Resume::Closing });
         }
     }
+    fn steps_off(&self) -> Option<StepsOff> {
+        self.0.borrow().off
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -385,44 +348,17 @@ pub const MAKING: &str = "Making this change for everyone…";
 pub const MAKING_SLOW: &str = "Making this change for everyone… This one can take a little longer.";
 /// The holder, while another step runs.
 pub const WAITING_FOR: &str = "Waiting for {name}'s change…";
-/// The holder: timeout, lost lock, lost link, relay error.
-pub const FAILED: &str = "That change could not be made, try again.";
-/// The holder: the change is larger than one step takes.
-pub const TOO_LARGE: &str = "That change is too large to make while others are editing.";
-/// The holder, offline (the same English as craft-live's `ORDERED_OFFLINE`).
-pub const OFFLINE: &str = "This change needs the connection to the other editors. Try again once you are reconnected.";
-/// The holder: someone in the room runs an older editor.
-pub const OLD_CLIENT: &str =
-    "This feature is paused because someone in the file uses an older version of the editor. It works again when they reload.";
-/// The holder: no document service that can save steps is in the room.
-pub const NO_SERVICE: &str = "This feature needs the document service, which is not running right now. Try again in a moment.";
-/// The holder: an Undo of a step that someone else's later step overlaps.
-pub const UNDO_CONFLICT: &str = "This Undo would change {what}, which someone else has changed since. It wasn't undone.";
 /// Told once per pause when the queue is full.
 pub const QUEUE_FULL: &str = "Too much was typed while waiting. The last keys were not kept.";
+/// Told once after a replay that had to leave kept input out: its place is gone, or the
+/// command was refused when it ran.
+pub const LEFT_OUT: &str = "Some of what you typed while waiting could not be applied, so it was left out.";
 /// The holder's presence badge tooltip while its step runs.
 pub const CHANGING: &str = "Changing {what}";
 /// `{name}` when the roster has no name for the holder.
 pub const ANOTHER_EDITOR: &str = "Another editor";
 /// The translation context of the `{what}` phrases.
 pub const WHAT_CONTEXT: &str = "step";
-
-/// The `{what}` phrase for a step's `kind` (design 4.1), English.
-pub fn what_key(kind: &str) -> &'static str {
-    match kind {
-        "layout" => "the page layout",
-        "headers" => "headers and footers",
-        "styles" => "the styles",
-        "lists" => "the list formatting",
-        "table" => "a table",
-        "picture" => "a picture",
-        "refs" => "references and fields",
-        "review" => "comments and changes",
-        "sheet" => "the sheets",
-        "design" => "the slide design",
-        _ => "the document",
-    }
-}
 
 /// [`what_key`] in the interface language.
 pub fn what(kind: &str) -> String {
@@ -447,6 +383,25 @@ pub const ANNOUNCE_GAP_MS: f64 = 2000.0;
 /// The window's own watchdog: a pause ends at its lease plus this, even when the release never
 /// came (the machine has the same watchdog; this one also covers a machine that stalls).
 pub const WATCHDOG_EXTRA_MS: f64 = 2000.0;
+/// How long an announcement stays in the live region; then it is cleared, so the same text can be
+/// announced again later.
+pub const ANNOUNCE_HOLD_MS: f64 = 1500.0;
+/// The bar's height. It is drawn over the top of the page, so the page does not move.
+pub const BAR_HEIGHT: f32 = 28.0;
+
+/// The value a kept command returns in place of its result: callers that read a command's result
+/// check [`is_queued`] first.
+pub const QUEUED: &str = "queued";
+
+/// Whether `result` is a kept command's ([`QUEUED`]), not the command's own result.
+pub fn is_queued(result: &Value) -> bool {
+    result.get(QUEUED).and_then(Value::as_bool) == Some(true)
+}
+
+/// Commands that show another document. A pause's kept input belongs to the room's document, so
+/// it is replayed first ([`WordApp::live_steps_before_switch`]).
+const SWITCHES: [&str; 8] =
+    ["file.new", "file.newFromTemplate", "file.open", "file.close", "file.closeDocument", "file.recover", "view.switchWindows", "view.newWindow"];
 
 // ---------------------------------------------------------------------------------------------
 // The window's side.
@@ -458,34 +413,111 @@ struct Queued {
     params: Value,
     /// It came from an input method (run as its transaction on replay).
     ime: bool,
-    /// Body positions in `params` (`pos`, `anchor`, `focus`) as paragraph id and character, so a
-    /// step that adds or removes paragraphs above does not move them.
-    anchors: Vec<(&'static str, (u64, usize))>,
+    /// Body positions in `params`, anchored ([`Anchor`]) so a step that adds or removes blocks
+    /// above does not move them.
+    anchors: Vec<(String, Anchor)>,
 }
 
-/// The keys of a command's parameters that hold a position.
-const POS_KEYS: [&str; 3] = ["pos", "anchor", "focus"];
+/// Where a top-level body block is, in terms that survive a step adding or removing blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Top {
+    /// A paragraph, by its id.
+    Para(u64),
+    /// A block without an id (a table): the `nth` such block after the paragraph `before` (or
+    /// the start), and before the paragraph `after` (or the end).
+    Between { before: Option<u64>, after: Option<u64>, nth: usize },
+}
 
-fn anchors_of(doc: &wordcraft_doc::Document, params: &Value) -> Vec<(&'static str, (u64, usize))> {
-    POS_KEYS
-        .iter()
-        .filter_map(|k| {
-            let pos: Pos = serde_json::from_value(params.get(*k)?.clone()).ok()?;
-            Some((*k, caret_of(doc, &pos)?))
+/// A body position kept for the replay: its top-level block ([`Top`]), the path inside it (a
+/// table's `[row, cell, block, …]`), and the offset (characters in a top-level paragraph, bytes
+/// in a nested one).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Anchor {
+    top: Top,
+    inner: Vec<u32>,
+    off: usize,
+}
+
+/// A top-level block that anchors by id.
+fn anchor_pid(block: &wordcraft_doc::Block) -> Option<u64> {
+    block.as_para().map(|p| p.pid).filter(|pid| *pid != 0)
+}
+
+fn anchor_of(doc: &wordcraft_doc::Document, pos: &Pos) -> Option<Anchor> {
+    if pos.story != wordcraft_doc::StoryRef::Body {
+        // A part (header, footer, note) is named by its own id, which a body step does not move.
+        return None;
+    }
+    let (&first, inner) = pos.path.0.split_first()?;
+    let i = first as usize;
+    let block = doc.body.get(i)?;
+    if inner.is_empty()
+        && let Some(pid) = anchor_pid(block)
+    {
+        let (_, chars) = caret_of(doc, pos)?;
+        return Some(Anchor { top: Top::Para(pid), inner: Vec::new(), off: chars });
+    }
+    let before_at = doc.body.iter().take(i).rposition(|b| anchor_pid(b).is_some());
+    let before = before_at.and_then(|b| doc.body.get(b)).and_then(|b| anchor_pid(b));
+    let after = doc.body.iter().skip(i + 1).find_map(|b| anchor_pid(b));
+    let from = before_at.map_or(0, |b| b + 1);
+    let nth = doc.body.iter().take(i).skip(from).filter(|b| anchor_pid(b).is_none()).count();
+    Some(Anchor { top: Top::Between { before, after, nth }, inner: inner.to_vec(), off: pos.off })
+}
+
+/// The anchor back as a position in `doc` as it is now; `None` when its block is gone.
+fn place(doc: &wordcraft_doc::Document, a: &Anchor) -> Option<Pos> {
+    let index_of = |pid: u64| doc.body.iter().position(|b| anchor_pid(b) == Some(pid));
+    let i = match &a.top {
+        Top::Para(pid) => {
+            let i = index_of(*pid)?;
+            let text = &doc.body.get(i)?.as_para()?.text;
+            let off = text.char_indices().nth(a.off).map_or(text.len(), |(o, _)| o);
+            return Some(Pos::body(i, off));
+        }
+        Top::Between { before, after, nth } => {
+            let from = match before {
+                Some(pid) => index_of(*pid)? + 1,
+                None => 0,
+            };
+            let mut seen = 0;
+            let mut found = None;
+            for (j, b) in doc.body.iter().enumerate().skip(from) {
+                match anchor_pid(b) {
+                    Some(pid) if Some(pid) == *after => break,
+                    Some(_) => {}
+                    None if seen == *nth => {
+                        found = Some(j);
+                        break;
+                    }
+                    None => seen += 1,
+                }
+            }
+            found?
+        }
+    };
+    let mut path = vec![u32::try_from(i).ok()?];
+    path.extend_from_slice(&a.inner);
+    Some(Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(path), a.off))
+}
+
+/// Every parameter of a command that is a body position, anchored.
+fn anchors_of(doc: &wordcraft_doc::Document, params: &Value) -> Vec<(String, Anchor)> {
+    let Some(map) = params.as_object() else { return Vec::new() };
+    map.iter()
+        .filter_map(|(k, v)| {
+            let pos: Pos = serde_json::from_value(v.clone()).ok()?;
+            Some((k.clone(), anchor_of(doc, &pos)?))
         })
         .collect()
 }
 
-/// `params` with its anchored positions placed in `doc` as it is now; `None` when a paragraph
-/// they name is gone.
-fn placed(doc: &wordcraft_doc::Document, mut params: Value, anchors: &[(&'static str, (u64, usize))]) -> Option<Value> {
-    if anchors.is_empty() {
-        return Some(params);
-    }
-    let blocks = blocks_by_pid(doc);
-    for (key, (pid, chars)) in anchors {
-        let pos = pos_of(doc, &blocks, *pid, *chars)?;
-        params[*key] = serde_json::to_value(pos).ok()?;
+/// `params` with its anchored positions placed in `doc` as it is now; `None` when a block they
+/// name is gone.
+fn placed(doc: &wordcraft_doc::Document, mut params: Value, anchors: &[(String, Anchor)]) -> Option<Value> {
+    for (key, anchor) in anchors {
+        let pos = place(doc, anchor)?;
+        params[key.as_str()] = serde_json::to_value(pos).ok()?;
     }
     Some(params)
 }
@@ -520,10 +552,13 @@ fn span(from: Option<f64>, to: f64) -> Option<u64> {
 }
 
 /// Announcements through the polite live region, at most one of each sort per
-/// [`ANNOUNCE_GAP_MS`].
+/// [`ANNOUNCE_GAP_MS`]. Each stays [`ANNOUNCE_HOLD_MS`], then the region is cleared, so the
+/// same text later is announced again.
 #[derive(Debug, Default)]
 struct Announcer {
     text: String,
+    /// When the text was set.
+    at: f64,
     started: Option<f64>,
     ended: Option<f64>,
 }
@@ -532,20 +567,32 @@ impl Announcer {
     fn start(&mut self, text: String, now: f64) {
         if self.started.is_none_or(|at| now - at >= ANNOUNCE_GAP_MS) {
             self.started = Some(now);
-            self.text = text;
+            self.set(text, now);
         }
     }
 
     fn end(&mut self, text: &str, now: f64) {
         if self.ended.is_none_or(|at| now - at >= ANNOUNCE_GAP_MS) {
             self.ended = Some(now);
-            self.text = text.to_string();
+            self.set(text.to_string(), now);
         }
     }
 
-    /// A failure is always announced.
-    fn always(&mut self, text: String) {
+    /// A failure or lost input is always announced.
+    fn always(&mut self, text: String, now: f64) {
+        self.set(text, now);
+    }
+
+    fn set(&mut self, text: String, now: f64) {
         self.text = text;
+        self.at = now;
+    }
+
+    /// Clear the region once the text was there long enough to be read.
+    fn expire(&mut self, now: f64) {
+        if !self.text.is_empty() && now - self.at >= ANNOUNCE_HOLD_MS {
+            self.text.clear();
+        }
     }
 }
 
@@ -604,7 +651,8 @@ impl StepUi {
     }
 
     fn mark(&mut self, mark: StepMark) {
-        log::info!("live: step {}", mark.to_json());
+        // Design 4.4: the page shows it in its console in debug mode only.
+        log::debug!("live: step {}", mark.to_json());
         self.last = Some(mark);
     }
 
@@ -632,6 +680,23 @@ impl StepUi {
 struct Outcome {
     replay: Vec<Queued>,
     notices: Vec<String>,
+}
+
+/// Put the selection back to the one the queue left when it changed outside a command since:
+/// the change is kept as a `select.range` when there is room, and dropped when the queue is full
+/// (the full queue was told). Returns whether the selection was put back.
+fn keep_drift(ui: &mut StepUi, doc: &wordcraft_doc::Document, sel: &mut Selection) -> bool {
+    let Some(kept) = ui.sel.clone() else { return false };
+    if ui.queue.is_empty() || !ui.paused() || kept == *sel {
+        return false;
+    }
+    let moved = std::mem::replace(sel, kept);
+    if ui.queue.len() < QUEUE_CAP {
+        let params = json!({"anchor": moved.anchor, "focus": moved.focus});
+        let anchors = anchors_of(doc, &params);
+        ui.queue.push_back(Queued { id: "select.range".into(), params, ime: false, anchors });
+    }
+    true
 }
 
 impl WordApp {
@@ -681,15 +746,22 @@ impl WordApp {
         let ime = self.ime_origin;
         let mutates = self.session.registry.get(id)?.mutates;
         let Some(LiveMode::Linked(link)) = &mut self.live else { return None };
+        let now = (link.clock)();
         let ui = &mut link.step_ui;
-        if !ui.paused() || !(mutates || (moves_selection(id) && !ui.queue.is_empty())) {
+        if !ui.paused() {
+            return None;
+        }
+        // A selection changed outside a command since the last kept one (a drag in the same
+        // frame) goes first, or is put back when there is no room.
+        keep_drift(ui, &self.session.doc, &mut self.session.sel);
+        if !(mutates || (moves_selection(id) && !ui.queue.is_empty())) {
             return None;
         }
         if ui.queue.len() >= QUEUE_CAP {
             let text = tl!(QUEUE_FULL).to_string();
             if !std::mem::replace(&mut ui.told_full, true) {
                 // Keys were lost: announced too, not only on the status bar.
-                ui.announcer.always(text.clone());
+                ui.announcer.always(text.clone(), now);
                 log::info!("live: notice shown: {text}");
                 self.status_long(text.clone());
             }
@@ -698,22 +770,38 @@ impl WordApp {
         let anchors = anchors_of(&self.session.doc, params);
         ui.queue.push_back(Queued { id: id.to_string(), params: params.clone(), ime, anchors });
         ui.sel = Some(self.session.sel.clone());
-        Some(Ok(json!({"queued": true})))
+        Some(Ok(json!({QUEUED: true})))
     }
 
     /// Before the link is pumped: a selection changed outside a command (a drag, a click on a
-    /// field) while input waits is queued as a selection, and put back until the replay.
+    /// field) while input waits is queued as a selection, and put back until the replay; with
+    /// the queue full it is only put back.
     pub(crate) fn live_steps_before_pump(&mut self) {
         let Some(LiveMode::Linked(link)) = &mut self.live else { return };
-        let ui = &mut link.step_ui;
-        let Some(kept) = ui.sel.clone() else { return };
-        if ui.queue.is_empty() || !ui.paused() || kept == self.session.sel || ui.queue.len() >= QUEUE_CAP {
+        keep_drift(&mut link.step_ui, &self.session.doc, &mut self.session.sel);
+    }
+
+    /// Before a command that shows another document ([`SWITCHES`]): what waits belongs to the
+    /// room's document, so the pause ends here and it is replayed now. The relay takes edits
+    /// during a step (design 2.5); they merge like a slow peer's.
+    pub(crate) fn live_steps_before_switch(&mut self, id: &str) {
+        if !SWITCHES.contains(&id) {
             return;
         }
-        let sel = std::mem::replace(&mut self.session.sel, kept);
-        let params = json!({"anchor": sel.anchor, "focus": sel.focus});
-        let anchors = anchors_of(&self.session.doc, &params);
-        ui.queue.push_back(Queued { id: "select.range".into(), params, ime: false, anchors });
+        let Some(LiveMode::Linked(link)) = &mut self.live else { return };
+        let ui = &mut link.step_ui;
+        if !ui.paused() || ui.queue.is_empty() {
+            return;
+        }
+        let now = (link.clock)();
+        // The machine may still report this pause: the window is done with it.
+        ui.watched_out = ui.shown.as_ref().map(|s| s.pause.token);
+        let replay = end_pause(ui, now, "switched");
+        self.finish_steps(Outcome { replay, notices: Vec::new() });
+        // Sent now: the link stops once the other document shows.
+        if let Some(LiveMode::Linked(link)) = &mut self.live {
+            link.editing.flush(&mut self.session);
+        }
     }
 
     /// After the link was pumped: take in the machine's transitions, start or end the pause,
@@ -725,9 +813,11 @@ impl WordApp {
         let mut out = Outcome::default();
         let events = link.step_link_mut().take_events();
         let (paused, holding) = (link.step_link().paused(), link.step_link().holding());
+        let off = link.step_link().steps_off();
         let ui = &mut link.step_ui;
+        ui.announcer.expire(now);
         for event in events {
-            take_event(ui, event, now, &mut out);
+            take_event(ui, event, now, off, &mut out);
         }
         // The machine is the truth for the pause, but for one the window's watchdog ended.
         let paused = paused.filter(|p| ui.watched_out != Some(p.token));
@@ -777,27 +867,48 @@ impl WordApp {
         self.finish_steps(out);
     }
 
-    /// Tell the notices and replay the kept commands, in order, as if typed now.
+    /// Tell the notices and replay the kept commands, in order, as if typed now. A kept command
+    /// whose place is gone is left out, never run at a stale position; so is every edit after a
+    /// kept move that could not be placed and that names no place of its own, until the next move
+    /// that can be placed. What was left out, or
+    /// refused when it ran, is told once.
     fn finish_steps(&mut self, out: Outcome) {
         for n in out.notices {
             log::info!("live: notice shown: {n}");
             self.status_long(n);
         }
         let ime = self.ime_origin;
+        let (mut left_out, mut lost_place) = (0usize, false);
         for q in out.replay {
-            let params = match placed(&self.session.doc, q.params.clone(), &q.anchors) {
-                Some(params) => params,
-                // The paragraph it pointed into is gone: a selection move has nowhere to go; an
-                // edit runs as it was asked.
-                None if moves_selection(&q.id) => continue,
-                None => q.params,
+            let mv = moves_selection(&q.id);
+            let Some(params) = placed(&self.session.doc, q.params.clone(), &q.anchors).filter(|_| mv || !lost_place || !q.anchors.is_empty()) else {
+                lost_place |= mv;
+                left_out += 1;
+                continue;
             };
+            lost_place = false;
             self.ime_origin = q.ime;
             if let Err(e) = self.execute(&q.id, params) {
                 log::info!("live: a command kept during a step was refused on replay: {} ({e})", q.id);
+                left_out += 1;
             }
         }
         self.ime_origin = ime;
+        if left_out > 0 {
+            log::info!("live: {left_out} kept commands left out of the replay");
+            self.live_left_out();
+        }
+    }
+
+    /// Tell, once, that kept input was left out (status bar and live region).
+    pub(crate) fn live_left_out(&mut self) {
+        let text = tl!(LEFT_OUT).to_string();
+        if let Some(LiveMode::Linked(link)) = &mut self.live {
+            let now = (link.clock)();
+            link.step_ui.announcer.always(text.clone(), now);
+        }
+        log::info!("live: notice shown: {text}");
+        self.status_long(text);
     }
 
     /// The step bar's text, when one is shown (the status line shows it too).
@@ -814,23 +925,24 @@ impl WordApp {
     }
 
     /// The thin bar under the ribbon while a step pauses this window, or this window's own step
-    /// takes a moment. Text and an icon, never focus, nothing greyed.
-    pub(crate) fn live_step_bar(&mut self, ui: &mut egui::Ui) {
+    /// takes a moment. Drawn over the top edge of the page area (`top`: the area's top and width),
+    /// so nothing below moves; text and an icon, never focus, nothing greyed, clicks pass through.
+    pub(crate) fn live_step_bar(&mut self, ctx: &egui::Context, area: egui::Rect) {
         let Some(text) = self.live_step_text() else { return };
-        let t = crate::theme::Tokens::get(ui.ctx());
-        egui::Panel::top("live_step_bar")
-            .exact_size(28.0)
-            .show_separator_line(false)
-            .frame(egui::Frame::NONE.fill(t.panel).inner_margin(egui::Margin::symmetric(12, 0)))
-            .show(ui, |ui| {
-                let full = ui.max_rect();
-                ui.painter().hline(full.x_range(), full.bottom() - 0.5, egui::Stroke::new(1.0, t.border));
-                ui.horizontal_centered(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                    crate::icons::paint(ui.painter(), rect, "pencil", t.icon, t.accent);
-                    ui.add(egui::Label::new(egui::RichText::new(&text).color(t.text)).truncate().selectable(false));
-                });
+        let t = crate::theme::Tokens::get(ctx);
+        let rect = egui::Rect::from_min_size(area.min, egui::vec2(area.width(), BAR_HEIGHT));
+        egui::Area::new(egui::Id::unique("live_step_bar")).interactable(false).order(egui::Order::Middle).fixed_pos(rect.min).show(ctx, |ui| {
+            ui.set_min_size(rect.size());
+            ui.set_max_size(rect.size());
+            ui.painter().rect_filled(rect, 0.0, t.panel);
+            ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0, t.border));
+            let inner = rect.shrink2(egui::vec2(12.0, 0.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                let (icon, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                crate::icons::paint(ui.painter(), icon, "pencil", t.icon, t.accent);
+                ui.add(egui::Label::new(egui::RichText::new(&text).color(t.text)).truncate().selectable(false));
             });
+        });
     }
 
     /// The polite live region that announces steps: drawn while linked, empty until a step.
@@ -861,7 +973,7 @@ impl super::LiveLink {
 
 /// One transition: marks, notices and announcements. The pause itself follows the machine's
 /// [`StepLink::paused`].
-fn take_event(ui: &mut StepUi, event: StepEvent, now: f64, out: &mut Outcome) {
+fn take_event(ui: &mut StepUi, event: StepEvent, now: f64, off: Option<StepsOff>, out: &mut Outcome) {
     match event {
         StepEvent::Paused { at_ms, pause } => ui.peer = PeerTimes { token: pause.token, paused: Some(at_ms), applied: None },
         StepEvent::Applied { at_ms, token } if token == ui.peer.token => ui.peer.applied = Some(at_ms),
@@ -885,8 +997,8 @@ fn take_event(ui: &mut StepUi, event: StepEvent, now: f64, out: &mut Outcome) {
         StepEvent::Failed { at_ms, why } => {
             let asked = ui.asked_at.take();
             ui.mark(StepMark { ms: span(asked, at_ms), paused_ms: None, outcome: why.code() });
-            let text = why.text();
-            ui.announcer.always(text.clone());
+            let text = failure_text(why, off);
+            ui.announcer.always(text.clone(), now);
             out.notices.push(text);
         }
         _ => {}

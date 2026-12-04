@@ -30,6 +30,7 @@ pub use wordcraft_live::{Access, LiveStatus, Peer};
 
 use crate::{WordApp, i18n, now_ms};
 
+pub mod step_failure;
 pub mod steps;
 
 /// The status bar's offer of a waiting copy of live edits the other editors never got
@@ -476,6 +477,10 @@ impl WordApp {
             // Another document is shown: this one is no longer edited live.
             if let Some(LiveMode::Linked(old)) = self.live.take() {
                 let document = old.document;
+                // Input kept for a step belongs to a document no longer shown. Commands that
+                // switch replay it first (`live_steps_before_switch`); a switch made another way
+                // leaves it out, and says so.
+                let left_out = old.step_ui.queued() > 0;
                 let copies = old.editing.stop(&mut self.session);
                 self.keep_live_copies(copies);
                 // Only a page keeps the room's file, so only then does it stay the room's. On the
@@ -483,6 +488,10 @@ impl WordApp {
                 if self.services.hosted {
                     self.live = Some(LiveMode::Left { document });
                     self.status_long(tl!(LEFT_LIVE));
+                }
+                if left_out {
+                    log::info!("live: kept input left out at a document switch");
+                    self.status_long(tl!(steps::LEFT_OUT));
                 }
             }
             return;

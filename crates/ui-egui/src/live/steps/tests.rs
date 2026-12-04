@@ -2,8 +2,9 @@ use serde_json::json;
 use wordcraft_doc::{Block, Document, Pos};
 
 use super::{
-    ANNOUNCE_GAP_MS, Announcer, CHANGING, FAILED, MAKING, MAKING_SLOW, NO_SERVICE, OFFLINE, OLD_CLIENT, PAUSED, QUEUE_FULL, RESUMED, STILL_WAITING,
-    StepFailure, TOO_LARGE, UNDO_CONFLICT, UPDATED, WAITING_FOR, WHAT_CONTEXT, anchors_of, placed, what_key,
+    ANNOUNCE_GAP_MS, ANNOUNCE_HOLD_MS, Announcer, CHANGING, FAILED, LEFT_OUT, MAKING, MAKING_SLOW, NO_SERVICE, OFFLINE, OLD_CLIENT, PAUSED,
+    QUEUE_FULL, RESUMED, STILL_WAITING, StepFailure, StepsOff, TOO_LARGE, UNDO_CONFLICT, UPDATED, WAITING_FOR, WHAT_CONTEXT, anchors_of,
+    failure_text, placed, what_key,
 };
 use crate::i18n::{Lang, set_current};
 
@@ -51,8 +52,57 @@ fn two_announcements_of_one_sort_within_the_gap_are_one() {
     assert_eq!(a.text, "over", "a second step within the gap is not announced again");
     a.start("third".into(), ANNOUNCE_GAP_MS + 1.0);
     assert_eq!(a.text, "third", "one after the gap is");
-    a.always("failed".into());
+    a.always("failed".into(), 3000.0);
     assert_eq!(a.text, "failed", "a failure always is");
+}
+
+/// The live region is emptied once read, so the same text later is announced again.
+#[test]
+fn an_announcement_is_cleared_after_it_was_read() {
+    let mut a = Announcer::default();
+    a.always("failed".into(), 0.0);
+    a.expire(ANNOUNCE_HOLD_MS - 1.0);
+    assert_eq!(a.text, "failed", "it stays long enough to be read");
+    a.expire(ANNOUNCE_HOLD_MS);
+    assert!(a.text.is_empty(), "then the region is empty");
+    a.always("failed".into(), 5000.0);
+    assert_eq!(a.text, "failed", "and the same text is announced again");
+}
+
+/// A position in a table cell (a block without an id) is kept by its neighbours and the path
+/// inside the table, so a paragraph the step adds above the table does not move it.
+#[test]
+fn a_kept_cell_position_follows_its_table() {
+    let mut s = wordcraft_engine::Session::new(Document::from_text(""));
+    s.run("text.insert", &json!({"text": "Top"})).unwrap();
+    s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+    let mut before = s.doc.clone();
+    for (i, b) in before.body.iter_mut().enumerate() {
+        if let Block::Para(p) = std::sync::Arc::make_mut(b) {
+            p.pid = 100 + i as u64;
+        }
+    }
+    let t = before.body.iter().position(|b| matches!(**b, Block::Table(_))).expect("a table");
+    let cell = Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![t as u32, 1, 1, 0]), 0);
+    let params = json!({"start": cell, "end": cell, "unit": "word", "pos": cell});
+    let anchors = anchors_of(&before, &params);
+    assert_eq!(anchors.len(), 3, "start, end and pos are all kept: {anchors:?}");
+    let mut after = before.clone();
+    let mut top = after.body[0].clone();
+    if let Block::Para(p) = std::sync::Arc::make_mut(&mut top) {
+        p.pid = 99;
+    }
+    after.body.insert(0, top);
+    let moved = placed(&after, params.clone(), &anchors).expect("the table is still there");
+    let want = Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![t as u32 + 1, 1, 1, 0]), 0);
+    for k in ["start", "end", "pos"] {
+        let pos: Pos = serde_json::from_value(moved[k].clone()).unwrap();
+        assert_eq!(pos, want, "{k} moved with the table");
+    }
+    assert_eq!(moved["unit"], "word", "other parameters are left alone");
+    let mut gone = before.clone();
+    gone.body.remove(t);
+    assert!(placed(&gone, params, &anchors).is_none(), "the table is gone: nowhere to put it");
 }
 
 /// Section 12 of the design: no user-visible rate limit. The guard against a looping client
@@ -60,10 +110,25 @@ fn two_announcements_of_one_sort_within_the_gap_are_one() {
 #[test]
 fn a_refused_rate_reads_as_an_ordinary_failure() {
     set_current(Lang::EN);
-    assert_eq!(StepFailure::Rate.text(), StepFailure::Timeout.text());
-    assert!(!StepFailure::Rate.text().contains("quickly"));
-    let undo = StepFailure::UndoConflict { kind: "styles".into() }.text();
+    assert_eq!(failure_text(StepFailure::Rate, None), failure_text(StepFailure::Timeout, None));
+    assert_eq!(StepFailure::Rate.text_key(None), FAILED);
+    assert_eq!(StepFailure::NotShared.text_key(None), FAILED, "a change that cannot be carried reads as any failure");
+    let undo = failure_text(StepFailure::UndoConflict { kind: "styles" }, None);
     assert!(undo.contains("the styles"), "the Undo refusal names what changed: {undo}");
+}
+
+/// `step_unavailable` says why from the room's reason, and reads as any failure when the room
+/// gave none.
+#[test]
+fn unavailable_steps_say_why_from_the_reason() {
+    set_current(Lang::EN);
+    assert_eq!(failure_text(StepFailure::Unavailable, Some(StepsOff::OldClient)), OLD_CLIENT);
+    assert_eq!(failure_text(StepFailure::Unavailable, Some(StepsOff::NoService)), NO_SERVICE);
+    assert_eq!(failure_text(StepFailure::Unavailable, None), FAILED);
+    for off in [StepsOff::OldClient, StepsOff::NoService] {
+        assert_eq!(StepsOff::from_wire(off.code()), Some(off));
+    }
+    assert_eq!(StepsOff::from_wire("something_new"), None);
 }
 
 /// Every text of a step and every `{what}` has an Indonesian translation, in the catalogs the
@@ -85,6 +150,7 @@ fn step_texts_are_translated_into_indonesian() {
         NO_SERVICE,
         UNDO_CONFLICT,
         QUEUE_FULL,
+        LEFT_OUT,
         CHANGING,
         super::ANOTHER_EDITOR,
     ];

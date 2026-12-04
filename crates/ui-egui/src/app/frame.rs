@@ -121,10 +121,11 @@ impl WordApp {
                         return;
                     }
                 }
-                self.live_step_bar(ui);
                 crate::language_packs::bar(self, ui);
                 chrome::status_bar(self, ui);
                 panes::show(self, ui);
+                // Over the top of the page area: it reserves no height, so the page never moves.
+                self.live_step_bar(ctx, ui.available_rect_before_wrap());
             }
             if moved(self) {
                 return;
