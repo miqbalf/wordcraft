@@ -83,9 +83,36 @@ impl WordApp {
         }
         let applied = applied_font(id, &params);
         let r = self.execute_user(id, params);
+        // Kept for someone else's step: there is no result yet to act on; the replay runs it
+        // with the same follow-up (`run_kept`).
+        if r.as_ref().is_ok_and(crate::live::steps::is_queued) {
+            return self.after_run(id, applied, r);
+        }
         // A save error already on the status line is the reason to see; the refusal shows otherwise.
         if let (Some(e), true) = (refused, r.is_ok()) {
             self.status(e);
+        }
+        self.after_run(id, applied, r)
+    }
+
+    /// A command kept during someone else's step, run on replay: the engine, then the same
+    /// follow-up [`WordApp::run`] gives a typed command ([`WordApp::after_run`]).
+    pub(crate) fn run_kept(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        let applied = applied_font(id, &params);
+        let r = self.execute(id, params);
+        self.after_run(id, applied, r)
+    }
+
+    /// What [`WordApp::run`] does with a command's result: recent fonts, the inserted picture
+    /// selected, the proofing and accessibility panes, the clipboard's explanation, report dialogs.
+    /// A command that has not run yet (kept for a step, or waiting for the step lock) gets none.
+    /// One that waits for the step lock also keeps the input after it until it ran.
+    pub(crate) fn after_run(&mut self, id: &str, applied: Option<String>, r: Result<Value, String>) -> Result<Value, String> {
+        if let Ok(v) = &r
+            && crate::live::steps::is_queued(v)
+        {
+            self.live_not_run_yet(v);
+            return r;
         }
         if let (Ok(_), Some(name)) = (&r, applied) {
             push_recent_font(&mut self.ui.recent_fonts, &name);
@@ -324,6 +351,9 @@ impl WordApp {
     /// UI-level commands (`ui.*`) are handled here, the rest by the engine.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.clear_command_targets(id);
+        // Input kept for someone else's step belongs to this document: replayed before another
+        // one is shown.
+        self.live_steps_before_switch(id);
         // A browser page has no updater, second window, Zotero or embedded objects: their
         // commands are hidden there, and refused from a shortcut, the search or a script.
         if self.browser_hides(id) {
@@ -379,6 +409,14 @@ impl WordApp {
         // Web: saving and exporting become downloads.
         if self.services.download.is_some() && matches!(id, "file.save" | "file.saveAs" | "file.exportPdf" | "file.exportPng") {
             return self.web_save(id, &params);
+        }
+        // Someone else's exclusive step pauses this window: an edit (or a selection move after
+        // one) waits for it and is replayed in order once it ends.
+        if let Some(r) = self.live_step_hold(id, &params) {
+            return r;
+        }
+        if let Some(r) = self.live_step_intercept(id, &params) {
+            return r;
         }
         let document = self.session.document_id();
         let body_epoch = self.session.ime_body_epoch();
@@ -1227,6 +1265,9 @@ impl WordApp {
     /// shows Select Table to choose one first (#334).
     pub(crate) fn load_recipients(&mut self, params: Value) -> Result<Value, String> {
         let r = self.run("mailings.recipients", params.clone());
+        if r.as_ref().is_ok_and(crate::live::steps::is_queued) {
+            return r;
+        }
         if let Ok(v) = &r
             && v.get("chooseSheet").and_then(Value::as_bool) == Some(true)
         {

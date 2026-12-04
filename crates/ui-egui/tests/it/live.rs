@@ -18,29 +18,38 @@ use wordcraft_ui_egui::live::{
 };
 use wordcraft_ui_egui::{Services, WordApp};
 
-fn file() -> Vec<u8> {
+pub(crate) fn file() -> Vec<u8> {
     wordcraft_engine::io::save_bytes("plan.docx", &Document::from_text("Hello world\nSecond")).unwrap()
 }
 
 /// Bob: a session joined to the room, with no window.
-struct Bob {
-    s: Session,
-    le: LiveEditing<MemHub>,
+pub(crate) struct Bob {
+    pub(crate) s: Session,
+    pub(crate) le: LiveEditing<MemHub>,
 }
 
 impl Bob {
-    fn join(relay: &MemRelay) -> Bob {
+    pub(crate) fn join(relay: &MemRelay) -> Bob {
         Bob::join_as(relay, "bob", "Bob")
+    }
+
+    /// Bob in a room whose file is `bytes`.
+    pub(crate) fn join_file(relay: &MemRelay, bytes: &[u8]) -> Bob {
+        Bob::join_file_as(relay, "bob", "Bob", bytes)
     }
 
     /// Another editor, or with `craft_office` the document service that saves the file.
     fn join_as(relay: &MemRelay, uid: &str, display: &str) -> Bob {
+        Bob::join_file_as(relay, uid, display, &file())
+    }
+
+    fn join_file_as(relay: &MemRelay, uid: &str, display: &str, bytes: &[u8]) -> Bob {
         let mut s = Session::new(Document::new());
-        let le = LiveEditing::start(relay.connect(uid, display, true), ROOM, &file(), "plan.docx", &mut s).unwrap();
+        let le = LiveEditing::start(relay.connect(uid, display, true), ROOM, bytes, "plan.docx", &mut s).unwrap();
         Bob { s, le }
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         self.s.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.text.clone()).collect::<Vec<_>>().join("\n")
     }
 }
@@ -56,17 +65,29 @@ fn alice_with(relay: &MemRelay, access: Access, may_edit: bool, services: Servic
 }
 
 /// [`alice_with`], with `set_up` run on the linked window before its first frame.
-fn alice_set_up(
+pub(crate) fn alice_set_up(
     relay: &MemRelay,
     access: Access,
     may_edit: bool,
     services: Services,
     set_up: impl FnOnce(&mut WordApp),
 ) -> (Harness<'static, WordApp>, MemHub) {
+    alice_set_up_file(relay, access, may_edit, services, &file(), set_up)
+}
+
+/// [`alice_set_up`] in a room whose file is `bytes`.
+pub(crate) fn alice_set_up_file(
+    relay: &MemRelay,
+    access: Access,
+    may_edit: bool,
+    services: Services,
+    bytes: &[u8],
+    set_up: impl FnOnce(&mut WordApp),
+) -> (Harness<'static, WordApp>, MemHub) {
     let mut app = WordApp::new(Session::new(Document::new()), services);
     app.ui.language = "en".into();
     let hub = relay.connect("alice", "Alice", may_edit);
-    app.start_live(Box::new(hub.clone()), ROOM, &file(), "plan.docx", access).unwrap();
+    app.start_live(Box::new(hub.clone()), ROOM, bytes, "plan.docx", access).unwrap();
     set_up(&mut app);
     let h = Harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
         |ui, app: &mut WordApp| {
@@ -80,7 +101,7 @@ fn alice_set_up(
 }
 
 /// Run Alice's frames and Bob's pump until the relay has nothing left to deliver.
-fn settle(relay: &MemRelay, h: &mut Harness<'static, WordApp>, bob: &mut Bob) {
+pub(crate) fn settle(relay: &MemRelay, h: &mut Harness<'static, WordApp>, bob: &mut Bob) {
     settle_all(relay, h, &mut [bob]);
 }
 
@@ -100,18 +121,18 @@ fn settle_all(relay: &MemRelay, h: &mut Harness<'static, WordApp>, others: &mut 
     }
 }
 
-fn alice_text(h: &mut Harness<'static, WordApp>) -> String {
+pub(crate) fn alice_text(h: &mut Harness<'static, WordApp>) -> String {
     h.state().session.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.text.clone()).collect::<Vec<_>>().join("\n")
 }
 
 /// Typing in Alice's window, as the keyboard delivers it.
-fn type_text(h: &mut Harness<'static, WordApp>, text: &str) {
+pub(crate) fn type_text(h: &mut Harness<'static, WordApp>, text: &str) {
     h.event(egui::Event::Text(text.into()));
     h.step();
     h.step();
 }
 
-fn has_label(h: &Harness<'static, WordApp>, label: &str) -> bool {
+pub(crate) fn has_label(h: &Harness<'static, WordApp>, label: &str) -> bool {
     h.query_all_by_label(label).next().is_some()
 }
 
@@ -204,13 +225,13 @@ fn non_shareable_command_is_disabled_while_live() {
 }
 
 /// The host's `live-state` reports, as they are made.
-fn recorded_reports() -> (Services, Rc<RefCell<Vec<LiveReport>>>) {
+pub(crate) fn recorded_reports() -> (Services, Rc<RefCell<Vec<LiveReport>>>) {
     let (services, reports, _) = recorded();
     (services, reports)
 }
 
 /// The host's `live-state` reports and its unsaved-changes flags (the leave guard), as made.
-fn recorded() -> (Services, Rc<RefCell<Vec<LiveReport>>>, Rc<RefCell<Vec<bool>>>) {
+pub(crate) fn recorded() -> (Services, Rc<RefCell<Vec<LiveReport>>>, Rc<RefCell<Vec<bool>>>) {
     let reports = Rc::new(RefCell::new(Vec::new()));
     let dirty = Rc::new(RefCell::new(Vec::new()));
     let (seen, guard) = (Rc::clone(&reports), Rc::clone(&dirty));

@@ -1,0 +1,692 @@
+//! Exclusive steps in the window (lane W2): someone else's step pauses Alice's window, her input
+//! waits and is replayed in order, the bar and the live region say what happens, and the host
+//! report carries the step's marks. The step machine is the stub of the R3 API
+//! ([`StubSteps`]); the document still travels through the in-memory relay to Bob.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use egui::accesskit::{Live, Role};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use serde_json::json;
+use wordcraft_doc::Pos;
+use wordcraft_engine::Selection;
+use wordcraft_live::testing::MemRelay;
+use wordcraft_ui_egui::live::Access;
+use wordcraft_ui_egui::live::steps::{
+    FAILED, HolderPhase, LEFT_OUT, MAKING, NO_SERVICE, OWN_WAIT_BACKSTOP_MS, OWN_WAIT_GRACE_MS, Pause, QUEUE_CAP, QUEUE_FULL, RESUMED, Release,
+    Resume, StepFailure, StepsOff, StubSteps, UPDATED, is_queued,
+};
+use wordcraft_ui_egui::{Services, WordApp};
+
+use crate::live::{Bob, alice_set_up_file, alice_text, file, has_label, recorded_reports, settle, type_text};
+
+/// Alice's window with the stub machine and a clock the test moves, joined with Bob.
+fn alice_paused_by(services: Services) -> (Harness<'static, WordApp>, StubSteps, Rc<Cell<f64>>, MemRelay, Bob) {
+    alice_paused_in(services, &file())
+}
+
+/// [`alice_paused_by`] in a room whose file is `bytes`.
+fn alice_paused_in(services: Services, bytes: &[u8]) -> (Harness<'static, WordApp>, StubSteps, Rc<Cell<f64>>, MemRelay, Bob) {
+    let relay = MemRelay::new();
+    let bob = Bob::join_file(&relay, bytes);
+    let steps = StubSteps::new();
+    let now = Rc::new(Cell::new(0.0));
+    let (machine, clock) = (steps.clone(), Rc::clone(&now));
+    let (h, _hub) = alice_set_up_file(&relay, Access::Edit, true, services, bytes, move |app| {
+        app.live_set_clock(Box::new(move || clock.get()));
+        app.live_set_steps(Box::new(machine));
+    });
+    (h, steps, now, relay, bob)
+}
+
+fn bobs_step(token: u64, kind: &str, lease_ms: u64) -> Pause {
+    Pause { token, holder_id: "bob".into(), holder: "Bob".into(), kind: kind.into(), lease_ms }
+}
+
+fn caret(h: &mut Harness<'static, WordApp>, block: usize, off: usize) {
+    h.state_mut().session.sel = Selection::caret(Pos::body(block, off));
+}
+
+fn first_para(h: &mut Harness<'static, WordApp>) -> String {
+    alice_text(h).lines().next().unwrap_or_default().to_string()
+}
+
+/// "Type, move the caret, type" while paused lands in the same places, in order, for Alice and
+/// for Bob, and nothing reaches the document before the pause ends.
+#[test]
+fn typing_during_a_pause_is_kept_and_replayed_in_order() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, "Hello world".len());
+    steps.pause(0.0, bobs_step(7, "table", 10_000));
+    h.step();
+    assert!(h.state().live_paused(), "Bob's step pauses Alice");
+    let before = (alice_text(&mut h), bob.text());
+    type_text(&mut h, "a");
+    let r = h.state_mut().run("text.insert", json!({"text": "b"})).unwrap();
+    assert!(is_queued(&r), "a kept command says it was queued, not what it did: {r}");
+    h.state_mut().run("caret.left", json!({})).unwrap();
+    type_text(&mut h, "X");
+    settle(&relay, &mut h, &mut bob);
+    assert_eq!((alice_text(&mut h), bob.text()), before, "nothing typed reaches the document during the pause");
+    assert!(h.state().live_queued() >= 3, "it waits instead");
+    steps.land(400.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(!h.state().live_paused());
+    assert_eq!(h.state().live_queued(), 0);
+    assert_eq!(first_para(&mut h), "Hello worldaXb", "typed, moved, typed: replayed in order");
+    assert_eq!(bob.text(), alice_text(&mut h), "and shared");
+}
+
+/// A caret move before anything waits needs no queue; view commands and copy run at once.
+#[test]
+fn moving_and_viewing_work_at_once_while_paused() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, 5);
+    steps.pause(0.0, bobs_step(3, "layout", 10_000));
+    h.step();
+    h.state_mut().run("caret.right", json!({})).unwrap();
+    assert_eq!(h.state().session.sel.focus, Pos::body(0, 6), "the caret moves at once: nothing waits");
+    let zoom = h.state().session.view.zoom;
+    let r = h.state_mut().run("view.zoomIn", json!({})).unwrap();
+    assert!(!is_queued(&r));
+    h.step();
+    assert!(h.state().session.view.zoom > zoom, "zoom works during the pause");
+    assert!(!h.state_mut().run("edit.copy", json!({})).is_ok_and(|v| is_queued(&v)), "so does copy");
+    assert_eq!(h.state().live_queued(), 0, "none of them waits");
+}
+
+/// The queue holds QUEUE_CAP commands; past it, input is dropped with one notice.
+#[test]
+fn a_full_queue_drops_the_last_keys_and_says_so_once() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 1, 0);
+    steps.pause(0.0, bobs_step(4, "styles", 10_000));
+    h.step();
+    let mut refused = 0;
+    for _ in 0..QUEUE_CAP + 20 {
+        if h.state_mut().run("text.insert", json!({"text": "k"})).is_err() {
+            refused += 1;
+        }
+    }
+    assert_eq!(h.state().live_queued(), QUEUE_CAP);
+    assert_eq!(refused, 20, "the keys past the cap are refused");
+    h.step();
+    assert!(h.query_by_role_and_label(Role::Status, QUEUE_FULL).is_some(), "and the person is told");
+    // A drag with the queue full is not kept, and the selection goes back to where the kept
+    // input left it.
+    let kept = h.state().session.sel.clone();
+    caret(&mut h, 0, 2);
+    h.step();
+    assert_eq!(h.state().session.sel, kept, "the selection is put back");
+    assert_eq!(h.state().live_queued(), QUEUE_CAP);
+    steps.land(100.0);
+    settle(&relay, &mut h, &mut bob);
+    let second = alice_text(&mut h).lines().nth(1).unwrap_or_default().to_string();
+    assert_eq!(second.matches('k').count(), QUEUE_CAP, "everything kept was typed");
+}
+
+/// The bar names the holder and what changes, a polite status region announces it without
+/// taking focus, it says it is still waiting after a while, and says so again when it is over.
+#[test]
+fn the_bar_says_who_changes_what_and_is_announced() {
+    let (mut h, steps, now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    type_text(&mut h, "x");
+    let focused = h.ctx.memory(|m| m.focused());
+    steps.pause(0.0, bobs_step(5, "layout", 10_000));
+    h.step();
+    h.step();
+    let text = "Bob is changing the page layout… Your typing continues in a moment.";
+    assert!(has_label(&h, text), "the bar (and status line) say who and what");
+    let status = h.get_by_role_and_label(Role::Status, text);
+    assert_eq!(status.accesskit_node().live(), Live::Polite, "announced politely");
+    assert_eq!(h.ctx.memory(|m| m.focused()), focused, "the pause takes no focus");
+    now.set(3_500.0);
+    h.step();
+    assert!(has_label(&h, "Still waiting for Bob's change. Your typing is kept."), "a long pause says so");
+    steps.land(3_600.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(!has_label(&h, text), "the bar goes away");
+    assert!(h.query_by_role_and_label(Role::Status, UPDATED).is_some(), "and the end is announced");
+}
+
+/// A step that ends without its op says only that typing goes on.
+#[test]
+fn a_step_that_did_not_happen_resumes_quietly() {
+    let (mut h, steps, now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    steps.pause(0.0, bobs_step(6, "lists", 10_000));
+    h.step();
+    now.set(5_000.0);
+    steps.resume(500.0, Resume::Released(Release::Left));
+    h.step();
+    h.step();
+    assert!(!h.state().live_paused());
+    assert!(h.query_by_role_and_label(Role::Status, RESUMED).is_some());
+}
+
+/// The window's own watchdog ends a pause whose release never came: the kept input goes out.
+#[test]
+fn a_pause_past_its_lease_ends_by_itself() {
+    let (services, reports) = recorded_reports();
+    let (mut h, steps, now, relay, mut bob) = alice_paused_by(services);
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, 0);
+    steps.pause(0.0, bobs_step(8, "picture", 1_000));
+    h.step();
+    type_text(&mut h, "Z");
+    assert!(!first_para(&mut h).starts_with('Z'));
+    now.set(2_500.0);
+    h.step();
+    assert!(h.state().live_paused(), "not before the lease and its grace");
+    now.set(3_100.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(!h.state().live_paused(), "then it ends");
+    assert!(first_para(&mut h).starts_with('Z'), "and the kept typing is in");
+    assert!(bob.text().starts_with('Z'), "for Bob too");
+    let last = reports.borrow().iter().rev().find_map(|r| r.last_step.clone()).expect("a step mark");
+    assert_eq!(last.outcome, "watchdog");
+    assert!(last.paused_ms.is_some_and(|ms| ms >= 1_000), "paused at least for the lease");
+}
+
+/// The holder: quiet at first, then "Making this change…"; "Waiting for…" while another step
+/// runs; the failure text when it did not happen, with its marks in the report.
+#[test]
+fn the_holder_is_told_how_its_change_goes() {
+    let (services, reports) = recorded_reports();
+    let (mut h, steps, now, relay, mut bob) = alice_paused_by(services);
+    settle(&relay, &mut h, &mut bob);
+    steps.ask(0.0, "table", false);
+    h.step();
+    assert!(!has_label(&h, MAKING), "a quick step says nothing");
+    now.set(600.0);
+    steps.advance(100.0, HolderPhase::Granted);
+    h.step();
+    h.step();
+    assert!(has_label(&h, MAKING), "a slower one says it is being made");
+    steps.deny(700.0, "Bob");
+    h.step();
+    assert!(has_label(&h, "Waiting for Bob's change…"));
+    steps.fail(10_500.0, StepFailure::GaveUp);
+    now.set(11_000.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(has_label(&h, FAILED), "the failure is told");
+    assert!(!has_label(&h, MAKING));
+    let last = reports.borrow().iter().rev().find_map(|r| r.last_step.clone()).expect("a step mark");
+    assert_eq!(last.outcome, "gave_up");
+    assert!(last.ms.is_some_and(|ms| ms > 0));
+}
+
+/// A peer's marks: the pause to the op applied, and the pause to the resume.
+#[test]
+fn a_landed_step_leaves_its_marks_in_the_report() {
+    let (services, reports) = recorded_reports();
+    let (mut h, steps, now, relay, mut bob) = alice_paused_by(services);
+    settle(&relay, &mut h, &mut bob);
+    steps.pause(1_000.0, bobs_step(9, "refs", 10_000));
+    h.step();
+    steps.land(1_600.0);
+    now.set(2_000.0);
+    settle(&relay, &mut h, &mut bob);
+    let last = reports.borrow().iter().rev().find_map(|r| r.last_step.clone()).expect("a step mark");
+    assert_eq!(last.outcome, "landed");
+    assert!(last.ms.is_some_and(|ms| ms > 0) && last.ms <= last.paused_ms, "{last:?}");
+    assert_eq!(last.to_json()["outcome"], "landed");
+}
+
+/// Closing the page ends the pause and sends what was kept at once.
+#[test]
+fn closing_the_page_sends_what_waited() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, 0);
+    steps.pause(0.0, bobs_step(10, "layout", 10_000));
+    h.step();
+    type_text(&mut h, "Q");
+    assert!(!first_para(&mut h).starts_with('Q'));
+    h.state_mut().live_page_closing();
+    assert!(steps.closed(), "the machine heard it");
+    assert!(first_para(&mut h).starts_with('Q'), "the kept typing is in at once");
+    settle(&relay, &mut h, &mut bob);
+    assert!(bob.text().starts_with('Q'), "and reached Bob");
+    h.state_mut().live_page_hidden(true);
+    assert_eq!(steps.standby(), Some(true), "a hidden page goes on standby");
+}
+
+/// A click into another paragraph while typing waits is replayed between the typing, and still
+/// lands in its paragraph when Bob's step put a paragraph above it.
+#[test]
+fn a_click_kept_during_a_pause_follows_its_paragraph() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, "Hello world".len());
+    steps.pause(0.0, bobs_step(11, "table", 10_000));
+    h.step();
+    type_text(&mut h, "a");
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(1, 0)})).unwrap();
+    type_text(&mut h, "b");
+    // Bob's step: a new paragraph at the top.
+    bob.s.sel = Selection::caret(Pos::body(0, 0));
+    bob.le.run(&mut bob.s, "text.insert", &json!({"text": "Top"})).unwrap();
+    bob.le.run(&mut bob.s, "text.newParagraph", &json!({})).unwrap();
+    settle(&relay, &mut h, &mut bob);
+    assert!(alice_text(&mut h).starts_with("Top\n"), "Bob's paragraph arrives during the pause");
+    steps.land(300.0);
+    settle(&relay, &mut h, &mut bob);
+    assert_eq!(alice_text(&mut h), "Top\nHello worlda\nbSecond", "each kept edit in its own paragraph");
+    assert_eq!(bob.text(), alice_text(&mut h));
+}
+
+/// A selection made outside a command (a drag) while typing waits is kept in its order too.
+#[test]
+fn a_selection_made_without_a_command_waits_its_turn() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, 0);
+    steps.pause(0.0, bobs_step(12, "table", 10_000));
+    h.step();
+    type_text(&mut h, "1");
+    caret(&mut h, 1, 0);
+    h.step();
+    assert_eq!(h.state().session.sel.focus, Pos::body(0, 0), "the caret stays until the replay");
+    type_text(&mut h, "2");
+    steps.land(100.0);
+    settle(&relay, &mut h, &mut bob);
+    assert_eq!(alice_text(&mut h), "1Hello world\n2Second");
+}
+
+/// A click into a table cell while typing waits lands in that cell, even when Bob's step put a
+/// paragraph above the table.
+#[test]
+fn a_cell_click_kept_during_a_pause_follows_its_table() {
+    // The room's file has a table under its two paragraphs (a table is inserted by a step).
+    let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello world\nSecond"));
+    s.sel = Selection::caret(Pos::body(1, "Second".len()));
+    s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+    let bytes = wordcraft_engine::io::save_bytes("plan.docx", &s.doc).unwrap();
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_in(Services::default(), &bytes);
+    settle(&relay, &mut h, &mut bob);
+    let t = h.state().session.doc.body.iter().position(|b| matches!(**b, wordcraft_doc::Block::Table(_))).expect("a table");
+    let cell = |t: usize| Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![t as u32, 1, 1, 0]), 0);
+    caret(&mut h, 0, "Hello".len());
+    steps.pause(0.0, bobs_step(13, "layout", 10_000));
+    h.step();
+    type_text(&mut h, "a");
+    let r = h.state_mut().run("select.dragUnit", json!({"unit": "word", "start": cell(t), "end": cell(t), "pos": cell(t)})).unwrap();
+    assert!(is_queued(&r));
+    type_text(&mut h, "c");
+    bob.s.sel = Selection::caret(Pos::body(0, 0));
+    bob.le.run(&mut bob.s, "text.insert", &json!({"text": "Top"})).unwrap();
+    bob.le.run(&mut bob.s, "text.newParagraph", &json!({})).unwrap();
+    settle(&relay, &mut h, &mut bob);
+    steps.land(300.0);
+    settle(&relay, &mut h, &mut bob);
+    let in_cell = h.state().session.doc.para_at(&cell(t + 1)).map(|p| p.text.to_string());
+    assert_eq!(in_cell.as_deref(), Some("c"), "typed in the cell it was clicked in");
+    let text = alice_text(&mut h);
+    assert!(text.starts_with("Top\nHelloa world"), "{text}");
+    assert_eq!(bob.text(), text);
+}
+
+/// Typing kept for a paragraph Bob's step removed is left out with one notice, never typed at
+/// a stale place.
+#[test]
+fn typing_for_a_paragraph_that_is_gone_is_left_out_with_a_notice() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, "Hello world".len());
+    steps.pause(0.0, bobs_step(14, "layout", 10_000));
+    h.step();
+    type_text(&mut h, "a");
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(1, 3)})).unwrap();
+    // A relative move after it does not bring the typing back (F-2).
+    h.state_mut().run("caret.right", json!({})).unwrap();
+    type_text(&mut h, "zz");
+    // Bob's step removes "Second".
+    bob.s.sel = Selection { anchor: Pos::body(0, "Hello world".len()), focus: Pos::body(1, "Second".len()) };
+    bob.le.run(&mut bob.s, "text.delete", &json!({})).unwrap();
+    settle(&relay, &mut h, &mut bob);
+    steps.land(300.0);
+    settle(&relay, &mut h, &mut bob);
+    assert_eq!(alice_text(&mut h), "Hello worlda", "the typing for the gone paragraph is left out");
+    assert_eq!(bob.text(), alice_text(&mut h));
+    h.step();
+    assert!(h.query_by_role_and_label(Role::Status, LEFT_OUT).is_some(), "and the person is told once");
+}
+
+/// Opening another document while typing waits sends the typing to the room first.
+#[test]
+fn a_document_switch_replays_what_waited_first() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, 0);
+    steps.pause(0.0, bobs_step(15, "layout", 10_000));
+    h.step();
+    type_text(&mut h, "Q");
+    h.state_mut().run("file.new", json!({})).unwrap();
+    settle(&relay, &mut h, &mut bob);
+    assert!(bob.text().starts_with("QHello"), "the kept typing reached the room: {}", bob.text());
+    assert!(!h.state().live_paused());
+}
+
+/// A step the room cannot take says why, from the reason the room gave.
+#[test]
+fn an_unavailable_step_says_why() {
+    let (mut h, steps, now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    steps.set_steps_off(Some(StepsOff::NoService));
+    steps.ask(0.0, "styles", false);
+    steps.fail(50.0, StepFailure::Unavailable);
+    now.set(100.0);
+    h.step();
+    h.step();
+    assert!(has_label(&h, NO_SERVICE), "the holder reads why");
+}
+
+/// A click kept after kept typing in the same paragraph lands where it was made: the typing
+/// before it moves it, as it would have moved on the screen.
+#[test]
+fn a_click_after_kept_typing_in_the_same_paragraph_lands_where_it_was_made() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, 0);
+    steps.pause(0.0, bobs_step(16, "layout", 10_000));
+    h.step();
+    type_text(&mut h, "XX");
+    // Between "Hello" and " world" as the screen shows it, without the kept "XX".
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(0, "Hello".len())})).unwrap();
+    type_text(&mut h, "Y");
+    h.state_mut().run("text.backspace", json!({})).unwrap();
+    h.state_mut().run("text.backspace", json!({})).unwrap();
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(0, "Hello wor".len())})).unwrap();
+    type_text(&mut h, "Z");
+    steps.land(200.0);
+    settle(&relay, &mut h, &mut bob);
+    assert_eq!(first_para(&mut h), "XXHell worZld", "each kept click where it was made");
+    assert_eq!(bob.text(), alice_text(&mut h));
+}
+
+/// A kept command gets the follow-up a typed one gets: a font applied while paused joins
+/// Recently Used Fonts once it runs (F-3).
+#[test]
+fn a_kept_command_gets_the_follow_up_of_a_typed_one() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    h.state_mut().session.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 5) };
+    steps.pause(0.0, bobs_step(17, "layout", 10_000));
+    h.step();
+    let r = h.state_mut().run("format.font", json!({"name": "Georgia"})).unwrap();
+    assert!(is_queued(&r));
+    assert!(!h.state().ui.recent_fonts.iter().any(|f| f == "Georgia"), "not before it runs");
+    steps.land(100.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(h.state().ui.recent_fonts.iter().any(|f| f == "Georgia"), "then it joins the recent fonts");
+}
+
+/// The room's file: "Hello world", "Second", then a 2 x 2 table whose cell (1, 1) says "cell".
+fn table_file() -> (Vec<u8>, usize) {
+    let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello world\nSecond"));
+    s.sel = Selection::caret(Pos::body(1, "Second".len()));
+    s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+    let t = s.doc.body.iter().position(|b| matches!(**b, wordcraft_doc::Block::Table(_))).expect("a table");
+    s.sel = Selection::caret(in_cell(t, 0));
+    s.run("text.insert", &json!({"text": "cell"})).unwrap();
+    (wordcraft_engine::io::save_bytes("plan.docx", &s.doc).unwrap(), t)
+}
+
+fn in_cell(t: usize, off: usize) -> Pos {
+    Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![t as u32, 1, 1, 0]), off)
+}
+
+/// "Type, click, type" inside one table cell during a pause: every key lands where it was typed
+/// (H-1). The kept typing changes the cell; the click after it still knows its cell.
+#[test]
+fn type_click_type_in_one_cell_lands_every_key() {
+    let (bytes, t) = table_file();
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_in(Services::default(), &bytes);
+    settle(&relay, &mut h, &mut bob);
+    h.state_mut().session.sel = Selection::caret(in_cell(t, 0));
+    steps.pause(0.0, bobs_step(18, "layout", 10_000));
+    h.step();
+    type_text(&mut h, "X");
+    // Between "ce" and "ll" as the screen shows it, without the kept "X".
+    h.state_mut().run("caret.set", json!({"pos": in_cell(t, "ce".len())})).unwrap();
+    type_text(&mut h, "Y");
+    h.state_mut().run("caret.set", json!({"pos": in_cell(t, "cell".len())})).unwrap();
+    type_text(&mut h, "Z");
+    steps.land(200.0);
+    settle(&relay, &mut h, &mut bob);
+    let cell = h.state().session.doc.para_at(&in_cell(t, 0)).map(|p| p.text.to_string());
+    assert_eq!(cell.as_deref(), Some("XceYllZ"), "every kept key in its place");
+    assert!(h.query_by_role_and_label(Role::Status, LEFT_OUT).is_none(), "nothing was left out");
+    assert_eq!(bob.s.doc.para_at(&in_cell(t, 0)).map(|p| p.text.to_string()), cell);
+}
+
+/// Delete at the end of a paragraph joins the next one into it: a click kept in the next one
+/// follows it there (H-2).
+#[test]
+fn a_click_after_a_kept_forward_join_follows_its_paragraph() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, "Hello world".len());
+    steps.pause(0.0, bobs_step(19, "layout", 10_000));
+    h.step();
+    h.state_mut().run("text.delete", json!({})).unwrap();
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(1, "Sec".len())})).unwrap();
+    type_text(&mut h, "Z");
+    steps.land(200.0);
+    settle(&relay, &mut h, &mut bob);
+    assert_eq!(alice_text(&mut h), "Hello worldSecZond");
+    assert_eq!(bob.text(), alice_text(&mut h));
+}
+
+/// After a kept paste of several paragraphs, a click kept in the pasted-into paragraph past the
+/// paste has no sure place: it and the typing after it are left out with the notice (H-2).
+#[test]
+fn a_click_after_a_kept_multi_paragraph_paste_is_left_out() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, "Hello".len());
+    steps.pause(0.0, bobs_step(20, "layout", 10_000));
+    h.step();
+    let r = h.state_mut().run("edit.pasteText", json!({"text": "A\nB"})).unwrap();
+    assert!(is_queued(&r));
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(0, "Hello wo".len())})).unwrap();
+    type_text(&mut h, "Z");
+    steps.land(200.0);
+    settle(&relay, &mut h, &mut bob);
+    let text = alice_text(&mut h);
+    assert!(text.starts_with("HelloA\nB world"), "the paste is in: {text}");
+    assert!(!text.contains('Z'), "the click past it is left out, and the typing after it: {text}");
+    h.step();
+    assert!(h.query_by_role_and_label(Role::Status, LEFT_OUT).is_some(), "and the person is told");
+}
+
+/// A kept step command that finds the lock busy stops the replay: the typing kept after it waits
+/// until it ran, so "set the font, then type" stays in that order, and the step command gets its
+/// follow-up once it ran (J-1).
+#[test]
+fn a_kept_step_that_waits_for_the_lock_keeps_what_came_after_it() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, 0);
+    steps.busy("format.font");
+    steps.pause(0.0, bobs_step(21, "layout", 10_000));
+    h.step();
+    assert!(is_queued(&h.state_mut().run("format.font", json!({"name": "Georgia"})).unwrap()));
+    type_text(&mut h, "X");
+    steps.land(100.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(!h.state().live_paused(), "Bob's step is over");
+    assert!(!first_para(&mut h).starts_with('X'), "the typing waits for the step before it");
+    assert!(h.state().live_queued() >= 1, "kept");
+    assert!(!h.state().ui.recent_fonts.iter().any(|f| f == "Georgia"), "the step has not run");
+    // Typed now, it waits behind them too.
+    type_text(&mut h, "Y");
+    steps.run_waiting(300.0, Ok(json!({})));
+    settle(&relay, &mut h, &mut bob);
+    assert!(first_para(&mut h).starts_with("XY"), "then the typing, in order: {}", first_para(&mut h));
+    assert_eq!(h.state().live_queued(), 0);
+    assert!(h.state().ui.recent_fonts.iter().any(|f| f == "Georgia"), "and the step got its follow-up");
+    assert_eq!(bob.text(), alice_text(&mut h));
+}
+
+/// The same without a pause: a step command typed while the lock is busy keeps the typing after
+/// it until it ran.
+#[test]
+fn typing_after_a_waiting_step_command_lands_after_it() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, 0);
+    steps.busy("format.font");
+    let r = h.state_mut().run("format.font", json!({"name": "Georgia"})).unwrap();
+    assert_eq!(r["step"], "waiting");
+    type_text(&mut h, "X");
+    settle(&relay, &mut h, &mut bob);
+    assert!(!first_para(&mut h).starts_with('X'), "kept behind the waiting step");
+    steps.run_waiting(200.0, Ok(json!({})));
+    settle(&relay, &mut h, &mut bob);
+    assert!(first_para(&mut h).starts_with('X'));
+    assert!(h.state().ui.recent_fonts.iter().any(|f| f == "Georgia"));
+}
+
+/// Enter inside a table cell splits its paragraph: a click kept after it, past the split, lands
+/// in the new paragraph of the cell (J-3).
+#[test]
+fn a_click_after_a_kept_enter_in_a_cell_lands_in_the_new_paragraph() {
+    let (bytes, t) = table_file();
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_in(Services::default(), &bytes);
+    settle(&relay, &mut h, &mut bob);
+    h.state_mut().session.sel = Selection::caret(in_cell(t, "ce".len()));
+    steps.pause(0.0, bobs_step(22, "layout", 10_000));
+    h.step();
+    h.state_mut().run("text.newParagraph", json!({})).unwrap();
+    h.state_mut().run("caret.set", json!({"pos": in_cell(t, "cell".len())})).unwrap();
+    type_text(&mut h, "Z");
+    steps.land(200.0);
+    settle(&relay, &mut h, &mut bob);
+    let block = |h: &Harness<'static, WordApp>, b: u32| {
+        let pos = Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![t as u32, 1, 1, b]), 0);
+        h.state().session.doc.para_at(&pos).map(|p| p.text.to_string())
+    };
+    // AutoCorrect may capitalise the start of the first paragraph on Enter.
+    assert_eq!(block(&h, 0).map(|t| t.to_lowercase()).as_deref(), Some("ce"));
+    assert_eq!(block(&h, 1).as_deref(), Some("llZ"), "the click past the split, in the new paragraph");
+    assert!(h.query_by_role_and_label(Role::Status, LEFT_OUT).is_none(), "nothing left out");
+}
+
+/// An edit at its own positions (the improved text put over a range) moves a click kept after
+/// it in that paragraph, measured at its range, not at the selection (J-3).
+#[test]
+fn a_click_after_a_kept_edit_at_its_own_range_is_measured_there() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 1, 0);
+    steps.pause(0.0, bobs_step(23, "layout", 10_000));
+    h.step();
+    let r = h
+        .state_mut()
+        .run(
+            "review.improveApply",
+            json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, "Hello".len()), "original": "Hello", "proposal": "Goodbye"}),
+        )
+        .unwrap();
+    assert!(is_queued(&r));
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(0, "Hello wor".len())})).unwrap();
+    type_text(&mut h, "Z");
+    steps.land(200.0);
+    settle(&relay, &mut h, &mut bob);
+    assert_eq!(first_para(&mut h), "Goodbye worZld");
+    assert_eq!(bob.text(), alice_text(&mut h));
+}
+
+/// Alice's own step command waits for the lock, with "X" typed after it.
+fn alice_waits_for_her_step() -> (Harness<'static, WordApp>, StubSteps, Rc<Cell<f64>>, MemRelay, Bob) {
+    let (mut h, steps, now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, 0);
+    steps.busy("format.font");
+    let r = h.state_mut().run("format.font", json!({"name": "Georgia"})).unwrap();
+    assert_eq!(r["step"], "waiting");
+    type_text(&mut h, "X");
+    settle(&relay, &mut h, &mut bob);
+    assert!(!first_para(&mut h).starts_with('X'), "kept behind the waiting step");
+    (h, steps, now, relay, bob)
+}
+
+/// Someone else's step pausing the window and ending does not let the typing pass the own step
+/// that still waits (K-1).
+#[test]
+fn a_pause_ending_keeps_the_typing_behind_the_own_waiting_step() {
+    let (mut h, steps, _now, relay, mut bob) = alice_waits_for_her_step();
+    steps.pause(0.0, bobs_step(24, "layout", 10_000));
+    h.step();
+    steps.land(100.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(!h.state().live_paused(), "Bob's step is over");
+    assert!(!first_para(&mut h).starts_with('X'), "the typing still waits for the own step");
+    steps.run_waiting(200.0, Ok(json!({})));
+    settle(&relay, &mut h, &mut bob);
+    assert!(first_para(&mut h).starts_with('X'), "then it lands, after the step");
+}
+
+/// A machine that reports runs is waited for, however long it shows nothing open; steps going
+/// off lets the typing go (K-2).
+#[test]
+fn a_machine_that_reports_runs_is_waited_for_until_it_does_or_steps_are_off() {
+    let (mut h, steps, now, relay, mut bob) = alice_waits_for_her_step();
+    steps.let_go();
+    now.set(10_000.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(!first_para(&mut h).starts_with('X'), "no grace release for a machine that reports runs");
+    steps.set_steps_off(Some(StepsOff::NoService));
+    settle(&relay, &mut h, &mut bob);
+    assert!(first_para(&mut h).starts_with('X'), "steps are off: the typing goes");
+}
+
+/// While the own step command waits and the machine shows nothing open, the bar still says
+/// what the typing waits for; a machine that never reports the run lets it go at the backstop,
+/// counted from when it last showed a step open (L-1).
+#[test]
+fn the_own_wait_shows_in_the_bar_and_ends_at_the_backstop() {
+    let (mut h, steps, now, relay, mut bob) = alice_waits_for_her_step();
+    steps.let_go();
+    settle(&relay, &mut h, &mut bob);
+    assert!(has_label(&h, "Waiting for Bob's change…"), "the bar shows the wait, with the last holder");
+    now.set(5_000.0);
+    steps.ask(5_000.0, "format", false);
+    steps.deny(5_000.0, "Carol");
+    settle(&relay, &mut h, &mut bob);
+    steps.let_go();
+    now.set(5_000.0 + OWN_WAIT_BACKSTOP_MS - 100.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(!first_para(&mut h).starts_with('X'), "within the backstop after it last showed open");
+    assert!(has_label(&h, "Waiting for Carol's change…"), "still shown, with the last holder seen");
+    now.set(5_000.0 + OWN_WAIT_BACKSTOP_MS + 100.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(first_para(&mut h).starts_with('X'), "after it: released");
+    assert!(!has_label(&h, "Waiting for Carol's change…"), "and the bar is gone");
+}
+
+/// A machine that does not report runs keeps the typing only for the grace after it last showed
+/// a step open, counted from then, not from the start of the wait (K-2).
+#[test]
+fn without_reported_runs_the_grace_counts_from_the_last_busy_pump() {
+    let (mut h, steps, now, relay, mut bob) = alice_waits_for_her_step();
+    steps.silent_runs();
+    now.set(5_000.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(!first_para(&mut h).starts_with('X'), "the own step still shows open");
+    steps.let_go();
+    now.set(5_000.0 + OWN_WAIT_GRACE_MS - 100.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(!first_para(&mut h).starts_with('X'), "within the grace after it last showed open");
+    now.set(5_000.0 + OWN_WAIT_GRACE_MS + 100.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(first_para(&mut h).starts_with('X'), "after it: released");
+}

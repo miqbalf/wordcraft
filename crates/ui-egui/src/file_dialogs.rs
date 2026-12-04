@@ -271,7 +271,7 @@ impl WordApp {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 let before = self.session.doc.sources.len();
                 let r = self.run("references.sources", json!({"import": path}));
-                if r.is_ok() {
+                if r.as_ref().is_ok_and(|v| !crate::live::steps::is_queued(v)) {
                     let added = self.session.doc.sources.len().saturating_sub(before);
                     let msg = match added {
                         0 => tl!("No new sources in that file").to_string(),
