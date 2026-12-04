@@ -48,6 +48,14 @@ impl DocumentService for WordService {
         format!("only .docx files are edited live, not {file_name}")
     }
 
+    /// The replica schema WordCraft's editors edit with (`wordcraft_live::extras::schema`), so
+    /// the relay never lets an older worker save a room of a newer model. It does not save steps
+    /// yet (no `step` capability, lane W3): its rooms report no saver.
+    fn schema(&self) -> &str {
+        static SCHEMA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        SCHEMA.get_or_init(wordcraft_live::extras::schema)
+    }
+
     fn open<H: Hub>(&self, hub: H, room: &str, file_name: &str, bytes: &[u8]) -> Result<WordDoc<H>, String> {
         let mut session = Session::new(Document::new());
         let le = LiveEditing::start(hub, room, bytes, file_name, &mut session).map_err(|e| e.to_string())?;
@@ -101,7 +109,7 @@ fn is_docx(name: &str) -> bool {
 pub async fn serve_grant<H, C, F>(relay_secret: &Secret, files: RoomFiles, clock: Arc<dyn Clock>, connect: C)
 where
     H: Hub,
-    C: FnMut(String) -> F,
+    C: FnMut(craft_live_worker::Join) -> F,
     F: Future<Output = Result<H, String>>,
 {
     craft_live_worker::serve_grant(Arc::new(WordService), relay_secret, files, clock, connect).await;

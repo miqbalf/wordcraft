@@ -161,6 +161,7 @@ impl Relay {
             text_cap: None,
             heartbeat: false,
             history_lost: self.lost_history,
+            step: None,
         };
         self.conns[at].inbox.push_back(joined);
         self.conns[at].inbox.extend(replay);
@@ -191,7 +192,15 @@ impl Relay {
                     _ => None,
                 };
                 if let Some(detail) = refusal {
-                    self.conns[at].inbox.push_back(ServerMsg::Error { doc: DOC.into(), detail: detail.into(), local: Some(local), code: None });
+                    self.conns[at].inbox.push_back(ServerMsg::Error {
+                        doc: DOC.into(),
+                        detail: detail.into(),
+                        local: Some(local),
+                        code: None,
+                        scope: None,
+                        reason: None,
+                        retry_ms: None,
+                    });
                     return;
                 }
                 self.seq += 1;
@@ -203,6 +212,7 @@ impl Relay {
                     command,
                     params,
                     scope: None,
+                    step: None,
                 };
                 self.log.push(op.clone());
                 self.broadcast(&op, None);
@@ -757,7 +767,7 @@ async fn catch_up_edits_are_saved() {
         r.seq += 1;
         let seq = r.seq;
         let Some(ServerMsg::Op { doc, origin, local, command, params, scope, .. }) = r.log.last().cloned() else { panic!("no edit logged") };
-        r.log.push(ServerMsg::Op { doc, seq, origin, local, command, params, scope });
+        r.log.push(ServerMsg::Op { doc, seq, origin, local, command, params, scope, step: None });
     }
 
     let clock = Arc::new(TestClock(AtomicU64::new(0)));
@@ -885,7 +895,7 @@ async fn an_old_notify_never_reaches_the_relay() {
     let relay_secret = Secret::new("CRAFT_RELAY_SECRET", Some(RELAY_SECRET)).unwrap();
     let connects = Rc::new(RefCell::new(0));
     let tried = connects.clone();
-    let connect = move |_ticket: String| {
+    let connect = move |_join: craft_live_worker::Join| {
         *tried.borrow_mut() += 1;
         async { Err::<TestHub, String>("the test never connects".into()) }
     };
@@ -1130,7 +1140,7 @@ async fn a_no_op_op_still_advances_saved() {
         r.seq += 1;
         let seq = r.seq;
         let ServerMsg::Op { doc, origin, local, command, params, scope, .. } = edit else { unreachable!() };
-        let op = ServerMsg::Op { doc, seq, origin, local, command, params, scope };
+        let op = ServerMsg::Op { doc, seq, origin, local, command, params, scope, step: None };
         r.log.push(op.clone());
         r.broadcast(&op, None);
         seq
@@ -1168,7 +1178,7 @@ async fn saved_never_claims_an_op_held_for_a_gap() {
         let ops = [1, 2].map(|_| {
             r.seq += 1;
             let ServerMsg::Op { doc, origin, local, command, params, scope, .. } = edit.clone() else { unreachable!() };
-            ServerMsg::Op { doc, seq: r.seq, origin, local, command, params, scope }
+            ServerMsg::Op { doc, seq: r.seq, origin, local, command, params, scope, step: None }
         });
         for op in &ops {
             r.log.push(op.clone());
