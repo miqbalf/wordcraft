@@ -15,8 +15,8 @@ use wordcraft_engine::Selection;
 use wordcraft_live::testing::MemRelay;
 use wordcraft_ui_egui::live::Access;
 use wordcraft_ui_egui::live::steps::{
-    FAILED, HolderPhase, LEFT_OUT, MAKING, NO_SERVICE, OWN_WAIT_GRACE_MS, Pause, QUEUE_CAP, QUEUE_FULL, RESUMED, Release, Resume, StepFailure,
-    StepsOff, StubSteps, UPDATED, is_queued,
+    FAILED, HolderPhase, LEFT_OUT, MAKING, NO_SERVICE, OWN_WAIT_BACKSTOP_MS, OWN_WAIT_GRACE_MS, Pause, QUEUE_CAP, QUEUE_FULL, RESUMED, Release,
+    Resume, StepFailure, StepsOff, StubSteps, UPDATED, is_queued,
 };
 use wordcraft_ui_egui::{Services, WordApp};
 
@@ -643,10 +643,34 @@ fn a_machine_that_reports_runs_is_waited_for_until_it_does_or_steps_are_off() {
     steps.let_go();
     now.set(10_000.0);
     settle(&relay, &mut h, &mut bob);
-    assert!(!first_para(&mut h).starts_with('X'), "no timed release for a machine that reports runs");
+    assert!(!first_para(&mut h).starts_with('X'), "no grace release for a machine that reports runs");
     steps.set_steps_off(Some(StepsOff::NoService));
     settle(&relay, &mut h, &mut bob);
     assert!(first_para(&mut h).starts_with('X'), "steps are off: the typing goes");
+}
+
+/// While the own step command waits and the machine shows nothing open, the bar still says
+/// what the typing waits for; a machine that never reports the run lets it go at the backstop,
+/// counted from when it last showed a step open (L-1).
+#[test]
+fn the_own_wait_shows_in_the_bar_and_ends_at_the_backstop() {
+    let (mut h, steps, now, relay, mut bob) = alice_waits_for_her_step();
+    steps.let_go();
+    settle(&relay, &mut h, &mut bob);
+    assert!(has_label(&h, "Waiting for Bob's change…"), "the bar shows the wait, with the last holder");
+    now.set(5_000.0);
+    steps.ask(5_000.0, "format", false);
+    steps.deny(5_000.0, "Carol");
+    settle(&relay, &mut h, &mut bob);
+    steps.let_go();
+    now.set(5_000.0 + OWN_WAIT_BACKSTOP_MS - 100.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(!first_para(&mut h).starts_with('X'), "within the backstop after it last showed open");
+    assert!(has_label(&h, "Waiting for Carol's change…"), "still shown, with the last holder seen");
+    now.set(5_000.0 + OWN_WAIT_BACKSTOP_MS + 100.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(first_para(&mut h).starts_with('X'), "after it: released");
+    assert!(!has_label(&h, "Waiting for Carol's change…"), "and the bar is gone");
 }
 
 /// A machine that does not report runs keeps the typing only for the grace after it last showed
