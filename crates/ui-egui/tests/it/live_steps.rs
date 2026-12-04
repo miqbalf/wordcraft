@@ -379,7 +379,7 @@ fn a_document_switch_replays_what_waited_first() {
 fn an_unavailable_step_says_why() {
     let (mut h, steps, now, relay, mut bob) = alice_paused_by(Services::default());
     settle(&relay, &mut h, &mut bob);
-    steps.set_steps_off(Some(StepsOff::NoService));
+    steps.set_steps_off(Some(StepsOff::NoSaver));
     steps.ask(0.0, "styles", false);
     steps.fail(50.0, StepFailure::Unavailable);
     now.set(100.0);
@@ -644,7 +644,7 @@ fn a_machine_that_reports_runs_is_waited_for_until_it_does_or_steps_are_off() {
     now.set(10_000.0);
     settle(&relay, &mut h, &mut bob);
     assert!(!first_para(&mut h).starts_with('X'), "no grace release for a machine that reports runs");
-    steps.set_steps_off(Some(StepsOff::NoService));
+    steps.set_steps_off(Some(StepsOff::NoSaver));
     settle(&relay, &mut h, &mut bob);
     assert!(first_para(&mut h).starts_with('X'), "steps are off: the typing goes");
 }
@@ -689,4 +689,114 @@ fn without_reported_runs_the_grace_counts_from_the_last_busy_pump() {
     now.set(5_000.0 + OWN_WAIT_GRACE_MS + 100.0);
     settle(&relay, &mut h, &mut bob);
     assert!(first_para(&mut h).starts_with('X'), "after it: released");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The window on its own link's step machine (the WM merge: W2 over W1 over craft-live), in a
+// room that keeps the step rules. No stub.
+
+/// Another editor (`steps`), the document service (`step`) or an old editor (no capability).
+struct Peer {
+    s: wordcraft_engine::Session,
+    le: wordcraft_live::LiveEditing<wordcraft_live::testing::MemHub>,
+}
+
+impl Peer {
+    fn join(relay: &MemRelay, uid: &str, caps: &[&str]) -> Peer {
+        let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
+        let hub = relay.connect_with_caps(uid, uid, true, caps);
+        let le = wordcraft_live::LiveEditing::start(hub, wordcraft_live::testing::ROOM, &crate::live::file(), "plan.docx", &mut s).unwrap();
+        Peer { s, le }
+    }
+}
+
+/// Alice's window on its own link, in a room with the step rules and a clock the relay shares.
+fn alice_on_steps() -> (Harness<'static, WordApp>, MemRelay, Rc<Cell<f64>>) {
+    let relay = MemRelay::with_steps();
+    let now = Rc::new(Cell::new(1_000.0));
+    let clock = Rc::clone(&now);
+    relay.set_clock(move || clock.get());
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Services::default());
+    app.ui.language = "en".into();
+    let hub = relay.connect_with_caps("alice", "Alice", true, &[craft_collab::CAP_STEPS]);
+    app.start_live(Box::new(hub), wordcraft_live::testing::ROOM, &crate::live::file(), "plan.docx", Access::Edit).unwrap();
+    let window = Rc::clone(&now);
+    app.live_set_clock(Box::new(move || window.get()));
+    let h = Harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    (h, relay, now)
+}
+
+fn settle_steps(relay: &MemRelay, now: &Cell<f64>, h: &mut Harness<'static, WordApp>, peers: &mut [&mut Peer]) {
+    for _ in 0..80 {
+        h.step();
+        for p in peers.iter_mut() {
+            p.le.pump(&mut p.s);
+        }
+        now.set(now.get() + 10.0);
+        if relay.quiet() && !h.state().live_paused() {
+            break;
+        }
+    }
+    for _ in 0..3 {
+        h.step();
+    }
+}
+
+/// Merge plan step 13: the room's own reasons reach the window's texts. No document service:
+/// `no_saver`; an editor without steps: `old_peer`; switched off: `off`. Each refusal is shown
+/// once, from its outcome, and the command's own answer is "not run" with no error (Q-4).
+#[test]
+fn a_real_link_says_why_the_room_takes_no_steps() {
+    let (mut h, relay, now) = alice_on_steps();
+    let mut bob = Peer::join(&relay, "bob", &[craft_collab::CAP_STEPS]);
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob]);
+    let r = h.state_mut().run("layout.orientation", json!({"value": "landscape"}));
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob]);
+    assert!(matches!(&r, Ok(v) if is_queued(v)), "no error of its own: {r:?}");
+    assert!(has_label(&h, NO_SERVICE), "no saver: the holder reads why");
+    let mut saver = Peer::join(&relay, wordcraft_live::SERVICE_UID, &[craft_collab::CAP_STEP]);
+    let mut old = Peer::join(&relay, "old", &[]);
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver, &mut old]);
+    // A while later: the same failure again is shown again (W2 shows a repeat within its
+    // announce gap once).
+    now.set(now.get() + 10_000.0);
+    let _ = h.state_mut().run("layout.orientation", json!({"value": "landscape"}));
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver, &mut old]);
+    assert!(has_label(&h, wordcraft_ui_egui::live::steps::OLD_CLIENT), "an old editor: the holder reads why");
+    relay.drop_link(old.le.hub());
+    relay.steps_off(true);
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    now.set(now.get() + 10_000.0);
+    let _ = h.state_mut().run("layout.orientation", json!({"value": "landscape"}));
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    assert!(has_label(&h, wordcraft_ui_egui::live::steps::OFF), "switched off: the holder reads why");
+    assert!(!bob.s.doc.last_section.landscape, "no step ran");
+}
+
+/// Merge plan step 13: a step from the window runs on the link's own machine and reaches the
+/// other editor, with no failure text; Undo of it runs as a step too.
+#[test]
+fn a_real_link_runs_a_step_and_its_undo() {
+    let (mut h, relay, now) = alice_on_steps();
+    let mut bob = Peer::join(&relay, "bob", &[craft_collab::CAP_STEPS]);
+    let mut saver = Peer::join(&relay, wordcraft_live::SERVICE_UID, &[craft_collab::CAP_STEP]);
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    let r = h.state_mut().run("layout.orientation", json!({"value": "landscape"}));
+    assert!(r.is_ok(), "{r:?}");
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    assert!(h.state().session.doc.last_section.landscape, "Alice's page turned");
+    assert!(bob.s.doc.last_section.landscape, "and Bob's");
+    assert!(!has_label(&h, FAILED));
+    let r = h.state_mut().run("edit.undo", json!({}));
+    assert!(r.is_ok(), "{r:?}");
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    assert!(!bob.s.doc.last_section.landscape, "the Undo reached Bob");
+    assert!(!has_label(&h, FAILED));
 }

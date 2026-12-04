@@ -151,8 +151,9 @@ pub struct LiveLink {
     clock: Box<dyn Fn() -> f64>,
     /// The hub wakes the window when the relay sends something: pump on [`SAFETY_MS`].
     woken: bool,
-    /// The exclusive-step machine ([`steps::NoSteps`] until `wordcraft-live` has one).
-    steps: Box<dyn steps::StepLink>,
+    /// A step machine a test handed in ([`WordApp::live_set_steps`]); none: the link's own
+    /// `LiveEditing` (lane W1).
+    steps: Option<Box<dyn steps::StepLink>>,
     /// What the window shows and keeps for steps.
     step_ui: steps::StepUi,
 }
@@ -239,7 +240,7 @@ impl WordApp {
             told_broken: false,
             clock: Box::new(now_ms),
             woken: false,
-            steps: Box::new(steps::NoSteps),
+            steps: None,
             step_ui: steps::StepUi::default(),
         })));
         Ok(())

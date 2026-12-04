@@ -32,8 +32,9 @@ use wordcraft_doc::Pos;
 use wordcraft_engine::Selection;
 
 pub use super::step_failure::{
-    STEP_FAILED as FAILED, STEP_NO_SERVICE as NO_SERVICE, STEP_OFFLINE as OFFLINE, STEP_OLD_CLIENT as OLD_CLIENT, STEP_TOO_LARGE as TOO_LARGE,
-    STEP_UNDO_CONFLICT as UNDO_CONFLICT, StepFailure, StepsOff, what_key,
+    STEP_FAILED as FAILED, STEP_NO_RIGHT as NO_RIGHT, STEP_NO_SERVICE as NO_SERVICE, STEP_OFF as OFF, STEP_OFFLINE as OFFLINE,
+    STEP_OLD_CLIENT as OLD_CLIENT, STEP_PAUSED as STEPS_PAUSED, STEP_TOO_LARGE as TOO_LARGE, STEP_UNDO_CONFLICT as UNDO_CONFLICT,
+    STEP_UNDO_RESET as UNDO_RESET, StepFailure, StepsOff, what_key,
 };
 use super::{LiveMode, caret_of};
 use crate::{WordApp, i18n};
@@ -41,33 +42,9 @@ use crate::{WordApp, i18n};
 // ---------------------------------------------------------------------------------------------
 // The step machine, as the window reads it (design 2.7).
 
-/// Why the relay released a step's lock (`ServerMsg::LockReleased.reason`, design 2.4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Release {
-    /// The step's one op was ordered.
-    Done,
-    /// The holder left.
-    Left,
-    /// The lease ran out.
-    Timeout,
-    /// The holder unlocked with nothing changed.
-    Unlocked,
-}
-
-/// Why a paused window resumed (the peer table of design 2.7).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Resume {
-    /// The step's op (`Op.step == token`) was applied here.
-    Landed,
-    /// `lock_released` came without the op.
-    Released(Release),
-    /// The link dropped, or a rejoin's `Joined.locks` had no step.
-    LinkDropped,
-    /// The machine's own watchdog: `lease_ms` + 2 s on the local clock.
-    Watchdog,
-    /// The page is closing (`pagehide`).
-    Closing,
-}
+/// Why the relay released a step's lock, why a paused window resumed, someone else's step
+/// pausing this window, and this window's own step: craft-live's own types (lane R3).
+pub use wordcraft_live::machine::{HolderPhase, Holding, Pause, Release, Resume};
 
 /// What the holder is told when its step failed, in the interface language. `off` is why the
 /// room takes no steps, when it said ([`StepLink::steps_off`]).
@@ -77,44 +54,6 @@ pub fn failure_text(why: StepFailure, off: Option<StepsOff>) -> String {
         StepFailure::UndoConflict { kind } => i18n::fmt(key, &[("what", &what(kind))]),
         _ => key.to_string(),
     }
-}
-
-/// Someone else's step pausing this window.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Pause {
-    /// The step's fencing token.
-    pub token: u64,
-    /// The holder's peer id, as in the roster.
-    pub holder_id: String,
-    /// The holder's display name from the roster (the relay takes it from the signed ticket).
-    pub holder: String,
-    /// The step's `kind` (`layout`, `table` …), never free text.
-    pub kind: String,
-    /// The lease the relay granted, in milliseconds.
-    pub lease_ms: u64,
-}
-
-/// Where this window's own step stands (the holder states of design 2.7 but `Idle`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HolderPhase {
-    Asking,
-    /// Another step runs: `holder` is its holder's display name.
-    Denied {
-        holder: String,
-    },
-    Granted,
-    Draining,
-    Running,
-    Sent,
-}
-
-/// This window's own step, while one is open.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Holding {
-    pub phase: HolderPhase,
-    pub kind: String,
-    /// A command on the slow list (30 s lease).
-    pub slow: bool,
 }
 
 /// A transition, with the machine's clock in milliseconds (`LiveEditing::set_clock`). The window
@@ -170,6 +109,11 @@ pub enum StepEvent {
         id: String,
         params: Value,
         result: Result<Value, String>,
+    },
+    /// The own step's failure (or its take-back) also dropped the Undo history (review P-2): the
+    /// holder reads that instead of the failure's own text.
+    UndoReset {
+        at_ms: f64,
     },
 }
 
@@ -288,7 +232,7 @@ impl StubSteps {
     /// This window asks for a step.
     pub fn ask(&self, at_ms: f64, kind: &str, slow: bool) {
         let mut s = self.0.borrow_mut();
-        s.holding = Some(Holding { phase: HolderPhase::Asking, kind: kind.into(), slow });
+        s.holding = Some(Holding { phase: HolderPhase::Asking, kind: kind.into(), slow, token: None });
         s.events.push(StepEvent::Asked { at_ms, kind: kind.into(), slow });
     }
 
@@ -403,7 +347,7 @@ impl StepLink for StubSteps {
             return None;
         }
         s.waiting = Some((id.to_string(), params.clone()));
-        s.holding = Some(Holding { phase: HolderPhase::Denied { holder: "Bob".into() }, kind: "table".into(), slow: false });
+        s.holding = Some(Holding { phase: HolderPhase::Denied { holder: "Bob".into() }, kind: "table".into(), slow: false, token: None });
         Some(Ok(json!({"step": "waiting", "holder": "Bob"})))
     }
 }
@@ -503,8 +447,13 @@ pub const OWN_WAIT_BACKSTOP_MS: f64 = 32_000.0;
 /// its `StepEvent::Failed`. The window shows a step's failure once, from the event (translated),
 /// so such a notice is not shown again.
 pub fn is_step_failure_notice(line: &str) -> bool {
-    use super::step_failure::{STEP_FAILED, STEP_NO_SERVICE, STEP_OFFLINE, STEP_OLD_CLIENT, STEP_TOO_LARGE, STEP_UNDO_CONFLICT};
-    if [STEP_FAILED, STEP_TOO_LARGE, STEP_OFFLINE, STEP_OLD_CLIENT, STEP_NO_SERVICE].contains(&line) {
+    use super::step_failure::{
+        STEP_FAILED, STEP_NO_RIGHT, STEP_NO_SERVICE, STEP_OFF, STEP_OFFLINE, STEP_OLD_CLIENT, STEP_PAUSED, STEP_TOO_LARGE, STEP_UNDO_CONFLICT,
+        STEP_UNDO_RESET,
+    };
+    if [STEP_FAILED, STEP_TOO_LARGE, STEP_OFFLINE, STEP_OLD_CLIENT, STEP_NO_SERVICE, STEP_OFF, STEP_NO_RIGHT, STEP_PAUSED, STEP_UNDO_RESET]
+        .contains(&line)
+    {
         return true;
     }
     let (head, tail) = STEP_UNDO_CONFLICT.split_once("{what}").unwrap_or((STEP_UNDO_CONFLICT, ""));
@@ -1152,7 +1101,7 @@ impl WordApp {
     /// Hand the window a step machine (W1: the link's own; tests: a [`StubSteps`]).
     pub fn live_set_steps(&mut self, steps: Box<dyn StepLink>) {
         if let Some(LiveMode::Linked(link)) = &mut self.live {
-            link.steps = steps;
+            link.steps = Some(steps);
         }
     }
 
@@ -1533,11 +1482,17 @@ impl WordApp {
 impl super::LiveLink {
     /// The step machine. W1: the link's own (`LiveEditing`) unless a test handed one in.
     pub(crate) fn step_link(&self) -> &dyn StepLink {
-        self.steps.as_ref()
+        match &self.steps {
+            Some(steps) => steps.as_ref(),
+            None => &self.editing,
+        }
     }
 
     pub(crate) fn step_link_mut(&mut self) -> &mut dyn StepLink {
-        self.steps.as_mut()
+        match &mut self.steps {
+            Some(steps) => steps.as_mut(),
+            None => &mut self.editing,
+        }
     }
 }
 
@@ -1573,6 +1528,15 @@ fn take_event(ui: &mut StepUi, event: StepEvent, now: f64, off: Option<StepsOff>
         }
         StepEvent::Failed { why, .. } if ui.told_failure.is_some_and(|(told, at)| told == why && now - at < ANNOUNCE_GAP_MS) => {
             log::debug!("live: step failure {} reported again; shown once", why.code());
+        }
+        StepEvent::UndoReset { .. } => {
+            // In place of the failure's own text, shown in this same batch.
+            if ui.told_failure.is_some_and(|(_, at)| at == now) {
+                out.notices.pop();
+            }
+            let text = tl!(UNDO_RESET).to_string();
+            ui.announcer.always(text.clone(), now);
+            out.notices.push(text);
         }
         StepEvent::Failed { at_ms, why } => {
             ui.waiting_own = None;
@@ -1611,5 +1575,6 @@ fn end_pause(ui: &mut StepUi, now: f64, outcome: &'static str) -> Vec<Queued> {
     ui.queue.drain(..).collect()
 }
 
+mod editing;
 #[cfg(test)]
 mod tests;

@@ -122,13 +122,23 @@ fn a_refused_rate_reads_as_an_ordinary_failure() {
 #[test]
 fn unavailable_steps_say_why_from_the_reason() {
     set_current(Lang::EN);
-    assert_eq!(failure_text(StepFailure::Unavailable, Some(StepsOff::OldClient)), OLD_CLIENT);
-    assert_eq!(failure_text(StepFailure::Unavailable, Some(StepsOff::NoService)), NO_SERVICE);
-    assert_eq!(failure_text(StepFailure::Unavailable, None), FAILED);
-    for off in [StepsOff::OldClient, StepsOff::NoService] {
-        assert_eq!(StepsOff::from_wire(off.code()), Some(off));
+    assert_eq!(failure_text(StepFailure::Unavailable, Some(StepsOff::OldPeer)), OLD_CLIENT);
+    assert_eq!(failure_text(StepFailure::Unavailable, Some(StepsOff::NoSaver)), NO_SERVICE);
+    assert_eq!(failure_text(StepFailure::Unavailable, Some(StepsOff::Off)), super::OFF);
+    assert_eq!(failure_text(StepFailure::Unavailable, Some(StepsOff::NoRight)), super::NO_RIGHT);
+    // No reason, or one this build does not know: paused for now, try again.
+    assert_eq!(failure_text(StepFailure::Unavailable, None), super::STEPS_PAUSED);
+    assert_eq!(failure_text(StepFailure::Unavailable, Some(StepsOff::Other)), super::STEPS_PAUSED);
+    // The relay's reasons (its `REASON_*` constants, merge plan step 8).
+    for (wire, off) in [
+        (craft_collab::REASON_OLD_PEER, StepsOff::OldPeer),
+        (craft_collab::REASON_NO_SAVER, StepsOff::NoSaver),
+        (craft_collab::REASON_OFF, StepsOff::Off),
+        (craft_collab::REASON_NO_RIGHT, StepsOff::NoRight),
+    ] {
+        assert_eq!(StepsOff::from_wire(wire), off);
     }
-    assert_eq!(StepsOff::from_wire("something_new"), None);
+    assert_eq!(StepsOff::from_wire("something_new"), StepsOff::Other);
 }
 
 /// Every text of a step and every `{what}` has an Indonesian translation, in the catalogs the
