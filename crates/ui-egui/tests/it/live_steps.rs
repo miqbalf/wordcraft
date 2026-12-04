@@ -344,6 +344,8 @@ fn typing_for_a_paragraph_that_is_gone_is_left_out_with_a_notice() {
     h.step();
     type_text(&mut h, "a");
     h.state_mut().run("caret.set", json!({"pos": Pos::body(1, 3)})).unwrap();
+    // A relative move after it does not bring the typing back (F-2).
+    h.state_mut().run("caret.right", json!({})).unwrap();
     type_text(&mut h, "zz");
     // Bob's step removes "Second".
     bob.s.sel = Selection { anchor: Pos::body(0, "Hello world".len()), focus: Pos::body(1, "Second".len()) };
@@ -384,4 +386,44 @@ fn an_unavailable_step_says_why() {
     h.step();
     h.step();
     assert!(has_label(&h, NO_SERVICE), "the holder reads why");
+}
+
+/// A click kept after kept typing in the same paragraph lands where it was made: the typing
+/// before it moves it, as it would have moved on the screen.
+#[test]
+fn a_click_after_kept_typing_in_the_same_paragraph_lands_where_it_was_made() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, 0);
+    steps.pause(0.0, bobs_step(16, "layout", 10_000));
+    h.step();
+    type_text(&mut h, "XX");
+    // Between "Hello" and " world" as the screen shows it, without the kept "XX".
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(0, "Hello".len())})).unwrap();
+    type_text(&mut h, "Y");
+    h.state_mut().run("text.backspace", json!({})).unwrap();
+    h.state_mut().run("text.backspace", json!({})).unwrap();
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(0, "Hello wor".len())})).unwrap();
+    type_text(&mut h, "Z");
+    steps.land(200.0);
+    settle(&relay, &mut h, &mut bob);
+    assert_eq!(first_para(&mut h), "XXHell worZld", "each kept click where it was made");
+    assert_eq!(bob.text(), alice_text(&mut h));
+}
+
+/// A kept command gets the follow-up a typed one gets: a font applied while paused joins
+/// Recently Used Fonts once it runs (F-3).
+#[test]
+fn a_kept_command_gets_the_follow_up_of_a_typed_one() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    h.state_mut().session.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 5) };
+    steps.pause(0.0, bobs_step(17, "layout", 10_000));
+    h.step();
+    let r = h.state_mut().run("format.font", json!({"name": "Georgia"})).unwrap();
+    assert!(is_queued(&r));
+    assert!(!h.state().ui.recent_fonts.iter().any(|f| f == "Georgia"), "not before it runs");
+    steps.land(100.0);
+    settle(&relay, &mut h, &mut bob);
+    assert!(h.state().ui.recent_fonts.iter().any(|f| f == "Georgia"), "then it joins the recent fonts");
 }
