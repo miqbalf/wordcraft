@@ -443,7 +443,12 @@ fn removing_a_link_without_the_hyperlink_style_leaves_plain_text() {
 
 /// A file with a section break on the second of three paragraphs.
 fn sectioned() -> Document {
-    let mut doc = plain(&["cherry", "apple", "banana", "Last"]);
+    sectioned_from(&["cherry", "apple", "banana", "Last"])
+}
+
+/// `paras` with a section break on the second.
+fn sectioned_from(paras: &[&str]) -> Document {
+    let mut doc = plain(paras);
     if let Block::Para(p) = std::sync::Arc::make_mut(&mut doc.body[1]) {
         p.section = Some(Box::default());
     }
@@ -468,19 +473,26 @@ fn a_sort_over_a_section_break_keeps_one_break() {
     assert!(para(&b.s.doc, 1).section.is_some(), "the break stays in its place");
 }
 
-/// Two editors sorting the same range with a section break at once: they converge, and the
-/// range still holds exactly one break.
+/// Two editors sorting the same range with a section break at once, in opposite orders: they
+/// converge, and the range still holds exactly one break. Four paragraphs with the break on the
+/// second, so the two orders put different paragraphs in its place.
 #[test]
 fn two_sorts_over_a_section_break_keep_one_break() {
-    let (mut a, mut b) = (Peer::join(&sectioned(), 1), Peer::join(&sectioned(), 2));
-    select_paras(&mut a, 0, 2);
-    select_paras(&mut b, 0, 2);
+    let file = sectioned_from(&["delta", "cherry", "apple", "banana", "Last"]);
+    let (mut a, mut b) = (Peer::join(&file, 1), Peer::join(&file, 2));
+    select_paras(&mut a, 0, 3);
+    select_paras(&mut b, 0, 3);
     let from_a = a.run("para.sort", json!({}));
     let from_b = b.run("para.sort", json!({"descending": true}));
+    assert_eq!(a.refused + b.refused, 0, "both shared");
+    let carriers =
+        |d: &Document| d.body.iter().filter_map(|b| b.as_para()).filter(|p| p.section.is_some()).map(|p| p.text.clone()).collect::<Vec<_>>();
+    // Each sort alone gives the break to a different paragraph.
+    assert_eq!((carriers(&a.s.doc), carriers(&b.s.doc)), (vec!["banana".to_string()], vec!["cherry".to_string()]));
     exchange(&mut a, &mut b, from_a, from_b);
     assert_converged(&a, &b, "two sorts over a section break");
-    assert_eq!(sections(&a.s.doc), 1, "{:?}", texts(&a.s.doc));
+    assert_eq!(carriers(&a.s.doc).len(), 1, "one break: {:?} in {:?}", carriers(&a.s.doc), texts(&a.s.doc));
     let mut got = texts(&a.s.doc);
     got.sort();
-    assert_eq!(got, ["Last", "apple", "banana", "cherry"], "every paragraph once");
+    assert_eq!(got, ["Last", "apple", "banana", "cherry", "delta"], "every paragraph once");
 }
