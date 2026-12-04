@@ -9,6 +9,7 @@ mod odt_password;
 #[cfg(not(target_arch = "wasm32"))]
 mod odt_sections;
 mod odt_toc;
+mod paused_tracking;
 mod recovery_format;
 #[cfg(not(target_arch = "wasm32"))]
 mod rtf_sections;

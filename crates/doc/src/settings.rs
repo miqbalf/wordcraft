@@ -72,6 +72,12 @@ pub struct CoreProps {
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub track_changes: bool,
+    /// Track Changes is on in the file but paused in this window while it is edited live (live
+    /// co-editing does not share tracked changes yet): edits are not tracked, and every save
+    /// writes the file with Track Changes on (`wordcraft_engine::io::save_bytes`). Never read
+    /// from or written to a file.
+    #[serde(skip)]
+    pub track_changes_paused: bool,
     /// Record a tracked cut and paste of a sentence or paragraph as a move (Track moves); off
     /// when the file has `w:doNotTrackMoves` (ECMA-376 §17.15.1.29), and then it is an
     /// ordinary deletion and insertion.
@@ -309,6 +315,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             track_changes: false,
+            track_changes_paused: false,
             track_moves: true,
             default_tab: 36.0,
             even_odd_headers: false,

@@ -396,7 +396,11 @@ impl<H: Hub> LiveEditing<H> {
         // refused.
         let tracking_paused = session.doc.settings.track_changes && session.doc.settings.protection.as_deref() != Some("trackedChanges");
         let base = session.doc.clone();
-        session.doc.settings.track_changes &= !tracking_paused;
+        if tracking_paused {
+            // Every save still writes the file's Track Changes ([`wordcraft_engine::io::save_bytes`]).
+            session.doc.settings.track_changes = false;
+            session.doc.settings.track_changes_paused = true;
+        }
         let mut core = craft_live::LiveEditing::start(hub, room, seed_blocks(&session.doc).as_slice(), access).map_err(LiveFail::Seed)?;
         if tracking_paused && access == Access::Edit {
             core.push_notice(TRACKING_PAUSED.to_owned());
@@ -717,7 +721,10 @@ impl<H: Hub> LiveEditing<H> {
     /// `session`'s document, with Track Changes as the file had it, which live editing pauses.
     pub fn saved_document(&self, session: &Session, state: &[u8]) -> Result<Document, LiveError> {
         let mut doc = document_from_state(&session.doc, state)?;
-        doc.settings.track_changes |= self.tracking_paused;
+        if self.tracking_paused {
+            doc.settings.track_changes = true;
+            doc.settings.track_changes_paused = false;
+        }
         Ok(doc)
     }
 
@@ -822,7 +829,10 @@ impl<H: Hub> LiveEditing<H> {
         if session.document_id() == self.document {
             session.doc.set_media_keyer(None);
             // The file's Track Changes, paused while live, is on again.
-            session.doc.settings.track_changes |= self.tracking_paused;
+            if self.tracking_paused {
+                session.doc.settings.track_changes = true;
+                session.doc.settings.track_changes_paused = false;
+            }
         }
         self.take_unmerged()
     }

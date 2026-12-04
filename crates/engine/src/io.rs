@@ -448,6 +448,18 @@ pub fn save_bytes(name: &str, doc: &Document) -> Result<Vec<u8>, String> {
 
 /// [`save_bytes`] with export options (Print Markup).
 pub fn save_bytes_opts(name: &str, doc: &Document, opts: &ExportOptions) -> Result<Vec<u8>, String> {
+    // Track Changes paused for live editing is the window's state, not the file's: every save
+    // (Save As, a copy, a template, the control channel, the live saver) writes it on.
+    let unpaused;
+    let doc = if doc.settings.track_changes_paused {
+        let mut d = doc.clone();
+        d.settings.track_changes = true;
+        d.settings.track_changes_paused = false;
+        unpaused = d;
+        &unpaused
+    } else {
+        doc
+    };
     let ext = ext_of(name);
     match ext.as_str() {
         // List paragraphs get their label and a tab, as in Word's plain-text save.

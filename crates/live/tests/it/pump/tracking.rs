@@ -51,10 +51,27 @@ fn a_file_saved_with_track_changes_on_is_edited_live_untracked() {
     assert!(reopened.settings.track_changes, "the file still tracks changes");
     assert!(reopened.revisions.is_empty(), "and holds no tracked change from the live edits");
 
+    // Every other save the window makes writes Track Changes on too: a copy's bytes (a browser
+    // download, the control channel) and Save As to a path (the desktop).
+    for name in ["copy.docx", "copy.odt"] {
+        let back = open_bytes(name, &save_bytes(name, &a.s.doc).unwrap()).unwrap();
+        assert!(back.settings.track_changes, "{name}: Track Changes on");
+    }
+    let dir = std::env::temp_dir().join(format!("wordcraft-live-tracking-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, copy) in [("as.docx", false), ("copy.docx", true)] {
+        let path = dir.join(name);
+        a.s.run("file.saveAs", &json!({"path": path.to_string_lossy(), "copy": copy})).unwrap();
+        assert!(wordcraft_engine::io::open_path(&path).unwrap().settings.track_changes, "Save As {name}: Track Changes on");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!a.s.doc.settings.track_changes, "the window stays paused while live");
+
     // Leaving live editing turns it on again in the window.
     let copies = a.le.stop(&mut a.s);
     assert!(copies.is_empty());
     assert!(a.s.doc.settings.track_changes, "Track Changes is on again after live editing");
+    assert!(!a.s.doc.settings.track_changes_paused);
 }
 
 /// A file without Track Changes says nothing about it.

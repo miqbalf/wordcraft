@@ -1207,3 +1207,76 @@ fn a_pasted_picture_while_live_reaches_the_other_editor() {
     assert!(bob.text().contains("caption"), "{:?}", bob.text());
     assert!(!bob.s.doc.media.is_empty(), "the pasted HTML's picture is there too");
 }
+
+/// A file saved with Track Changes on is edited live with tracking paused, but every save the
+/// window makes writes it with Track Changes on: Save As with a name, Save As's "my copy", Save
+/// as Template and the control channel's `document.bytes`.
+#[test]
+fn every_save_of_a_tracked_file_while_live_keeps_track_changes_on() {
+    let tracked = {
+        let mut d = Document::from_text("Hello world\nSecond");
+        d.settings.track_changes = true;
+        wordcraft_engine::io::save_bytes("plan.docx", &d).unwrap()
+    };
+    let relay = MemRelay::new();
+    let saved = Rc::new(RefCell::new(Vec::<(String, Vec<u8>)>::new()));
+    let keep = |into: &Rc<RefCell<Vec<(String, Vec<u8>)>>>| {
+        let into = Rc::clone(into);
+        move |name: &str, bytes: &[u8]| into.borrow_mut().push((name.to_owned(), bytes.to_vec()))
+    };
+    let (copy, page, download) = (keep(&saved), keep(&saved), keep(&saved));
+    let services = Services {
+        hosted: true,
+        download_copy: Some(Box::new(move |name: &str, _: &str, bytes: &[u8]| {
+            copy(name, bytes);
+            Ok(())
+        })),
+        host_save: Some(Box::new(move |name: &str, bytes: &[u8], _: bool| {
+            page(name, bytes);
+            Ok(())
+        })),
+        download: Some(Box::new(move |name: &str, bytes: &[u8]| {
+            download(name, bytes);
+            Ok(())
+        })),
+        pick_save: Some(Box::new(|name: &str| Some(name.to_owned()))),
+        ..Services::default()
+    };
+    let mut app = WordApp::new(Session::new(Document::new()), services);
+    app.ui.language = "en".into();
+    app.start_live(Box::new(relay.connect("alice", "Alice", true)), ROOM, &tracked, "plan.docx", Access::Edit).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    for _ in 0..5 {
+        h.step();
+    }
+    assert!(!h.state().session.doc.settings.track_changes, "paused while live");
+
+    h.state_mut().run("file.saveAs", json!({"path": "plan.docx"})).unwrap();
+    h.state_mut().run("file.saveAs", json!({"path": "plan.odt"})).unwrap();
+    h.state_mut().save_as_copy("docx").unwrap();
+    h.state_mut().run("file.saveTemplate", json!({})).unwrap();
+    let ctx = egui::Context::default();
+    let (req, _reply) = wordcraft_ui_egui::ControlRequest::new("document.bytes", json!({"name": "plan.docx"}));
+    match wordcraft_ui_egui::control::handle(h.state_mut(), &ctx, &req) {
+        wordcraft_ui_egui::control::Outcome::Done(v) => {
+            let data = wordcraft_engine::cmd::insert::base64_decode(v["result"]["data"].as_str().expect("data")).expect("base64");
+            saved.borrow_mut().push(("control.docx".into(), data));
+        }
+        wordcraft_ui_egui::control::Outcome::Screenshot { .. } => panic!("not a reply"),
+    }
+
+    let saved = saved.borrow();
+    assert_eq!(saved.len(), 5, "{:?}", saved.iter().map(|(n, _)| n).collect::<Vec<_>>());
+    for (name, bytes) in saved.iter() {
+        let back = wordcraft_engine::io::open_bytes(name, bytes).unwrap();
+        assert!(back.settings.track_changes, "{name}: written with Track Changes on");
+    }
+    assert!(!h.state().session.doc.settings.track_changes, "the window stays paused");
+}
