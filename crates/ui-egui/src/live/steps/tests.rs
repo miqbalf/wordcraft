@@ -267,24 +267,91 @@ fn a_kept_cell_offset_is_characters_and_clamped() {
 
 /// A click kept after kept typing in the same paragraph is moved by that typing: typed at the
 /// start, it moves right; deleted before it, it moves left; Enter before it moves it to the new
-/// paragraph.
+/// paragraph; in a cell it moves the same way; a paragraph changed past following is lost.
 #[test]
 fn a_kept_position_is_moved_by_the_kept_edits_before_it() {
     use super::{Shift, Top};
-    let at = |pid, off| super::Anchor { top: Top::Para(pid), inner: Vec::new(), off, fp: None };
+    let at = |pid, off| super::Anchor { top: Top::Para(pid), inner: Vec::new(), off, fp: None, twins: 0, lost: false };
+    let key = |pid| (Top::Para(pid), Vec::new());
     let mut a = at(7, 5);
-    Shift::Within { pid: 7, at: 0, delta: 1 }.apply(&mut a);
+    Shift::Within { key: key(7), at: 0, delta: 1 }.apply(&mut a);
     assert_eq!(a.off, 6, "typed before it");
-    Shift::Within { pid: 7, at: 6, delta: 3 }.apply(&mut a);
+    Shift::Within { key: key(7), at: 6, delta: 3 }.apply(&mut a);
     assert_eq!(a.off, 9, "typed right at it: it follows the typing");
-    Shift::Within { pid: 8, at: 0, delta: 4 }.apply(&mut a);
+    Shift::Within { key: key(8), at: 0, delta: 4 }.apply(&mut a);
     assert_eq!(a.off, 9, "another paragraph: unmoved");
-    Shift::Within { pid: 7, at: 2, delta: -2 }.apply(&mut a);
+    Shift::Within { key: key(7), at: 2, delta: -2 }.apply(&mut a);
     assert_eq!(a.off, 7, "deleted before it");
-    Shift::Within { pid: 7, at: 5, delta: -4 }.apply(&mut a);
+    Shift::Within { key: key(7), at: 5, delta: -4 }.apply(&mut a);
     assert_eq!(a.off, 5, "inside the deleted text: at its start");
     Shift::Split { pid: 7, at: 3, to: 9 }.apply(&mut a);
     assert_eq!((a.top.clone(), a.off), (Top::Para(9), 2), "after an Enter before it");
     Shift::Join { pid: 9, to: 7, base: 3 }.apply(&mut a);
-    assert_eq!((a.top, a.off), (Top::Para(7), 5), "joined back");
+    assert_eq!((a.top.clone(), a.off), (Top::Para(7), 5), "joined back");
+    Shift::Lost { key: key(7), from: 6 }.apply(&mut a);
+    assert!(!a.lost, "before the part that changed: kept");
+    Shift::Lost { key: key(7), from: 2 }.apply(&mut a);
+    assert!(a.lost, "in it: left out");
+    // In a cell, keyed by its table and path.
+    let cell = Top::Between { before: Some(1), after: None, nth: 0 };
+    let mut c = super::Anchor { top: cell.clone(), inner: vec![1, 1, 0], off: 2, fp: None, twins: 0, lost: false };
+    Shift::Within { key: (cell.clone(), vec![1, 1, 0]), at: 0, delta: 1 }.apply(&mut c);
+    assert_eq!(c.off, 3, "typing before it in its cell");
+    Shift::Within { key: (cell.clone(), vec![0, 1, 0]), at: 0, delta: 1 }.apply(&mut c);
+    assert_eq!(c.off, 3, "another cell: unmoved");
+    let mut later = super::Anchor { top: cell.clone(), inner: vec![1, 1, 2], off: 0, fp: None, twins: 0, lost: false };
+    Shift::Lost { key: (cell, vec![1, 1, 0]), from: 1 }.apply(&mut later);
+    assert!(later.lost, "a later paragraph of a cell whose blocks changed");
+}
+
+/// Two tables that fit a kept position are one too many: a step that put a table just like it
+/// next to it leaves the click out, rather than trust its place (H-3).
+#[test]
+fn a_kept_cell_click_is_left_out_when_a_twin_table_appears() {
+    let (s, t) = table_session();
+    let (params, anchors) = click_in_cell(&s, t);
+    let mut after = s.doc.clone();
+    let twin = after.body[t].clone();
+    after.body.insert(t, twin);
+    assert!(placed(&after, params.clone(), &anchors).is_none(), "two tables fit: no sure place");
+    assert!(placed(&s.doc, params, &anchors).is_some(), "with one it is placed");
+}
+
+/// "Not run yet" has two shapes: kept here, and waiting for the step lock in wordcraft-live
+/// (X-5); a command's own result is neither.
+#[test]
+fn not_run_yet_has_both_shapes() {
+    assert!(super::is_queued(&json!({"queued": true})));
+    assert!(super::is_queued(&json!({"step": "waiting", "holder": "Bob"})));
+    assert!(!super::is_queued(&json!({"step": "done"})));
+    assert!(!super::is_queued(&json!({"media": "x"})));
+}
+
+/// A command waiting for the step lock gets no follow-up: no font joins Recently Used Fonts.
+#[test]
+fn a_waiting_step_gets_no_follow_up() {
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(Document::from_text("x")), crate::Services::default());
+    let r = app.after_run("format.font", Some("Georgia".into()), Ok(json!({"step": "waiting", "holder": "Bob"})));
+    assert!(r.is_ok());
+    assert!(!app.ui.recent_fonts.iter().any(|f| f == "Georgia"), "not run yet: nothing to follow up");
+    let _ = app.after_run("format.font", Some("Georgia".into()), Ok(json!({})));
+    assert!(app.ui.recent_fonts.iter().any(|f| f == "Georgia"), "run: it does");
+}
+
+/// A step's failure is shown once (X-6): reported twice by the machine, or also pushed as an
+/// English notice by wordcraft-live, it is one notice.
+#[test]
+fn a_step_failure_is_shown_once() {
+    let mut ui = super::StepUi::default();
+    let mut out = super::Outcome::default();
+    let failed = |at_ms| super::StepEvent::Failed { at_ms, why: StepFailure::LockLost };
+    super::take_event(&mut ui, failed(10.0), 10.0, None, &mut out);
+    super::take_event(&mut ui, failed(20.0), 20.0, None, &mut out);
+    assert_eq!(out.notices, vec![FAILED.to_string()], "one notice for one failure");
+    super::take_event(&mut ui, super::StepEvent::Asked { at_ms: 30.0, kind: "table".into(), slow: false }, 30.0, None, &mut out);
+    super::take_event(&mut ui, failed(40.0), 40.0, None, &mut out);
+    assert_eq!(out.notices.len(), 2, "a new step's failure is shown");
+    assert!(super::is_step_failure_notice(FAILED));
+    assert!(super::is_step_failure_notice("This Undo would change the styles, which someone else has changed since. It wasn't undone."));
+    assert!(!super::is_step_failure_notice("Reconnecting…"));
 }

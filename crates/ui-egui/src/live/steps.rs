@@ -393,9 +393,29 @@ pub const BAR_HEIGHT: f32 = 28.0;
 /// check [`is_queued`] first.
 pub const QUEUED: &str = "queued";
 
-/// Whether `result` is a kept command's ([`QUEUED`]), not the command's own result.
+/// Whether `result` says the command has not run yet, so there is nothing to act on: kept here
+/// for someone else's step ([`QUEUED`]), or waiting in `wordcraft-live` for the step lock.
 pub fn is_queued(result: &Value) -> bool {
-    result.get(QUEUED).and_then(Value::as_bool) == Some(true)
+    not_run_yet(result)
+}
+
+/// The shapes of "not run yet": `{"queued": true}` (this window's pause queue) and
+/// `{"step": "waiting"}` (W1's `drive_step` while another step holds the lock). The one place
+/// that knows them; the W1 merge swaps it for the shared marker in `wordcraft_live::failure`.
+fn not_run_yet(result: &Value) -> bool {
+    result.get(QUEUED).and_then(Value::as_bool) == Some(true) || result.get("step").and_then(Value::as_str) == Some("waiting")
+}
+
+/// Whether a live notice is a step failure in English, as `wordcraft-live` may push it besides
+/// its `StepEvent::Failed`. The window shows a step's failure once, from the event (translated),
+/// so such a notice is not shown again.
+pub fn is_step_failure_notice(line: &str) -> bool {
+    use super::step_failure::{STEP_FAILED, STEP_NO_SERVICE, STEP_OFFLINE, STEP_OLD_CLIENT, STEP_TOO_LARGE, STEP_UNDO_CONFLICT};
+    if [STEP_FAILED, STEP_TOO_LARGE, STEP_OFFLINE, STEP_OLD_CLIENT, STEP_NO_SERVICE].contains(&line) {
+        return true;
+    }
+    let (head, tail) = STEP_UNDO_CONFLICT.split_once("{what}").unwrap_or((STEP_UNDO_CONFLICT, ""));
+    line.starts_with(head) && line.ends_with(tail) && line.len() > head.len() + tail.len()
 }
 
 /// Commands that show another document. A pause's kept input belongs to the room's document, so
@@ -431,7 +451,7 @@ enum Top {
 /// What a kept table position expects of its table: the number of cells in each row and the
 /// target cell's text. The document model gives tables no id (the replica's table ids are
 /// `wordcraft-live`'s), so this tells a step that changed the table, or put another table in its
-/// place, from one that did not.
+/// place, from one that did not. The window's own replayed edits refresh it ([`refit`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TableFp {
     shape: Vec<usize>,
@@ -445,15 +465,27 @@ fn table_fp(table: &wordcraft_doc::Table, inner: &[u32]) -> Option<TableFp> {
     Some(TableFp { shape: table.rows.iter().map(|r| r.cells.len()).collect(), cell: text })
 }
 
+/// The paragraph a position is in: its top-level block and the path inside it.
+type ParaKey = (Top, Vec<u32>);
+
 /// A body position kept for the replay: its top-level block ([`Top`]), the path inside it (a
 /// table's `[row, cell, block, …]`), the offset in characters, and for a table position the
-/// table it expects ([`TableFp`]).
+/// table it expects ([`TableFp`]) and how many tables in its gap fitted it when it was kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Anchor {
     top: Top,
     inner: Vec<u32>,
     off: usize,
     fp: Option<TableFp>,
+    twins: usize,
+    /// A kept edit before it changed its paragraph in a way no [`Shift`] can follow.
+    lost: bool,
+}
+
+impl Anchor {
+    fn key(&self) -> ParaKey {
+        (self.top.clone(), self.inner.clone())
+    }
 }
 
 /// A top-level block that anchors by id.
@@ -475,6 +507,29 @@ fn byte_of(text: &str, chars: usize) -> usize {
     text.char_indices().nth(chars).map_or(text.len(), |(o, _)| o)
 }
 
+/// The blocks without an id between the paragraphs `before` (or the start) and `after` (or the
+/// end), by index; `None` when `before` is gone.
+fn gap(doc: &wordcraft_doc::Document, before: Option<u64>, after: Option<u64>) -> Option<Vec<usize>> {
+    let from = match before {
+        Some(pid) => doc.body.iter().position(|b| anchor_pid(b) == Some(pid))? + 1,
+        None => 0,
+    };
+    let mut gap = Vec::new();
+    for (j, b) in doc.body.iter().enumerate().skip(from) {
+        match anchor_pid(b) {
+            Some(pid) if Some(pid) == after => break,
+            Some(_) => {}
+            None => gap.push(j),
+        }
+    }
+    Some(gap)
+}
+
+/// The tables in `gap` that fit `fp` at `inner`.
+fn fitting(doc: &wordcraft_doc::Document, gap: &[usize], inner: &[u32], fp: &TableFp) -> Vec<usize> {
+    gap.iter().copied().filter(|j| doc.body.get(*j).and_then(|b| b.as_table()).and_then(|t| table_fp(t, inner)).as_ref() == Some(fp)).collect()
+}
+
 fn anchor_of(doc: &wordcraft_doc::Document, pos: &Pos) -> Option<Anchor> {
     if pos.story != wordcraft_doc::StoryRef::Body {
         // A part (header, footer, note) is named by its own id, which a body step does not move.
@@ -487,7 +542,7 @@ fn anchor_of(doc: &wordcraft_doc::Document, pos: &Pos) -> Option<Anchor> {
         && let Some(pid) = anchor_pid(block)
     {
         let (_, chars) = caret_of(doc, pos)?;
-        return Some(Anchor { top: Top::Para(pid), inner: Vec::new(), off: chars, fp: None });
+        return Some(Anchor { top: Top::Para(pid), inner: Vec::new(), off: chars, fp: None, twins: 0, lost: false });
     }
     let before_at = doc.body.iter().take(i).rposition(|b| anchor_pid(b).is_some());
     let before = before_at.and_then(|b| doc.body.get(b)).and_then(|b| anchor_pid(b));
@@ -496,57 +551,63 @@ fn anchor_of(doc: &wordcraft_doc::Document, pos: &Pos) -> Option<Anchor> {
     let nth = doc.body.iter().take(i).skip(from).filter(|b| anchor_pid(b).is_none()).count();
     let off = doc.para_at(pos).map_or(pos.off, |p| chars_before(&p.text, pos.off));
     let fp = block.as_table().and_then(|t| table_fp(t, inner));
-    Some(Anchor { top: Top::Between { before, after, nth }, inner: inner.to_vec(), off, fp })
+    let twins = match &fp {
+        Some(fp) => fitting(doc, &gap(doc, before, after).unwrap_or_default(), inner, fp).len(),
+        None => 0,
+    };
+    Some(Anchor { top: Top::Between { before, after, nth }, inner: inner.to_vec(), off, fp, twins, lost: false })
+}
+
+/// The top-level block an anchor names in `doc` as it is now. A table position takes its own
+/// place only while as many tables fit it as when it was kept; else the one table that fits,
+/// when only one did then and does now; else none (a step put a table like it next to it, or
+/// changed it).
+fn top_index(doc: &wordcraft_doc::Document, a: &Anchor) -> Option<usize> {
+    if a.lost {
+        return None;
+    }
+    match &a.top {
+        Top::Para(pid) => doc.body.iter().position(|b| anchor_pid(b) == Some(*pid)),
+        Top::Between { before, after, nth } => {
+            let gap = gap(doc, *before, *after)?;
+            let Some(fp) = &a.fp else { return gap.get(*nth).copied() };
+            let fits = fitting(doc, &gap, &a.inner, fp);
+            match gap.get(*nth) {
+                Some(j) if fits.len() == a.twins && fits.contains(j) => Some(*j),
+                _ if fits.len() == 1 && a.twins == 1 => Some(fits[0]),
+                _ => None,
+            }
+        }
+    }
 }
 
 /// The anchor back as a position in `doc` as it is now; `None` when its block is gone, or its
-/// table is not the one it was made in ([`TableFp`]).
+/// table is not surely the one it was made in.
 fn place(doc: &wordcraft_doc::Document, a: &Anchor) -> Option<Pos> {
-    let index_of = |pid: u64| doc.body.iter().position(|b| anchor_pid(b) == Some(pid));
-    let i = match &a.top {
-        Top::Para(pid) => {
-            let i = index_of(*pid)?;
-            let text = &doc.body.get(i)?.as_para()?.text;
-            return Some(Pos::body(i, byte_of(text, a.off)));
-        }
-        Top::Between { before, after, nth } => {
-            let from = match before {
-                Some(pid) => index_of(*pid)? + 1,
-                None => 0,
-            };
-            let mut gap = Vec::new();
-            for (j, b) in doc.body.iter().enumerate().skip(from) {
-                match anchor_pid(b) {
-                    Some(pid) if Some(pid) == *after => break,
-                    Some(_) => {}
-                    None => gap.push(j),
-                }
-            }
-            match &a.fp {
-                None => *gap.get(*nth)?,
-                Some(fp) => {
-                    let fits = |j: &usize| doc.body.get(*j).and_then(|b| b.as_table()).and_then(|t| table_fp(t, &a.inner)).as_ref() == Some(fp);
-                    // Its own place first; else the one table in the gap that still fits (a
-                    // table the step put next to it moved it).
-                    match gap.get(*nth).filter(|j| fits(j)) {
-                        Some(j) => *j,
-                        None => {
-                            let mut fit = gap.iter().filter(|j| fits(j));
-                            match (fit.next(), fit.next()) {
-                                (Some(j), None) => *j,
-                                _ => return None,
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    };
+    let i = top_index(doc, a)?;
     let mut path = vec![u32::try_from(i).ok()?];
     path.extend_from_slice(&a.inner);
     let mut pos = Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(path), 0);
     pos.off = byte_of(&doc.para_at(&pos)?.text, a.off);
     Some(pos)
+}
+
+/// The window's own replayed edit changed table `j`, which `a` names: it still is its table, so
+/// it now expects the table as it is.
+fn refit(doc: &wordcraft_doc::Document, a: &mut Anchor, j: usize) {
+    let Top::Between { before, after, .. } = a.top else { return };
+    let Some(fp) = doc.body.get(j).and_then(|b| b.as_table()).and_then(|t| table_fp(t, &a.inner)) else {
+        a.lost = true;
+        return;
+    };
+    let Some(gap) = gap(doc, before, after) else { return };
+    a.twins = fitting(doc, &gap, &a.inner, &fp).len();
+    if let Some(nth) = gap.iter().position(|g| *g == j)
+        && let Top::Between { nth: n, .. } = &mut a.top
+    {
+        *n = nth;
+    }
+    a.fp = Some(fp);
 }
 
 /// Every parameter of a command that is a body position, anchored.
@@ -570,24 +631,33 @@ fn placed(doc: &wordcraft_doc::Document, mut params: Value, anchors: &[(String, 
     Some(params)
 }
 
-/// How a replayed edit moved the text of top-level paragraphs. A position kept after it was
-/// taken on the screen without that edit, so it is moved the same way before it is placed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How a replayed edit moved the text of a paragraph (top-level or in a table cell). A position
+/// kept after it was taken on a screen without that edit, so it is moved the same way.
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Shift {
-    /// `delta` characters were inserted (or, negative, removed) at character `at` of `pid`.
-    Within { pid: u64, at: usize, delta: isize },
-    /// `pid` was split at `at`; what followed is now the start of `to`.
+    /// `delta` characters were inserted (or, negative, removed) at character `at` of `key`.
+    Within { key: ParaKey, at: usize, delta: isize },
+    /// Top-level `pid` was split at `at`; what followed is now the start of `to`.
     Split { pid: u64, at: usize, to: u64 },
-    /// `pid` was joined onto the end of `to`, which had `base` characters.
+    /// Top-level `pid` was joined onto the end of `to`, which had `base` characters (Backspace at
+    /// the start of `pid`, or Delete at the end of `to`).
     Join { pid: u64, to: u64, base: usize },
+    /// `key` changed from character `from` on in a way no shift follows (a paste of several
+    /// paragraphs, an edit across paragraphs): positions there are left out. In a cell, so are
+    /// positions in the cell's later paragraphs.
+    Lost { key: ParaKey, from: usize },
 }
 
 impl Shift {
-    fn apply(self, a: &mut Anchor) {
-        let Top::Para(pid) = a.top else { return };
+    fn apply(&self, a: &mut Anchor) {
+        let top_pid = match (&a.top, a.inner.is_empty()) {
+            (Top::Para(pid), true) => Some(*pid),
+            _ => None,
+        };
         match self {
-            Shift::Within { pid: p, at, delta } if p == pid => {
-                if delta >= 0 {
+            Shift::Within { key, at, delta } if *key == a.key() => {
+                let at = *at;
+                if *delta >= 0 {
                     if a.off >= at {
                         a.off += delta.unsigned_abs();
                     }
@@ -600,57 +670,109 @@ impl Shift {
                     }
                 }
             }
-            Shift::Split { pid: p, at, to } if p == pid && a.off >= at => {
-                a.top = Top::Para(to);
+            Shift::Split { pid, at, to } if top_pid == Some(*pid) && a.off >= *at => {
+                a.top = Top::Para(*to);
                 a.off -= at;
             }
-            Shift::Join { pid: p, to, base } if p == pid => {
-                a.top = Top::Para(to);
+            Shift::Join { pid, to, base } if top_pid == Some(*pid) => {
+                a.top = Top::Para(*to);
                 a.off += base;
+            }
+            Shift::Lost { key, from } => {
+                let here = *key == a.key() && a.off >= *from;
+                let later_in_cell = key.1.len() >= 3 && a.top == key.0 && a.inner.len() >= 3 && a.inner[..2] == key.1[..2] && a.inner[2] > key.1[2];
+                a.lost |= here || later_in_cell;
             }
             _ => {}
         }
     }
 }
 
-/// Where the selection starts, as paragraph id and character, with that paragraph's length in
-/// characters and the number of body blocks: what [`shift_of`] compares. Top-level only.
-#[derive(Clone, Copy, Debug)]
+/// Where the selection starts before a replayed edit, and what [`shift_of`] compares after it.
+#[derive(Clone, Debug)]
 struct Spot {
-    pid: u64,
+    key: ParaKey,
     at: usize,
     len: usize,
     blocks: usize,
+    /// For a paragraph in a cell: the table's index and the cell's number of blocks.
+    cell: Option<(usize, usize)>,
+    /// For a top-level paragraph: the id of the paragraph right after it.
+    next: Option<u64>,
+    /// The selection ends in another paragraph: that one's key and length.
+    end: Option<(ParaKey, usize)>,
 }
 
-fn para_chars(doc: &wordcraft_doc::Document, pid: u64) -> Option<usize> {
-    doc.body.iter().find_map(|b| b.as_para().filter(|p| p.pid == pid)).map(|p| p.text.chars().count())
+/// The length in characters of the paragraph `key` names, if it is there.
+fn key_len(doc: &wordcraft_doc::Document, key: &ParaKey) -> Option<usize> {
+    let a = Anchor { top: key.0.clone(), inner: key.1.clone(), off: 0, fp: None, twins: 0, lost: false };
+    let pos = place(doc, &a)?;
+    Some(doc.para_at(&pos)?.text.chars().count())
+}
+
+/// The number of blocks in the cell a nested position is in.
+fn cell_blocks(doc: &wordcraft_doc::Document, table: usize, inner: &[u32]) -> Option<usize> {
+    let t = doc.body.get(table)?.as_table()?;
+    Some(t.rows.get(*inner.first()? as usize)?.cells.get(*inner.get(1)? as usize)?.blocks.len())
 }
 
 fn spot(doc: &wordcraft_doc::Document, sel: &Selection) -> Option<Spot> {
     let (start, end) = sel.ordered();
-    let (pid, at) = caret_of(doc, &start)?;
-    // A selection over several paragraphs: what an edit does to it is not one shift.
-    (caret_of(doc, &end)?.0 == pid).then_some(())?;
-    Some(Spot { pid, at, len: para_chars(doc, pid)?, blocks: doc.body.len() })
+    let a = anchor_of(doc, &start)?;
+    let key = a.key();
+    let len = doc.para_at(&start)?.text.chars().count();
+    let first = *start.path.0.first()? as usize;
+    let cell = (!a.inner.is_empty()).then(|| cell_blocks(doc, first, &a.inner).map(|n| (first, n))).flatten();
+    let next = a.inner.is_empty().then(|| doc.body.get(first + 1).and_then(|b| anchor_pid(b))).flatten();
+    let e = anchor_of(doc, &end)?;
+    let end = (e.key() != key).then(|| Some((e.key(), doc.para_at(&end)?.text.chars().count()))).flatten();
+    Some(Spot { key, at: a.off, len, blocks: doc.body.len(), cell, next, end })
 }
 
-/// The [`Shift`] a replayed edit made, from the selection before it and after it.
-fn shift_of(doc: &wordcraft_doc::Document, before: Spot, sel: &Selection) -> Option<Shift> {
-    let (pid, after) = caret_of(doc, &sel.focus)?;
+/// The [`Shift`]s a replayed edit made, from the selection before it and after it.
+fn shift_of(doc: &wordcraft_doc::Document, b: &Spot, sel: &Selection) -> Vec<Shift> {
     let blocks = doc.body.len();
-    if pid == before.pid && blocks == before.blocks {
-        let len = para_chars(doc, pid)?;
-        let delta = len as isize - before.len as isize;
-        return (delta != 0).then_some(Shift::Within { pid, at: before.at.min(after), delta });
+    let cell_now = b.cell.and_then(|(t, _)| cell_blocks(doc, t, &b.key.1));
+    let same_shape = blocks == b.blocks && cell_now == b.cell.map(|(_, n)| n);
+    let len_now = key_len(doc, &b.key);
+    let lost = || vec![Shift::Lost { key: b.key.clone(), from: b.at }];
+    if let Some((end, end_len)) = &b.end {
+        // An edit across paragraphs: what it did to them is not one shift.
+        if !same_shape || len_now != Some(b.len) || key_len(doc, end) != Some(*end_len) {
+            return vec![Shift::Lost { key: b.key.clone(), from: b.at }, Shift::Lost { key: end.clone(), from: 0 }];
+        }
+        return Vec::new();
     }
-    if blocks == before.blocks + 1 && after == 0 && para_chars(doc, before.pid).is_some() {
-        return Some(Shift::Split { pid: before.pid, at: before.at, to: pid });
+    let Some(a) = anchor_of(doc, &sel.focus) else { return if same_shape && len_now == Some(b.len) { Vec::new() } else { lost() } };
+    if same_shape && a.key() == b.key {
+        let Some(len) = len_now else { return lost() };
+        let delta = len as isize - b.len as isize;
+        return if delta == 0 { Vec::new() } else { vec![Shift::Within { key: b.key.clone(), at: b.at.min(a.off), delta }] };
     }
-    if blocks + 1 == before.blocks && before.at == 0 && para_chars(doc, before.pid).is_none() {
-        return Some(Shift::Join { pid: before.pid, to: pid, base: after });
+    if let ((Top::Para(pid), true), Top::Para(to)) = ((&b.key.0, b.key.1.is_empty()), &a.top) {
+        let (pid, to) = (*pid, *to);
+        let top = a.inner.is_empty();
+        if top && blocks == b.blocks + 1 && a.off == 0 && to != pid && len_now.is_some() {
+            return vec![Shift::Split { pid, at: b.at, to }];
+        }
+        if top && blocks + 1 == b.blocks && b.at == 0 && len_now.is_none() {
+            return vec![Shift::Join { pid, to, base: a.off }];
+        }
+        if top
+            && blocks + 1 == b.blocks
+            && to == pid
+            && b.at == b.len
+            && let Some(next) = b.next
+            && key_len(doc, &(Top::Para(next), Vec::new())).is_none()
+        {
+            return vec![Shift::Join { pid: next, to: pid, base: b.len }];
+        }
     }
-    None
+    if same_shape && len_now == Some(b.len) {
+        // Nothing in its paragraph changed: the edit only moved the selection.
+        return Vec::new();
+    }
+    lost()
 }
 
 /// A command that moves the selection without editing.
@@ -764,6 +886,9 @@ pub(crate) struct StepUi {
     /// The selection the queue left: a change made outside a command while input waits is
     /// queued too.
     sel: Option<Selection>,
+    /// The own step's failure last shown, and when: one failure is shown once, even when the
+    /// machine reports it again.
+    told_failure: Option<(StepFailure, f64)>,
 }
 
 impl StepUi {
@@ -1001,9 +1126,12 @@ impl WordApp {
     /// Tell the notices and replay the kept commands, in order, as if typed now, each with the
     /// follow-up a typed command gets ([`WordApp::run_kept`]).
     ///
-    /// - A kept position was taken on a screen that did not show the kept edits before it: it is
-    ///   moved by what those edits did to its paragraph ([`Shift`]) before it is placed.
-    /// - A kept command whose place is gone is left out, never run at a stale position.
+    /// - A kept position was taken on a screen that did not show the kept edits before it: after
+    ///   each replayed edit, the positions still to come are moved by what it did to their
+    ///   paragraph ([`Shift`]), in a table cell too, and a table it changed is still their table
+    ///   ([`refit`]).
+    /// - A kept command whose place is gone, or no longer sure, is left out, never run at a stale
+    ///   position.
     /// - After a kept move that could not be placed, everything that names no place of its own
     ///   (typing, relative moves such as Right) is left out too, until a move whose own position
     ///   was placed.
@@ -1015,17 +1143,12 @@ impl WordApp {
         }
         let ime = self.ime_origin;
         let (mut left_out, mut lost_place) = (0usize, false);
-        let mut shifts: Vec<Shift> = Vec::new();
-        for q in out.replay {
+        let mut replay = out.replay;
+        for k in 0..replay.len() {
+            let q = replay[k].clone();
             let mv = moves_selection(&q.id);
             let anchored = !q.anchors.is_empty();
-            let mut anchors = q.anchors.clone();
-            for (_, a) in &mut anchors {
-                for s in &shifts {
-                    s.apply(a);
-                }
-            }
-            let params = match placed(&self.session.doc, q.params.clone(), &anchors) {
+            let params = match placed(&self.session.doc, q.params.clone(), &q.anchors) {
                 Some(params) if anchored || !lost_place => params,
                 placed => {
                     lost_place |= mv && placed.is_none();
@@ -1036,12 +1159,31 @@ impl WordApp {
             if mv && anchored {
                 lost_place = false;
             }
-            let before = (!mv).then(|| spot(&self.session.doc, &self.session.sel)).flatten();
+            let before = if mv { None } else { spot(&self.session.doc, &self.session.sel) };
+            // An edit in a table cell: the kept positions in that table, to refit after it.
+            let table = before.as_ref().and_then(|b| b.cell).map(|(t, _)| t);
+            let in_table: Vec<(usize, usize)> = match table {
+                Some(t) => (k + 1..replay.len())
+                    .flat_map(|i| (0..replay[i].anchors.len()).map(move |j| (i, j)))
+                    .filter(|(i, j)| top_index(&self.session.doc, &replay[*i].anchors[*j].1) == Some(t))
+                    .collect(),
+                None => Vec::new(),
+            };
             self.ime_origin = q.ime;
             match self.run_kept(&q.id, params) {
                 Ok(_) => {
-                    if let Some(s) = before.and_then(|b| shift_of(&self.session.doc, b, &self.session.sel)) {
-                        shifts.push(s);
+                    let shifts = before.map(|b| shift_of(&self.session.doc, &b, &self.session.sel)).unwrap_or_default();
+                    for later in &mut replay[k + 1..] {
+                        for (_, a) in &mut later.anchors {
+                            for s in &shifts {
+                                s.apply(a);
+                            }
+                        }
+                    }
+                    if let Some(t) = table {
+                        for (i, j) in in_table {
+                            refit(&self.session.doc, &mut replay[i].anchors[j].1, t);
+                        }
                     }
                 }
                 Err(e) => {
@@ -1146,12 +1288,19 @@ fn take_event(ui: &mut StepUi, event: StepEvent, now: f64, off: Option<StepsOff>
             ui.mark(StepMark { ms: applied.and_then(|a| span(paused, a)), paused_ms: span(paused, at_ms), outcome });
             ui.announcer.end(tl!(if applied.is_some() { UPDATED } else { RESUMED }), now);
         }
-        StepEvent::Asked { at_ms, .. } => ui.asked_at = Some(at_ms),
+        StepEvent::Asked { at_ms, .. } => {
+            ui.asked_at = Some(at_ms);
+            ui.told_failure = None;
+        }
         StepEvent::Done { at_ms, changed } => {
             let asked = ui.asked_at.take();
             ui.mark(StepMark { ms: span(asked, at_ms), paused_ms: None, outcome: if changed { "done" } else { "unchanged" } });
         }
+        StepEvent::Failed { why, .. } if ui.told_failure.is_some_and(|(told, at)| told == why && now - at < ANNOUNCE_GAP_MS) => {
+            log::debug!("live: step failure {} reported again; shown once", why.code());
+        }
         StepEvent::Failed { at_ms, why } => {
+            ui.told_failure = Some((why, now));
             let asked = ui.asked_at.take();
             ui.mark(StepMark { ms: span(asked, at_ms), paused_ms: None, outcome: why.code() });
             let text = failure_text(why, off);
