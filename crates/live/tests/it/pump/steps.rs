@@ -10,7 +10,7 @@ use wordcraft_doc::{Document, Path, StoryRef};
 use wordcraft_engine::CmdError;
 use wordcraft_live::extras::{self, BlobRef, BlobStore, MemBlobs};
 use wordcraft_live::step::{ExtrasReplica, MemExtras, MemStepRoom};
-use wordcraft_live::{Class, LockAnswer, OwnPhase, StepFailure, StepLock, StepOutcome, is_pending};
+use wordcraft_live::{Class, LockAnswer, OwnPhase, SendError, StepFailure, StepLock, StepOutcome, is_pending};
 
 use super::*;
 
@@ -1082,4 +1082,168 @@ fn a_kept_body_undo_sends_a_second_op_under_the_grant_until_r3() {
     settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
     assert_eq!(b.s.doc.numbering.nums.len(), stepped.numbering.nums.len(), "the list stays");
     assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after a kept body undo");
+}
+
+/// Whether `outcomes` holds the Undo-history reset (review P-2).
+fn undo_reset(outcomes: &[StepOutcome]) -> bool {
+    outcomes.iter().any(|o| matches!(o, StepOutcome::UndoReset { text_key } if *text_key == wordcraft_live::failure::STEP_UNDO_RESET))
+}
+
+/// Review P-1, not sent: the submit never reached the transport. The replica is rebuilt and its
+/// clocks reused; Undo history is dropped and the host told (P-2); the same step then goes
+/// through and every editor converges (no clock was reused for content the room has).
+#[test]
+fn a_step_not_sent_is_put_back_and_its_clocks_reused() {
+    let room = Room::new(&["One", "Two"], wordcraft_live::step::MAX_STEP_BYTES);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    a.caret(0, 0);
+    assert!(a.run("layout.orientation", json!({"value": "landscape"})));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(a.le.class("edit.undo"), Class::Step, "a step to undo");
+    let before = a.s.doc.clone();
+    let ops = room.steps.ops();
+    // The request, then the submit, which never left.
+    room.steps.fail_call_as(2, SendError::NotSent(StepFailure::LinkLost));
+    a.caret(1, 0);
+    assert!(!a.run("para.bullets", json!({})));
+    let outcomes = a.le.take_step_outcomes();
+    assert!(matches!(outcomes.first(), Some(StepOutcome::Failed { why: StepFailure::LinkLost, .. })), "{outcomes:?}");
+    assert!(undo_reset(&outcomes), "the window is told Undo history went: {outcomes:?}");
+    assert_ne!(a.le.class("edit.undo"), Class::Step, "no step left to undo");
+    assert_eq!((room.steps.ops(), room.steps.held()), (ops, false), "nothing sent, the grant back");
+    assert_unchanged(&a, &before, "the holder");
+    assert_eq!(a.le.drift(&a.s), None);
+    a.caret(1, 0);
+    assert!(a.run("para.bullets", json!({})), "the same step, with the same clocks");
+    typing(&mut a, 0, " typed");
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    assert!(b.s.doc.numbering.nums.len() > before.numbering.nums.len());
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after a step not sent");
+}
+
+/// Review P-1, refused: the room's definitive refusal puts the step back the same way, with the
+/// Undo-history reset (P-2).
+#[test]
+fn a_step_the_room_refuses_is_put_back_and_says_undo_was_reset() {
+    let room = Room::new(&["One", "Two"], wordcraft_live::step::MAX_STEP_BYTES);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    let before = a.s.doc.clone();
+    room.steps.fail_call_as(2, SendError::Refused(StepFailure::LockLost));
+    a.caret(1, 0);
+    assert!(!a.run("para.bullets", json!({})));
+    let outcomes = a.le.take_step_outcomes();
+    assert!(matches!(outcomes.first(), Some(StepOutcome::Failed { why: StepFailure::LockLost, .. })) && undo_reset(&outcomes), "{outcomes:?}");
+    assert_unchanged(&a, &before, "the holder");
+    // A step with values only touches no body op: nothing to reset.
+    room.steps.fail_call_as(2, SendError::Refused(StepFailure::LockLost));
+    a.caret(0, 0);
+    assert!(!a.run("layout.orientation", json!({"value": "landscape"})));
+    let outcomes = a.le.take_step_outcomes();
+    assert!(!undo_reset(&outcomes), "{outcomes:?}");
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after refusals");
+}
+
+/// Review P-1, unknown: the op was handed over, then the link failed. The ops stay in the
+/// replica and the step is submitted: here the room did order it, so it lands everywhere and
+/// the step simply ran. No rebuild, no reset, no failure.
+#[test]
+fn a_step_whose_send_is_unknown_keeps_its_ops_and_the_room_settles_it() {
+    let room = Room::new(&["One", "Two"], wordcraft_live::step::MAX_STEP_BYTES);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    let before = a.s.doc.clone();
+    let ops = room.steps.ops();
+    room.steps.fail_call_as(2, SendError::Unknown(StepFailure::LinkLost));
+    a.caret(1, 0);
+    assert!(a.run("para.bullets", json!({})), "it ran");
+    assert!(a.le.take_step_outcomes().is_empty(), "no failure, no reset");
+    assert_eq!(room.steps.ops(), ops + 1, "the room ordered it");
+    assert!(!room.steps.held(), "settled by the order");
+    assert_eq!(a.le.class("edit.undo"), Class::Step, "its Undo is kept");
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    assert!(b.s.doc.numbering.nums.len() > before.numbering.nums.len(), "the list reached Bob");
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after an unknown send the room ordered");
+    // Unknown, then the room refuses it after all: taken back, once; the replica keeps its ops
+    // (R3's take-back returns it to the room's state).
+    room.steps.fail_call_as(2, SendError::Unknown(StepFailure::LinkLost));
+    room.steps.refuse_after_submit(StepFailure::LockLost);
+    a.caret(0, 0);
+    assert!(a.run("layout.orientation", json!({"value": "landscape"})));
+    let outcomes = a.le.take_step_outcomes();
+    assert!(matches!(outcomes.as_slice(), [StepOutcome::TakenBack { why: StepFailure::LockLost, .. }]), "{outcomes:?}");
+    assert_eq!(a.le.drift(&a.s), None, "the replica was not rebuilt");
+    // Unknown, and no answer ever: the lease settles it with no second event (M-4).
+    room.steps.order_again();
+    room.steps.never_order();
+    let now = Arc::new(AtomicU64::new(1_000));
+    let clock = now.clone();
+    a.le.set_clock(Box::new(move || clock.load(Ordering::SeqCst) as f64));
+    room.steps.fail_call_as(2, SendError::Unknown(StepFailure::LinkLost));
+    assert!(a.run("layout.orientation", json!({"value": "portrait"})));
+    assert_eq!(a.le.holding().map(|o| o.phase), Some(OwnPhase::Submitted));
+    now.store(1_000 + 12_000, Ordering::SeqCst);
+    a.pump();
+    assert!(a.le.holding().is_none() && !room.steps.held());
+    assert!(a.le.take_step_outcomes().is_empty());
+}
+
+/// Review P-2: after the reset an older step's Undo is not attempted against an empty undo
+/// manager (no second op, no `ReplicaBroken`).
+#[test]
+fn after_an_undo_reset_an_older_step_is_not_undone() {
+    let room = Room::new(&["One", "Two"], wordcraft_live::step::MAX_STEP_BYTES);
+    let (mut a, mut b) = (room.open("alice"), room.open("bob"));
+    settle(&room.relay, &mut [&mut a, &mut b]);
+    a.caret(1, 0);
+    assert!(a.run("para.bullets", json!({})));
+    settle(&room.relay, &mut [&mut a, &mut b]);
+    room.steps.fail_call_as(2, SendError::NotSent(StepFailure::LinkLost));
+    a.caret(0, 0);
+    assert!(!a.run("insert.table", json!({"rows": 1, "cols": 1})));
+    assert!(undo_reset(&a.le.take_step_outcomes()));
+    let ops = room.steps.ops();
+    let _ = a.run("edit.undo", json!({}));
+    assert_eq!(room.steps.ops(), ops, "no step op for an Undo with no history");
+    assert!(a.le.take_step_outcomes().iter().all(|o| !matches!(o, StepOutcome::Failed { why: StepFailure::ReplicaBroken, .. })));
+    settle(&room.relay, &mut [&mut a, &mut b]);
+    assert_same(&a, &b, "after the reset");
+}
+
+/// Review P-6: a queued step command refused at its turn (editing stopped while it waited)
+/// gives one `Failed`, with no notice of W1's own and no `Ran`.
+#[test]
+fn a_queued_step_refused_at_its_turn_fails_without_a_notice() {
+    let room = Room::new(&["One", "Two"], wordcraft_live::step::MAX_STEP_BYTES);
+    let mut a = room.open("alice");
+    settle(&room.relay, &mut [&mut a]);
+    let now = Arc::new(AtomicU64::new(1_000));
+    let clock = now.clone();
+    a.le.set_clock(Box::new(move || clock.load(Ordering::SeqCst) as f64));
+    let mut held = room.steps.join("holder");
+    let token = grant(&mut held);
+    a.caret(0, 0);
+    assert!(is_pending(&a.le.run(&mut a.s, "layout.orientation", &json!({"value": "landscape"})).unwrap()));
+    assert!(is_pending(&a.le.run(&mut a.s, "layout.margins", &json!({"top": 20, "bottom": 20, "left": 20, "right": 20})).unwrap()));
+    // The link breaks while both wait.
+    room.relay.borrow_mut().conns[0].fail_sends = true;
+    a.end_of(1);
+    let _ = a.run("text.insert", json!({"text": " lost"}));
+    a.pump();
+    assert!(!a.le.editable());
+    let _ = a.le.take_notices();
+    now.store(1_000 + 10_001, Ordering::SeqCst);
+    a.pump();
+    let outcomes = a.le.take_step_outcomes();
+    assert!(
+        matches!(outcomes.as_slice(), [
+            StepOutcome::Failed { command: c1, why: StepFailure::GaveUp, .. },
+            StepOutcome::Failed { command: c2, why: StepFailure::LinkLost, .. },
+        ] if c1 == "layout.orientation" && c2 == "layout.margins"),
+        "{outcomes:?}"
+    );
+    assert_eq!(a.le.take_notices(), Vec::<String>::new(), "no notice of its own");
+    held.release(token);
 }
