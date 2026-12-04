@@ -193,6 +193,7 @@ impl TabsForm {
 
 /// The Tabs dialog body. Returns true to close.
 pub fn tabs(app: &mut WordApp, ui: &mut Ui, f: &mut TabsForm) -> bool {
+    let default_editable = app.live_link().is_none();
     let u = unit();
     let k = u.pt_per_unit();
     ui.horizontal(|ui| {
@@ -323,8 +324,12 @@ pub fn tabs(app: &mut WordApp, ui: &mut Ui, f: &mut TabsForm) -> bool {
         crate::rtl::vertical(ui, |ui| {
             ui.set_min_width(130.0);
             let default_label = ui.label(tl!("Default tab stops:"));
-            ui.add(egui::DragValue::new(&mut f.default_tab).speed(0.05).range(1.0 / k..=1584.0 / k).measure(u).max_decimals(2))
-                .labelled_by(default_label.id);
+            // The default interval is a document setting, which live editing does not share.
+            ui.add_enabled(
+                default_editable,
+                egui::DragValue::new(&mut f.default_tab).speed(0.05).range(1.0 / k..=1584.0 / k).measure(u).max_decimals(2),
+            )
+            .labelled_by(default_label.id);
             ui.add_space(8.0);
             ui.label(tl!("Tab stops to be cleared:"));
             let list = if f.clear_all {

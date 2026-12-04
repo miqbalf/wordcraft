@@ -398,7 +398,8 @@ pub(super) fn language_ui(app: &mut WordApp, ui: &mut Ui, f: &mut LanguageForm) 
     ui.checkbox(&mut f.detect, tl!("Detect language automatically"));
     ui.checkbox(&mut f.whole_document, tl!("Apply to the whole document"));
     ui.add_space(4.0);
-    let set_default = ui.button(tl!("Set As Default")).clicked();
+    // The document's default language is in its styles, which live editing does not share.
+    let set_default = ui.add_enabled(app.live_link().is_none(), egui::Button::new(tl!("Set As Default"))).clicked();
     if set_default && run(app, "review.language", json!({"lang": f.lang, "default": true, "detect": f.detect})) {
         app.status(crate::i18n::fmt(tl!("{language} is now the document's default language."), &[("language", &language_name(&f.lang))]));
     }

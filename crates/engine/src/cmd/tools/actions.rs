@@ -40,7 +40,11 @@ pub(super) fn language(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(d) = detect {
         s.prefs.detect_language = d;
     }
-    if p::bool(v, "default") == Some(true) {
+    // While editing live the document's default language (its styles) is not shared: only the
+    // selection's language changes, and the result says the default was skipped.
+    let set_default = p::bool(v, "default") == Some(true);
+    let default_skipped = set_default && s.editing_live();
+    if set_default && !default_skipped {
         let l = lang.clone().ok_or_else(|| CmdError::Params("`default` needs `lang`".into()))?;
         Arc::make_mut(&mut s.doc.styles).default_chr.lang = Some(l.clone());
         // A Normal style that names its own language follows the new default.
@@ -79,7 +83,14 @@ pub(super) fn language(s: &mut Session, v: &Value) -> CmdResult {
     } else {
         crate::cmd::format::apply(s, &change)?
     };
-    if p::bool(v, "default") == Some(true) {
+    if default_skipped {
+        let mut r = result;
+        if let Some(m) = r.as_object_mut() {
+            m.insert("defaultSkipped".into(), json!(true));
+        }
+        return Ok(r);
+    }
+    if set_default {
         s.prefs.default_language = lang;
     }
     Ok(result)

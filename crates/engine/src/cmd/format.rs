@@ -861,6 +861,11 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
     props.size_cs = props.size_cs.or(props.size);
     props.bold_cs = props.bold_cs.or(props.bold);
     props.italic_cs = props.italic_cs.or(props.italic);
+    // Tracked-change marks name rows of `revisions`, which live editing does not share: while
+    // live they are not set from here (the Font dialog never sends them).
+    if s.editing_live() {
+        (props.ins, props.del, props.fmt_change) = (None, None, None);
+    }
     apply(s, &|c| c.overlay(&props))
 }
 
