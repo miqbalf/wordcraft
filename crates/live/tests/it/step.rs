@@ -1161,13 +1161,13 @@ fn a_value_no_part_holds_goes_whole_to_the_blob_store() {
 /// or value larger than the cap has no part.
 #[test]
 fn a_step_splits_into_parts_under_the_cap() {
-    use wordcraft_live::step::{extras_len, split_op};
+    use wordcraft_live::step::{extras_len, part_budget, split_op};
     let body = vec![vec![1u8; 300], vec![2u8; 300], vec![3u8; 300]];
     let writes: Vec<(String, Value)> = (0..20).map(|i| (format!("style/S{i}"), json!({"name": "x".repeat(40)}))).collect();
     let parts = split_op(&body, &writes, 700).unwrap();
     assert!(parts.len() > 2);
     for (b, w) in &parts {
-        assert!(b.iter().map(Vec::len).sum::<usize>() + if w.is_empty() { 0 } else { extras_len(w) } <= 700);
+        assert!(b.iter().map(Vec::len).sum::<usize>() + if w.is_empty() { 0 } else { extras_len(w) } <= part_budget(700));
     }
     let all: Vec<_> = parts.iter().flat_map(|(_, w)| w.clone()).collect();
     assert_eq!(all, writes, "every value once, in order");

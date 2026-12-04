@@ -5,10 +5,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use wordcraft_doc::Document;
+use craft_collab::update_from_wire;
+use wordcraft_doc::{Document, Path, StoryRef};
+use wordcraft_engine::CmdError;
 use wordcraft_live::extras::{self, BlobRef, BlobStore, MemBlobs};
 use wordcraft_live::step::{ExtrasReplica, MemExtras, MemStepRoom};
-use wordcraft_live::{Class, LockAnswer, StepFailure, StepLock, is_pending};
+use wordcraft_live::{Class, LockAnswer, OwnPhase, StepFailure, StepLock, StepOutcome, is_pending};
 
 use super::*;
 
@@ -219,7 +221,8 @@ fn two_holders_in_one_pump_both_land_in_one_order() {
     assert!(is_pending(&r), "Alice waits for the step that runs: {r}");
     assert_eq!(a.le.step_waiting(), Some("layout.margins"));
     let own = a.le.holding().expect("holding while it waits");
-    assert_eq!((own.command.as_str(), own.kind, own.phase), ("layout.margins", "layout", wordcraft_live::OwnPhase::Waiting));
+    assert_eq!((own.command.as_str(), own.kind), ("layout.margins", "layout"));
+    assert_eq!(own.phase, wordcraft_live::OwnPhase::Waiting { holder: "holder".into() }, "with the holder's name (M-7)");
     held.release(token);
     b.caret(1, 0);
     assert!(b.run("layout.margins", json!({"top": 30, "bottom": 30, "left": 30, "right": 30})), "Bob's step runs");
@@ -796,4 +799,287 @@ fn every_exit_of_a_waiting_step_gives_one_event() {
     assert_eq!(a.le.take_step_failures(), vec![StepFailure::LinkLost]);
     assert!(a.le.take_step_ran().is_empty());
     held.release(token);
+}
+
+/// W2's check that a command waits for its step (`waits_for_step` in
+/// `crates/ui-egui/src/live/steps.rs`, lane W2), copied as it is.
+fn waits_for_step(result: &Value) -> bool {
+    result.get("step").and_then(Value::as_str) == Some("waiting")
+}
+
+/// Review M-1: a step command `run` accepted, waiting for its turn, answers the shape W2's
+/// window holds input on, and is still "not run yet"; one queued behind it does too. A command
+/// that ran answers neither.
+#[test]
+fn a_waiting_step_answers_what_the_window_waits_on() {
+    let room = Room::new(&["One", "Two"], wordcraft_live::step::MAX_STEP_BYTES);
+    let mut a = room.open("alice");
+    settle(&room.relay, &mut [&mut a]);
+    let mut held = room.steps.join("holder");
+    let token = grant(&mut held);
+    a.caret(0, 0);
+    let r = a.le.run(&mut a.s, "layout.orientation", &json!({"value": "landscape"})).unwrap();
+    assert!(is_pending(&r) && waits_for_step(&r), "{r}");
+    assert_eq!(r, json!({"queued": true, "step": "waiting"}));
+    let q = a.le.run(&mut a.s, "layout.margins", &json!({"top": 20, "bottom": 20, "left": 20, "right": 20})).unwrap();
+    assert!(is_pending(&q) && waits_for_step(&q), "queued: {q}");
+    let typed = a.le.run(&mut a.s, "text.insert", &json!({"text": "x"})).unwrap();
+    assert!(!is_pending(&typed) && !waits_for_step(&typed), "{typed}");
+    held.release(token);
+    settle(&room.relay, &mut [&mut a]);
+    let ran = a.le.take_step_ran();
+    assert_eq!(ran.iter().map(|r| r.command.as_str()).collect::<Vec<_>>(), ["layout.orientation", "layout.margins"]);
+    let r = a.le.run(&mut a.s, "layout.orientation", &json!({"value": "portrait"})).unwrap();
+    assert!(!waits_for_step(&r), "ran at once: {r}");
+}
+
+/// Review M-2: two quick table operations while another editor's step runs: both wait, both
+/// run, in order, each with one event that carries its params (M-7); a seventeenth queued
+/// command is refused with `Retry`.
+#[test]
+fn two_quick_table_operations_both_run_in_order() {
+    let room = Room::new(&["One", "Two"], wordcraft_live::step::MAX_STEP_BYTES);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    a.caret(1, 0);
+    assert!(a.run("insert.table", json!({"rows": 2, "cols": 2})));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    let t = a.s.doc.body.iter().position(|bl| bl.as_table().is_some()).unwrap();
+    let cell = Pos { story: StoryRef::Body, path: Path(vec![t as u32, 0, 0, 0]), off: 0 };
+    a.s.sel = Selection { anchor: cell.clone(), focus: cell };
+    let mut held = room.steps.join("holder");
+    let token = grant(&mut held);
+    let row = a.le.run(&mut a.s, "table.insertRowBelow", &json!({})).unwrap();
+    let col = a.le.run(&mut a.s, "table.insertColumnRight", &json!({"n": 1})).unwrap();
+    assert!(is_pending(&row) && is_pending(&col), "{row} {col}");
+    held.release(token);
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    let outcomes = a.le.take_step_outcomes();
+    let ran: Vec<(&str, &Value, bool)> = outcomes
+        .iter()
+        .map(|o| match o {
+            StepOutcome::Ran(r) => (r.command.as_str(), &r.params, r.result.is_ok()),
+            other => panic!("one Ran each: {other:?}"),
+        })
+        .collect();
+    assert_eq!(ran, [("table.insertRowBelow", &json!({}), true), ("table.insertColumnRight", &json!({"n": 1}), true)]);
+    let table = b.s.doc.body.iter().find_map(|bl| bl.as_table()).unwrap();
+    assert_eq!((table.rows.len(), table.grid.len()), (3, 3), "both reached Bob");
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "two queued table steps");
+    // The queue is bounded: one waiting, sixteen queued, the next refused.
+    let token = grant(&mut held);
+    a.caret(0, 0);
+    for k in 0..=wordcraft_live::STEP_QUEUE {
+        let r = a.le.run(&mut a.s, "layout.orientation", &json!({"value": "landscape"})).unwrap();
+        assert!(is_pending(&r), "{k}: {r}");
+    }
+    let over = a.le.run(&mut a.s, "layout.orientation", &json!({"value": "landscape"}));
+    assert!(matches!(&over, Err(CmdError::Disabled(code)) if code == "retry"), "{over:?}");
+    assert_eq!(a.le.take_step_failures(), vec![StepFailure::Retry]);
+    held.release(token);
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(a.le.take_step_ran().len(), wordcraft_live::STEP_QUEUE + 1, "every accepted one ran");
+    assert!(a.le.take_step_outcomes().is_empty());
+}
+
+/// Review M-3: the body ops the holder's replica made, and that it sends to the other editors,
+/// are byte for byte the ops the room took in the step: made once, never computed again.
+#[test]
+fn the_replica_sends_the_exact_bytes_the_room_took() {
+    let room = Room::new(&["One", "Two"], wordcraft_live::step::MAX_STEP_BYTES);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    for (id, params, at) in [("para.bullets", json!({}), 1), ("insert.table", json!({"rows": 2, "cols": 2}), 0)] {
+        a.caret(at, 0);
+        let (bodies, mark) = (room.steps.bodies().len(), room.relay.borrow().log.len());
+        assert!(a.run(id, params));
+        let took = room.steps.bodies()[bodies..].to_vec();
+        assert!(!took.is_empty(), "{id}: the step has body ops");
+        let sent: Vec<Vec<u8>> = room.relay.borrow().log[mark..]
+            .iter()
+            .filter_map(|m| match m {
+                ServerMsg::Op { params, .. } => {
+                    Some(params["ops"].as_array().unwrap().iter().map(|o| update_from_wire(o.as_str().unwrap()).unwrap()).collect::<Vec<_>>())
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(sent, took, "{id}: the replica's ops are the ones the room took");
+        settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+        assert_eq!(a.le.drift(&a.s), None);
+    }
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "exact bytes");
+}
+
+/// Review M-4: the room never orders a sent step: at the lease plus 2 s the grant goes back,
+/// with a warning and no second event (its result was given).
+#[test]
+fn a_step_whose_order_never_comes_gives_the_grant_back_after_the_lease() {
+    let room = Room::new(&["One"], wordcraft_live::step::MAX_STEP_BYTES);
+    let mut a = room.open("alice");
+    settle(&room.relay, &mut [&mut a]);
+    let now = Arc::new(AtomicU64::new(1_000));
+    let clock = now.clone();
+    a.le.set_clock(Box::new(move || clock.load(Ordering::SeqCst) as f64));
+    room.steps.never_order();
+    a.caret(0, 0);
+    let r = a.le.run(&mut a.s, "layout.orientation", &json!({"value": "landscape"})).unwrap();
+    assert!(!is_pending(&r), "it ran: {r}");
+    assert_eq!(a.le.holding().map(|o| o.phase), Some(OwnPhase::Submitted));
+    now.store(1_000 + 11_999, Ordering::SeqCst);
+    a.pump();
+    assert!(room.steps.held(), "within the lease and the slack");
+    now.store(1_000 + 12_000, Ordering::SeqCst);
+    a.pump();
+    assert!(!room.steps.held() && a.le.holding().is_none(), "the grant went back");
+    assert!(a.le.take_step_outcomes().is_empty(), "no second event");
+    room.steps.order_again();
+    assert!(a.run("layout.orientation", json!({"value": "portrait"})), "the next step runs");
+    assert!(!room.steps.held());
+}
+
+/// Review M-5: the give-up clock starts again at the grant, and the drain then has its whole
+/// lease; past the lease it is a timeout and the grant goes back.
+#[test]
+fn a_granted_step_drains_within_its_own_lease() {
+    let room = Room::new(&["One"], wordcraft_live::step::MAX_STEP_BYTES);
+    let mut a = room.open("alice");
+    settle(&room.relay, &mut [&mut a]);
+    let now = Arc::new(AtomicU64::new(1_000));
+    let clock = now.clone();
+    a.le.set_clock(Box::new(move || clock.load(Ordering::SeqCst) as f64));
+    room.steps.set_drain_polls(1_000);
+    let mut held = room.steps.join("holder");
+    let token = grant(&mut held);
+    a.caret(0, 0);
+    assert!(is_pending(&a.le.run(&mut a.s, "layout.orientation", &json!({"value": "landscape"})).unwrap()));
+    now.store(9_000, Ordering::SeqCst);
+    held.release(token);
+    a.pump();
+    assert_eq!(a.le.holding().map(|o| o.phase), Some(OwnPhase::Granted), "granted after 8 s of waiting");
+    now.store(9_000 + 9_999, Ordering::SeqCst);
+    a.pump();
+    assert_eq!(a.le.holding().map(|o| o.phase), Some(OwnPhase::Granted), "the drain has its own 10 s");
+    assert!(a.le.take_step_failures().is_empty());
+    now.store(9_000 + 10_000, Ordering::SeqCst);
+    a.pump();
+    assert!(a.le.holding().is_none() && !room.steps.held(), "past the lease");
+    assert_eq!(a.le.take_step_failures(), vec![StepFailure::Timeout]);
+    assert!(a.le.take_step_ran().is_empty(), "one event");
+}
+
+/// Review M-6: the room refuses a step's op after it took it (the lease or fence lost before
+/// the order): its `Ran` (or `run`'s result) comes first, then one `TakenBack`, and the grant
+/// goes back. The window keeps the change until R3's take-back.
+#[test]
+fn a_step_the_room_refuses_after_it_ran_is_taken_back_once() {
+    let room = Room::new(&["One"], wordcraft_live::step::MAX_STEP_BYTES);
+    let mut a = room.open("alice");
+    settle(&room.relay, &mut [&mut a]);
+    room.steps.refuse_after_submit(StepFailure::LockLost);
+    a.caret(0, 0);
+    assert!(!is_pending(&a.le.run(&mut a.s, "layout.orientation", &json!({"value": "landscape"})).unwrap()), "it ran in the call");
+    let outcomes = a.le.take_step_outcomes();
+    assert!(
+        matches!(outcomes.as_slice(), [StepOutcome::TakenBack { command, why: StepFailure::LockLost, .. }] if command == "layout.orientation"),
+        "{outcomes:?}"
+    );
+    assert!(!room.steps.held());
+    // Waiting first: Ran, then TakenBack, in that order.
+    let mut held = room.steps.join("holder");
+    let token = grant(&mut held);
+    assert!(is_pending(&a.le.run(&mut a.s, "layout.margins", &json!({"top": 20, "bottom": 20, "left": 20, "right": 20})).unwrap()));
+    held.release(token);
+    a.pump();
+    let outcomes = a.le.take_step_outcomes();
+    assert!(
+        matches!(outcomes.as_slice(), [StepOutcome::Ran(r), StepOutcome::TakenBack { command, .. }] if r.command == "layout.margins" && command == "layout.margins"),
+        "{outcomes:?}"
+    );
+    assert!(a.le.take_step_taken_back().is_empty(), "taken once");
+}
+
+/// Review M-10: between a command and the flush the document holds a table the shared copy
+/// does not have yet: no id rather than a wrong one; after the flush, the id.
+#[test]
+fn a_table_id_waits_for_the_flush() {
+    let room = Room::new(&["One", "Two"], wordcraft_live::step::MAX_STEP_BYTES);
+    let mut a = room.open("alice");
+    settle(&room.relay, &mut [&mut a]);
+    a.caret(1, 0);
+    assert!(a.run("insert.table", json!({"rows": 2, "cols": 2})));
+    settle(&room.relay, &mut [&mut a]);
+    let first = a.s.doc.body.iter().position(|bl| bl.as_table().is_some()).unwrap();
+    let id = a.le.table_id_at(&a.s, first).unwrap();
+    // A second table straight into the session, not flushed.
+    a.caret(0, 0);
+    a.s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+    let at = a.s.doc.body.iter().position(|bl| bl.as_table().is_some()).unwrap();
+    assert_eq!(a.le.table_id_at(&a.s, at), None, "the counts disagree");
+    a.le.flush(&mut a.s);
+    settle(&room.relay, &mut [&mut a]);
+    let later = a.s.doc.body.iter().rposition(|bl| bl.as_table().is_some()).unwrap();
+    assert_eq!(a.le.table_id_at(&a.s, later), Some(id), "after the flush the first table keeps its id");
+}
+
+/// Review M-11: values waiting for their blob are told to the host at once, as stuck (with the
+/// notice to show) after 60 s, and as resolved when the blob came.
+#[test]
+fn a_blob_that_does_not_come_is_told_to_the_host() {
+    let room = Room::new(&["One", "Two"], wordcraft_live::step::MAX_STEP_BYTES);
+    let lagging = Flaky { inner: room.blobs.clone(), ..Flaky::default() };
+    let (mut a, mut saver) = (room.open("alice"), room.open_with(SERVICE_UID, Arc::new(lagging.clone())));
+    settle(&room.relay, &mut [&mut a, &mut saver]);
+    let now = Arc::new(AtomicU64::new(1_000));
+    let clock = now.clone();
+    saver.le.set_clock(Box::new(move || clock.load(Ordering::SeqCst) as f64));
+    let (_, big64) = with_picture_selected(&mut a);
+    settle(&room.relay, &mut [&mut a, &mut saver]);
+    assert!(saver.le.take_blob_notices().is_empty());
+    lagging.hidden.store(true, Ordering::SeqCst);
+    assert!(a.run("picture.change", json!({"data": big64})));
+    settle(&room.relay, &mut [&mut a, &mut saver]);
+    let keys = saver.le.unresolved_blobs();
+    assert_eq!(saver.le.take_blob_notices(), vec![wordcraft_live::BlobNotice::Waiting { keys: keys.clone() }]);
+    now.store(1_000 + 59_999, Ordering::SeqCst);
+    saver.pump();
+    assert!(saver.le.take_blob_notices().is_empty());
+    now.store(1_000 + 60_000 + 100, Ordering::SeqCst);
+    saver.pump();
+    saver.pump();
+    assert_eq!(
+        saver.le.take_blob_notices(),
+        vec![wordcraft_live::BlobNotice::Stuck { keys, text_key: wordcraft_live::failure::STEP_BLOB_STUCK }],
+        "once"
+    );
+    lagging.hidden.store(false, Ordering::SeqCst);
+    saver.pump();
+    assert_eq!(saver.le.take_blob_notices(), vec![wordcraft_live::BlobNotice::Resolved]);
+    assert!(saver.le.checkpoint().is_ok());
+}
+
+/// Review M-13, a known exception until R3: craft-live keeps the body undo of a step whose
+/// values op the room took (the link broke between the check and the undo), so the values go
+/// back to what the step wrote in a second op under the same grant. Pinned here: two ops, one
+/// grant, `ReplicaBroken`, and every editor still the same.
+#[test]
+fn a_kept_body_undo_sends_a_second_op_under_the_grant_until_r3() {
+    let room = Room::new(&["One", "Two"], wordcraft_live::step::MAX_STEP_BYTES);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    a.caret(1, 0);
+    assert!(a.run("para.bullets", json!({})));
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    let stepped = b.s.doc.clone();
+    let (ops, sizes) = (room.steps.ops(), room.steps.parts().0);
+    a.le.keep_next_body_undo();
+    assert!(!a.run("edit.undo", json!({})));
+    assert_eq!(a.le.take_step_failures(), vec![StepFailure::ReplicaBroken]);
+    assert_eq!(room.steps.ops() - ops, 2, "the Undo's op and the values put back: two ops");
+    assert_eq!(room.steps.parts().0 - sizes, 2, "both under the one grant (no request between)");
+    assert!(!room.steps.held());
+    settle(&room.relay, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(b.s.doc.numbering.nums.len(), stepped.numbering.nums.len(), "the list stays");
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after a kept body undo");
 }
