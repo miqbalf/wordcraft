@@ -18,8 +18,8 @@
 //! | `numbering` | `num/a/<id>`, `num/n/<id>`, `num/_order` | a list definition; a list; both orders |
 //! | `parts` | `part/<id>` | a story (header, footer, note, text box) |
 //! | `comments` | `cmt/<id>` | a comment |
-//! | `media` | `media/<key>` | the bytes, base64 |
-//! | `passthrough` | `pass/<name>` | the bytes, base64 |
+//! | `media` | `media/<key>` | the bytes, base64; over [`INLINE_MAX`] a [`BlobRef`] |
+//! | `passthrough` | `pass/<name>` | the bytes, base64; over [`INLINE_MAX`] a [`BlobRef`] |
 //!
 //! A removed entry is written as `null`, a tombstone, never left out: the rule for every key is
 //! that **the file is the truth for a key until the key exists in `extras`; after that the value
@@ -27,7 +27,23 @@
 //!
 //! Small keys keep each step small: a step that changes one style sends that style. An entry is
 //! named by its id; when a file has two entries with one id, the second is `<id>#1`, the third
-//! `<id>#2` (a `#` or `%` in an id is escaped as `%23`, `%25`).
+//! `<id>#2` (a `#` or `%` in an id is escaped as `%23`, `%25`, and a leading `_` as `%5F`, so no
+//! id can name an order key such as `style/_defaults`).
+//!
+//! # Order
+//!
+//! Every replica applies a set of values in one **canonical order** ([`canonical`]): entries and
+//! whole values first, ascending by key and occurrence (`X`, `X#1`, `X#2`, … `X#10`, as numbers),
+//! then removals of list entries, descending by occurrence, then the order keys. [`diff`]
+//! returns its writes in that order and checks itself in it; [`overlay`] (a late joiner, a
+//! resync, the saver) and [`crate::step::apply_extras`] (a remote step) sort into it, so the
+//! order values arrive in never matters.
+//!
+//! # Bytes
+//!
+//! A picture or kept part over [`INLINE_MAX`] goes to the live blob store ([`BlobStore`]) and
+//! only its [`BlobRef`] is written. A picture a changed body paragraph shows travels with that
+//! paragraph (its `"md"` attribute, W12), so it is not written again here (`Opts::carried`).
 //!
 //! # Total
 //!
@@ -43,11 +59,11 @@
 //! fingerprint it was kept under (`wordcraft_doc::kept`), so a value applied here can never be
 //! written back as the stale markup of the file (test `kept_markup_never_outlives_a_remote_value`).
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use wordcraft_doc::numbering::{AbstractNum, Num};
 use wordcraft_doc::{Document, Style, StyleSheet};
@@ -57,7 +73,9 @@ use wordcraft_engine::cmd::insert::{base64_decode, base64_encode};
 /// renamed, a type changed): WordCraft names `wordcraft/2_x<EXTRAS_FORMAT>` as its replica schema
 /// ([`schema`]), so the relay never lets two builds that read the values differently into one
 /// room. The golden test `extras_shape_is_pinned` fails when the shape moves without a bump.
-pub const EXTRAS_FORMAT: u32 = 1;
+///
+/// 2: a leading `_` in an id is escaped (`%5F`); bytes over [`INLINE_MAX`] are a [`BlobRef`].
+pub const EXTRAS_FORMAT: u32 = 2;
 
 /// The replica schema WordCraft names in its handshake once steps are on: `wordcraft/2_x<N>`,
 /// `N` being [`EXTRAS_FORMAT`].
@@ -87,6 +105,96 @@ pub const PART: &str = "part/";
 pub const COMMENT: &str = "cmt/";
 pub const MEDIA: &str = "media/";
 pub const PASSTHROUGH: &str = "pass/";
+
+/// The largest picture or kept part written inline (base64); a larger one goes to the live blob
+/// store and only its [`BlobRef`] is written (design 2.8).
+pub const INLINE_MAX: usize = 256 * 1024;
+
+/// Bytes kept in the live blob store, as an `extras` value names them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobRef {
+    /// The bytes' sha256, lowercase hex.
+    pub sha256: String,
+    pub len: u64,
+    pub mime: String,
+}
+
+impl BlobRef {
+    /// The reference of `bytes`.
+    pub fn of(bytes: &[u8], mime: &str) -> BlobRef {
+        use sha2::{Digest, Sha256};
+        let hex: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+        BlobRef { sha256: hex, len: bytes.len() as u64, mime: mime.to_owned() }
+    }
+}
+
+/// The live blob store (a shared collab-craft lane): bytes put once, by content, before the step
+/// sends their [`BlobRef`]; every replica reads them back by it. [`NoBlobs`] has none (bytes stay
+/// inline), [`MemBlobs`] is the in-memory stand-in for tests.
+pub trait BlobStore {
+    /// Keep `bytes`; their reference.
+    fn put(&self, bytes: &Arc<Vec<u8>>, mime: &str) -> Result<BlobRef, String>;
+    /// The bytes `blob` names, when the store has them.
+    fn get(&self, blob: &BlobRef) -> Option<Arc<Vec<u8>>>;
+}
+
+/// No blob store: every value is written inline.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoBlobs;
+
+impl BlobStore for NoBlobs {
+    fn put(&self, _: &Arc<Vec<u8>>, _: &str) -> Result<BlobRef, String> {
+        Err("no blob store".to_owned())
+    }
+    fn get(&self, _: &BlobRef) -> Option<Arc<Vec<u8>>> {
+        None
+    }
+}
+
+/// An in-memory blob store, shared by the clones of one value: the room's store in tests.
+#[derive(Clone, Debug, Default)]
+pub struct MemBlobs(Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>);
+
+impl MemBlobs {
+    /// How many distinct blobs it holds.
+    pub fn len(&self) -> usize {
+        self.0.lock().map_or(0, |m| m.len())
+    }
+    /// Whether it holds none.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl BlobStore for MemBlobs {
+    fn put(&self, bytes: &Arc<Vec<u8>>, mime: &str) -> Result<BlobRef, String> {
+        let r = BlobRef::of(bytes, mime);
+        self.0.lock().map_err(|_| "blob store poisoned".to_owned())?.insert(r.sha256.clone(), bytes.clone());
+        Ok(r)
+    }
+    fn get(&self, blob: &BlobRef) -> Option<Arc<Vec<u8>>> {
+        self.0.lock().ok()?.get(&blob.sha256).filter(|b| b.len() as u64 == blob.len).cloned()
+    }
+}
+
+/// How [`diff_with`] and [`value_of`] write values.
+#[derive(Clone, Copy)]
+pub struct Opts<'a> {
+    /// Where bytes over `inline_max` go.
+    pub blobs: &'a dyn BlobStore,
+    /// The largest bytes written inline.
+    pub inline_max: usize,
+    /// Media keys the step's body ops carry already (a changed paragraph's `"md"`): no value is
+    /// written for them.
+    pub carried: Option<&'a HashSet<String>>,
+}
+
+impl Opts<'static> {
+    /// Inline bytes, no blob store, nothing carried.
+    pub fn plain() -> Opts<'static> {
+        Opts { blobs: &NoBlobs, inline_max: INLINE_MAX, carried: None }
+    }
+}
 
 /// Why a change outside the body could not be turned into `extras` values, or a value could not
 /// be read back. Nothing was written when it is returned.
@@ -119,9 +227,14 @@ fn whole<T: DeserializeOwned + Default>(key: &str, v: &Value) -> Result<T, Extra
     if v.is_null() { Ok(T::default()) } else { from_json(key, v) }
 }
 
-/// An id as it goes in a key: `%` and `#` escaped, so the occurrence suffix stays unambiguous.
+/// An id as it goes in a key: `%` and `#` escaped, so the occurrence suffix stays unambiguous,
+/// and a leading `_`, so no id names an order key (`style/_defaults`).
 fn escape(id: &str) -> String {
-    id.replace('%', "%25").replace('#', "%23")
+    let out = id.replace('%', "%25").replace('#', "%23");
+    match out.strip_prefix('_') {
+        Some(rest) => format!("%5F{rest}"),
+        None => out,
+    }
 }
 
 /// The name of each entry of a list, in order: its escaped id, then `#n` for the nth repeat.
@@ -164,7 +277,10 @@ fn list_diff<T: Serialize + PartialEq>(
     Ok(bi != ai)
 }
 
-/// Put entry `name` of a list: replace it, add it at the end, or (`null`) take it out.
+/// Put entry `name` of a list: replace it, add it at the end, or (`null`) take it out. In the
+/// canonical order ([`canonical`]) a new `X#n` always follows `X#(n-1)`, and removals run from
+/// the last occurrence down, so no removal renames an entry a later value names. A damaged set
+/// (a gap) is still applied the same way on every replica.
 fn list_put<T: DeserializeOwned>(key: &str, items: &mut Vec<T>, name: &str, v: &Value, id: impl Fn(&T) -> String) -> Result<(), ExtrasError> {
     let at = idents(items, &id).iter().position(|n| n == name);
     match (at, v.is_null()) {
@@ -230,12 +346,45 @@ fn put_sheet_defaults(key: &str, sheet: &mut StyleSheet, v: &Value) -> Result<()
     Ok(())
 }
 
-fn bytes_value(b: &[u8]) -> Value {
+/// The media type of a part named `name`, by its extension.
+fn mime_of(name: &str) -> &'static str {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "tif" | "tiff" => "image/tiff",
+        "emf" => "image/emf",
+        "wmf" => "image/wmf",
+        "xml" | "rels" => "application/xml",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Bytes as a value: base64 up to `opts.inline_max`, else the [`BlobRef`] of a copy in the blob
+/// store (inline when there is none).
+fn bytes_value(name: &str, b: &Arc<Vec<u8>>, opts: Opts<'_>) -> Value {
+    if b.len() > opts.inline_max {
+        match opts.blobs.put(b, mime_of(name)) {
+            Ok(r) => return serde_json::to_value(r).unwrap_or(Value::Null),
+            Err(e) => log::debug!("live: {name} stays inline: {e}"),
+        }
+    }
     Value::String(base64_encode(b))
 }
 
-fn bytes_of(key: &str, v: &Value) -> Result<Arc<Vec<u8>>, ExtrasError> {
-    v.as_str().and_then(base64_decode).map(Arc::new).ok_or_else(|| ExtrasError::Read { key: key.to_owned(), why: "not base64".to_owned() })
+fn bytes_of(key: &str, v: &Value, blobs: &dyn BlobStore) -> Result<Arc<Vec<u8>>, ExtrasError> {
+    let bad = |why: &str| ExtrasError::Read { key: key.to_owned(), why: why.to_owned() };
+    match v {
+        Value::String(s) => base64_decode(s).map(Arc::new).ok_or_else(|| bad("not base64")),
+        Value::Object(_) => {
+            let r: BlobRef = from_json(key, v)?;
+            blobs.get(&r).ok_or_else(|| bad("the blob store does not have it"))
+        }
+        _ => Err(bad("not bytes")),
+    }
 }
 
 /// Writes for a map field: each changed entry, `null` for each removed one.
@@ -260,6 +409,28 @@ fn map_diff<K: Ord + ToString, V>(
     Ok(())
 }
 
+/// Writes for a map of bytes: each changed entry not `carried`, `null` for each removed one.
+fn bytes_diff(
+    prefix: &str,
+    before: &BTreeMap<String, Arc<Vec<u8>>>,
+    after: &BTreeMap<String, Arc<Vec<u8>>>,
+    carried: impl Fn(&str) -> bool,
+    opts: Opts<'_>,
+    out: &mut Vec<Write>,
+) {
+    for (k, b) in after {
+        let same = before.get(k).is_some_and(|was| Arc::ptr_eq(was, b) || was == b);
+        if !same && !carried(k) {
+            out.push((format!("{prefix}{k}"), bytes_value(k, b, opts)));
+        }
+    }
+    for k in before.keys() {
+        if !after.contains_key(k) {
+            out.push((format!("{prefix}{k}"), Value::Null));
+        }
+    }
+}
+
 /// A whole field's write when it changed.
 fn whole_diff<T: Serialize + PartialEq>(key: &str, before: &T, after: &T, out: &mut Vec<Write>) -> Result<(), ExtrasError> {
     if before != after {
@@ -274,13 +445,27 @@ fn whole_diff<T: Serialize + PartialEq>(key: &str, before: &T, after: &T, out: &
 /// Checked: the writes applied to `before` give `after`'s fields exactly, or this is an error
 /// and nothing must be sent (see the [module documentation](self)).
 pub fn diff(before: &Document, after: &Document) -> Result<Vec<Write>, ExtrasError> {
-    let writes = raw_diff(before, after)?;
+    diff_with(before, after, Opts::plain())
+}
+
+/// [`diff`] with bytes over `opts.inline_max` in the blob store, and without the pictures the
+/// body's ops carry. The writes come in the canonical order ([`canonical`]).
+pub fn diff_with(before: &Document, after: &Document, opts: Opts<'_>) -> Result<Vec<Write>, ExtrasError> {
+    let mut writes = raw_diff(before, after, opts)?;
     if writes.is_empty() {
         return Ok(writes);
     }
-    let mut probe = before.clone();
+    canonical(&mut writes);
+    // The check runs on a copy of everything but the body, which `extras` never touches.
+    let mut probe = outside_body(before);
     for (key, value) in &writes {
-        apply(&mut probe, key, value)?;
+        apply_with(&mut probe, key, value, opts.blobs)?;
+    }
+    // What the body carries reaches every replica with the body (`take_media`).
+    for key in opts.carried.into_iter().flatten() {
+        if let Some(b) = after.media.get(key) {
+            probe.media.entry(key.clone()).or_insert_with(|| b.clone());
+        }
     }
     if let Some(field) = probe.changed_outside_body(after) {
         return Err(ExtrasError::NotExact(field));
@@ -296,7 +481,49 @@ pub fn changed(before: &Document, after: &Document) -> bool {
     before.changed_outside_body(after).is_some() || before.fit_state != after.fit_state
 }
 
-fn raw_diff(before: &Document, after: &Document) -> Result<Vec<Write>, ExtrasError> {
+/// A copy of `doc` without its body: what [`apply`] reads and writes.
+fn outside_body(doc: &Document) -> Document {
+    let mut out = Document::default();
+    out.body.clear();
+    copy_outside_body(doc, &mut out);
+    out
+}
+
+/// Every part of `from` that `extras` carries, into `to`; the body and the media naming are kept.
+fn copy_outside_body(from: &Document, to: &mut Document) {
+    to.last_section = from.last_section.clone();
+    to.parts = from.parts.clone();
+    to.styles = from.styles.clone();
+    to.numbering = from.numbering.clone();
+    to.comments = from.comments.clone();
+    to.revisions = from.revisions.clone();
+    to.settings = from.settings.clone();
+    to.core = from.core.clone();
+    to.sources = from.sources.clone();
+    to.custom_props = from.custom_props.clone();
+    to.footnote_separators = from.footnote_separators.clone();
+    to.endnote_separators = from.endnote_separators.clone();
+    to.media = from.media.clone();
+    to.passthrough = from.passthrough.clone();
+    to.glossary = from.glossary.clone();
+    to.kept = from.kept.clone();
+    to.fit_state = from.fit_state.clone();
+}
+
+/// `doc`'s parts outside the body put back to `base`'s (the file as opened), then every value
+/// of `values` over them ([`overlay_with`]): what a replica holds outside the body. The body is
+/// kept. For a resync, a reset and the saver. Returns the keys skipped.
+pub fn rebuild_outside_body<'a>(
+    doc: &mut Document,
+    base: &Document,
+    values: impl IntoIterator<Item = (&'a str, &'a Value)>,
+    blobs: &dyn BlobStore,
+) -> Vec<String> {
+    copy_outside_body(base, doc);
+    overlay_with(doc, values, blobs)
+}
+
+fn raw_diff(before: &Document, after: &Document, opts: Opts<'_>) -> Result<Vec<Write>, ExtrasError> {
     let mut out = Vec::new();
     whole_diff(SECTION, &before.last_section, &after.last_section, &mut out)?;
     whole_diff(SETTINGS, &before.settings, &after.settings, &mut out)?;
@@ -328,9 +555,9 @@ fn raw_diff(before: &Document, after: &Document) -> Result<Vec<Write>, ExtrasErr
     }
     map_diff(PART, &before.parts, &after.parts, |x, y| x == y, |p| to_json(p, PART), &mut out)?;
     map_diff(COMMENT, &before.comments, &after.comments, |x, y| x == y, |c| to_json(c, COMMENT), &mut out)?;
-    let same_bytes = |x: &Arc<Vec<u8>>, y: &Arc<Vec<u8>>| Arc::ptr_eq(x, y) || x == y;
-    map_diff(MEDIA, &before.media, &after.media, same_bytes, |b| Ok(bytes_value(b)), &mut out)?;
-    map_diff(PASSTHROUGH, &before.passthrough, &after.passthrough, same_bytes, |b| Ok(bytes_value(b)), &mut out)?;
+    let carried = |name: &str| opts.carried.is_some_and(|c| c.contains(name));
+    bytes_diff(MEDIA, &before.media, &after.media, carried, opts, &mut out);
+    bytes_diff(PASSTHROUGH, &before.passthrough, &after.passthrough, |_| false, opts, &mut out);
     Ok(out)
 }
 
@@ -338,6 +565,11 @@ fn raw_diff(before: &Document, after: &Document) -> Result<Vec<Write>, ExtrasErr
 /// is removed, or a whole field goes back to its default). The body and the kept file markup
 /// are not touched.
 pub fn apply(doc: &mut Document, key: &str, value: &Value) -> Result<(), ExtrasError> {
+    apply_with(doc, key, value, &NoBlobs)
+}
+
+/// [`apply`], reading a [`BlobRef`] from `blobs`.
+pub fn apply_with(doc: &mut Document, key: &str, value: &Value, blobs: &dyn BlobStore) -> Result<(), ExtrasError> {
     match key {
         SECTION => doc.last_section = whole(key, value)?,
         SETTINGS => doc.settings = whole(key, value)?,
@@ -382,13 +614,13 @@ pub fn apply(doc: &mut Document, key: &str, value: &Value) -> Result<(), ExtrasE
                 if value.is_null() {
                     doc.media.remove(name);
                 } else {
-                    doc.media.insert(name.to_owned(), bytes_of(key, value)?);
+                    doc.media.insert(name.to_owned(), bytes_of(key, value, blobs)?);
                 }
             } else if let Some(name) = key.strip_prefix(PASSTHROUGH) {
                 if value.is_null() {
                     doc.passthrough.remove(name);
                 } else {
-                    doc.passthrough.insert(name.to_owned(), bytes_of(key, value)?);
+                    doc.passthrough.insert(name.to_owned(), bytes_of(key, value, blobs)?);
                 }
             } else {
                 return Err(ExtrasError::UnknownKey(key.to_owned()));
@@ -403,16 +635,48 @@ fn orders(key: &str) -> bool {
     key == STYLE_DEFAULTS || key == NUM_ORDER
 }
 
+/// Whether `key` names an entry of a list (styles, list definitions, lists), whose occurrence
+/// suffix depends on the entries before it.
+fn list_entry(key: &str) -> bool {
+    !orders(key) && [STYLE, ABSTRACT_NUM, NUM].iter().any(|p| key.starts_with(p))
+}
+
+/// Where a value goes in the canonical order: entries and whole values first (by base key, then
+/// occurrence as a number), then removals of list entries (by base key, last occurrence first),
+/// then the order keys.
+fn canonical_rank<'a>(key: &'a str, value: &Value) -> (u8, &'a str, i64) {
+    if orders(key) {
+        return (3, key, 0);
+    }
+    let (base, n) = match key.rsplit_once('#') {
+        Some((base, n)) if list_entry(key) => (base, n.parse::<i64>().unwrap_or(i64::MAX)),
+        _ => (key, 0),
+    };
+    if value.is_null() && list_entry(key) { (2, base, -n) } else { (1, base, n) }
+}
+
+/// Sort values into the canonical order every replica applies them in (see the
+/// [module documentation](self)).
+pub fn canonical<K: AsRef<str>, V: std::borrow::Borrow<Value>>(values: &mut [(K, V)]) {
+    values.sort_by(|(a, x), (b, y)| canonical_rank(a.as_ref(), x.borrow()).cmp(&canonical_rank(b.as_ref(), y.borrow())));
+}
+
 /// Put every `extras` value of a replica into `doc` (the file as opened, or a copy of it): the
 /// rebuild of a late joiner, a resync, the saver's document. Entries go in before the orders
 /// that name them. A value that does not read back is skipped and logged, the same on every
 /// replica, so they still agree; the keys skipped are returned.
 pub fn overlay<'a>(doc: &mut Document, extras: impl IntoIterator<Item = (&'a str, &'a Value)>) -> Vec<String> {
+    overlay_with(doc, extras, &NoBlobs)
+}
+
+/// [`overlay`], reading a [`BlobRef`] from `blobs`. Values go in the canonical order
+/// ([`canonical`]), whatever order they come in.
+pub fn overlay_with<'a>(doc: &mut Document, extras: impl IntoIterator<Item = (&'a str, &'a Value)>, blobs: &dyn BlobStore) -> Vec<String> {
     let mut all: Vec<(&str, &Value)> = extras.into_iter().collect();
-    all.sort_by_key(|(k, _)| orders(k));
+    canonical(&mut all);
     let mut skipped = Vec::new();
     for (key, value) in all {
-        if let Err(e) = apply(doc, key, value) {
+        if let Err(e) = apply_with(doc, key, value, blobs) {
             log::warn!("live: {e}");
             skipped.push(key.to_owned());
         }
@@ -438,6 +702,11 @@ pub fn parse_all<'a>(raw: impl IntoIterator<Item = (&'a str, &'a str)>) -> BTree
 /// whole document outside the body as `extras`. [`overlay`] of these onto any document gives
 /// `doc`'s parts outside the body.
 pub fn all(doc: &Document) -> Result<Vec<Write>, ExtrasError> {
+    all_with(doc, Opts::plain())
+}
+
+/// [`all`] with bytes over `opts.inline_max` in the blob store.
+pub fn all_with(doc: &Document, opts: Opts<'_>) -> Result<Vec<Write>, ExtrasError> {
     let mut out = vec![
         (SECTION.to_owned(), to_json(&doc.last_section, SECTION)?),
         (SETTINGS.to_owned(), to_json(&doc.settings, SETTINGS)?),
@@ -468,12 +737,58 @@ pub fn all(doc: &Document) -> Result<Vec<Write>, ExtrasError> {
         out.push((format!("{COMMENT}{id}"), to_json(c, COMMENT)?));
     }
     for (k, b) in &doc.media {
-        out.push((format!("{MEDIA}{k}"), bytes_value(b)));
+        out.push((format!("{MEDIA}{k}"), bytes_value(k, b, opts)));
     }
     for (k, b) in &doc.passthrough {
-        out.push((format!("{PASSTHROUGH}{k}"), bytes_value(b)));
+        out.push((format!("{PASSTHROUGH}{k}"), bytes_value(k, b, opts)));
     }
     Ok(out)
+}
+
+/// The value `doc` has for one key (what [`all`] would give it), `null` for an entry it does not
+/// have: an Undo's way back to the file for a key no step had written before, without writing
+/// out the whole file.
+pub fn value_of(doc: &Document, key: &str, opts: Opts<'_>) -> Result<Value, ExtrasError> {
+    fn entry<T: Serialize>(items: &[T], id: impl Fn(&T) -> String, name: &str, what: &str) -> Result<Value, ExtrasError> {
+        match idents(items, id).iter().position(|n| n == name) {
+            Some(i) => to_json(&items[i], what),
+            None => Ok(Value::Null),
+        }
+    }
+    let numbered = |id: &str| -> Result<u32, ExtrasError> { id.parse().map_err(|_| ExtrasError::UnknownKey(key.to_owned())) };
+    Ok(match key {
+        SECTION => to_json(&doc.last_section, key)?,
+        SETTINGS => to_json(&doc.settings, key)?,
+        CORE => to_json(&doc.core, key)?,
+        PROPS => to_json(&doc.custom_props, key)?,
+        SOURCES => to_json(&doc.sources, key)?,
+        FOOTNOTE_SEPARATORS => to_json(&doc.footnote_separators, key)?,
+        ENDNOTE_SEPARATORS => to_json(&doc.endnote_separators, key)?,
+        REVISIONS => to_json(&doc.revisions, key)?,
+        GLOSSARY => to_json(&doc.glossary, key)?,
+        FIT => to_json(&doc.fit_state, key)?,
+        STYLE_DEFAULTS => sheet_defaults(&doc.styles)?,
+        NUM_ORDER => json!({"abstracts": idents(&doc.numbering.abstracts, abstract_id), "nums": idents(&doc.numbering.nums, num_id)}),
+        _ => {
+            if let Some(name) = key.strip_prefix(STYLE) {
+                entry(&doc.styles.styles, style_id, name, STYLE)?
+            } else if let Some(name) = key.strip_prefix(ABSTRACT_NUM) {
+                entry(&doc.numbering.abstracts, abstract_id, name, ABSTRACT_NUM)?
+            } else if let Some(name) = key.strip_prefix(NUM) {
+                entry(&doc.numbering.nums, num_id, name, NUM)?
+            } else if let Some(id) = key.strip_prefix(PART) {
+                doc.parts.get(&numbered(id)?).map(|p| to_json(p, PART)).transpose()?.unwrap_or(Value::Null)
+            } else if let Some(id) = key.strip_prefix(COMMENT) {
+                doc.comments.get(&numbered(id)?).map(|c| to_json(c, COMMENT)).transpose()?.unwrap_or(Value::Null)
+            } else if let Some(name) = key.strip_prefix(MEDIA) {
+                doc.media.get(name).map_or(Value::Null, |b| bytes_value(name, b, opts))
+            } else if let Some(name) = key.strip_prefix(PASSTHROUGH) {
+                doc.passthrough.get(name).map_or(Value::Null, |b| bytes_value(name, b, opts))
+            } else {
+                return Err(ExtrasError::UnknownKey(key.to_owned()));
+            }
+        }
+    })
 }
 
 /// The JSON shape of `doc`'s `extras` values ([`all`]): every path to a value with the value's

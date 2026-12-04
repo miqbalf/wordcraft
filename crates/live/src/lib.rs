@@ -93,6 +93,7 @@ mod check;
 pub mod desktop;
 mod diff;
 pub mod extras;
+pub mod failure;
 pub mod gate;
 mod local;
 pub mod map;

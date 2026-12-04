@@ -88,28 +88,108 @@ pub fn class_of(registry: &Registry, id: &str) -> Class {
     }
 }
 
-/// The step's `kind`, for the notice the other editors see ("{name} is changing {what}…"): at
-/// most 16 ASCII letters, from the command's family.
-pub fn kind_of(id: &str) -> &'static str {
-    let has = |words: &[&str]| words.iter().any(|w| id.contains(w));
+/// The step `kind` of each command (design 4.1): an exact id, or a whole family as `family.*`.
+/// [`kind_of`] takes the first row that matches; the exact ids come first. Every family of the
+/// registry has a row (test `every_command_has_a_step_kind`).
+pub const KINDS: &[(&str, &str)] = &[
+    // Insert, by what it inserts.
+    ("insert.table", "table"),
+    ("insert.picture", "picture"),
+    ("insert.shape", "picture"),
+    ("insert.chart", "picture"),
+    ("insert.textBox", "picture"),
+    ("insert.equation", "picture"),
+    ("insert.canvas", "picture"),
+    ("insert.smartArt", "picture"),
+    ("insert.wordArt", "picture"),
+    ("insert.icon", "picture"),
+    ("insert.object", "picture"),
+    ("insert.signatureLine", "picture"),
+    ("insert.horizontalLine", "picture"),
+    ("insert.header", "headers"),
+    ("insert.footer", "headers"),
+    ("insert.createHeader", "headers"),
+    ("insert.createFooter", "headers"),
+    ("insert.removeHeader", "headers"),
+    ("insert.removeFooter", "headers"),
+    ("insert.removeEmptyHeaders", "headers"),
+    ("insert.pageNumber", "layout"),
+    ("insert.pageBreak", "layout"),
+    ("insert.blankPage", "layout"),
+    ("insert.coverPage", "layout"),
+    ("insert.crossReference", "refs"),
+    ("insert.field", "refs"),
+    ("insert.dateField", "refs"),
+    ("insert.timeField", "refs"),
+    ("insert.pageField", "refs"),
+    ("insert.docProperty", "refs"),
+    ("insert.link", "refs"),
+    ("insert.removeLink", "refs"),
+    ("insert.bookmark", "refs"),
+    ("insert.deleteBookmark", "refs"),
+    // Paragraph commands that are list or style changes.
+    ("para.bullets", "lists"),
+    ("para.numbering", "lists"),
+    ("para.defineBullet", "lists"),
+    ("para.defineNumber", "lists"),
+    ("para.multilevel", "lists"),
+    ("para.listLevel", "lists"),
+    ("para.restartNumbering", "lists"),
+    ("para.setNumberingValue", "lists"),
+    ("para.heading1", "styles"),
+    ("para.heading2", "styles"),
+    ("para.heading3", "styles"),
+    ("format.charStyle", "styles"),
+    ("review.restrict", "document"),
+    // Whole families.
+    ("layout.*", "layout"),
+    ("hf.*", "headers"),
+    ("styles.*", "styles"),
+    ("design.*", "styles"),
+    ("list.*", "lists"),
+    ("table.*", "table"),
+    ("picture.*", "picture"),
+    ("arrange.*", "picture"),
+    ("shape.*", "picture"),
+    ("draw.*", "picture"),
+    ("canvas.*", "picture"),
+    ("chart.*", "picture"),
+    ("smartArt.*", "picture"),
+    ("wordArt.*", "picture"),
+    ("object.*", "picture"),
+    ("equation.*", "picture"),
+    ("references.*", "refs"),
+    ("fields.*", "refs"),
+    ("mailings.*", "refs"),
+    ("review.*", "review"),
+    ("insert.*", "document"),
+    ("para.*", "document"),
+    ("format.*", "document"),
+    ("text.*", "document"),
+    ("edit.*", "document"),
+    ("outline.*", "document"),
+    ("file.*", "document"),
+    ("document.*", "document"),
+    ("view.*", "document"),
+    ("caret.*", "document"),
+    ("select.*", "document"),
+    ("developer.*", "document"),
+    ("tools.*", "document"),
+    ("readAloud.*", "document"),
+    ("font.*", "document"),
+    ("test.*", "document"),
+    ("proof.*", "document"),
+    ("link.*", "refs"),
+];
+
+/// The [`KINDS`] row for command `id`, if one matches.
+pub fn kind_rule(id: &str) -> Option<(&'static str, &'static str)> {
     let family = id.split('.').next().unwrap_or("");
-    if has(&["header", "footer", "pageNumber"]) || family == "hf" {
-        "headers"
-    } else if family == "layout" || has(&["section", "margin", "orientation", "pageSetup", "Break", "columns"]) {
-        "layout"
-    } else if family == "styles" || has(&["Style", "style"]) || family == "design" {
-        "styles"
-    } else if family == "list" || has(&["bullet", "numbering", "Bullet", "Numbering"]) {
-        "lists"
-    } else if family == "table" {
-        "table"
-    } else if matches!(family, "picture" | "arrange" | "object" | "shape" | "draw" | "canvas" | "chart" | "smartArt" | "wordart") {
-        "picture"
-    } else if matches!(family, "references" | "fields" | "citations" | "index") || has(&["field", "link", "bookmark", "note", "toc"]) {
-        "refs"
-    } else if family == "review" || has(&["comment", "track"]) {
-        "review"
-    } else {
-        "document"
-    }
+    KINDS.iter().copied().find(|(pat, _)| *pat == id || pat.strip_suffix(".*") == Some(family))
+}
+
+/// The step's `kind`, for the notice the other editors see ("{name} is changing {what}…"), from
+/// [`KINDS`]; `document` for a command no row names.
+pub fn kind_of(id: &str) -> &'static str {
+    kind_rule(id).map_or("document", |(_, kind)| kind)
 }
