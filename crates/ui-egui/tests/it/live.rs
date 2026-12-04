@@ -33,10 +33,19 @@ impl Bob {
         Bob::join_as(relay, "bob", "Bob")
     }
 
+    /// Bob in a room whose file is `bytes`.
+    pub(crate) fn join_file(relay: &MemRelay, bytes: &[u8]) -> Bob {
+        Bob::join_file_as(relay, "bob", "Bob", bytes)
+    }
+
     /// Another editor, or with `craft_office` the document service that saves the file.
     fn join_as(relay: &MemRelay, uid: &str, display: &str) -> Bob {
+        Bob::join_file_as(relay, uid, display, &file())
+    }
+
+    fn join_file_as(relay: &MemRelay, uid: &str, display: &str, bytes: &[u8]) -> Bob {
         let mut s = Session::new(Document::new());
-        let le = LiveEditing::start(relay.connect(uid, display, true), ROOM, &file(), "plan.docx", &mut s).unwrap();
+        let le = LiveEditing::start(relay.connect(uid, display, true), ROOM, bytes, "plan.docx", &mut s).unwrap();
         Bob { s, le }
     }
 
@@ -63,10 +72,22 @@ pub(crate) fn alice_set_up(
     services: Services,
     set_up: impl FnOnce(&mut WordApp),
 ) -> (Harness<'static, WordApp>, MemHub) {
+    alice_set_up_file(relay, access, may_edit, services, &file(), set_up)
+}
+
+/// [`alice_set_up`] in a room whose file is `bytes`.
+pub(crate) fn alice_set_up_file(
+    relay: &MemRelay,
+    access: Access,
+    may_edit: bool,
+    services: Services,
+    bytes: &[u8],
+    set_up: impl FnOnce(&mut WordApp),
+) -> (Harness<'static, WordApp>, MemHub) {
     let mut app = WordApp::new(Session::new(Document::new()), services);
     app.ui.language = "en".into();
     let hub = relay.connect("alice", "Alice", may_edit);
-    app.start_live(Box::new(hub.clone()), ROOM, &file(), "plan.docx", access).unwrap();
+    app.start_live(Box::new(hub.clone()), ROOM, bytes, "plan.docx", access).unwrap();
     set_up(&mut app);
     let h = Harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
         |ui, app: &mut WordApp| {

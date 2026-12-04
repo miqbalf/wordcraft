@@ -15,20 +15,26 @@ use wordcraft_engine::Selection;
 use wordcraft_live::testing::MemRelay;
 use wordcraft_ui_egui::live::Access;
 use wordcraft_ui_egui::live::steps::{
-    FAILED, HolderPhase, MAKING, Pause, QUEUE_CAP, QUEUE_FULL, RESUMED, Release, Resume, StepFailure, StubSteps, UPDATED,
+    FAILED, HolderPhase, LEFT_OUT, MAKING, NO_SERVICE, Pause, QUEUE_CAP, QUEUE_FULL, RESUMED, Release, Resume, StepFailure, StepsOff, StubSteps,
+    UPDATED, is_queued,
 };
 use wordcraft_ui_egui::{Services, WordApp};
 
-use crate::live::{Bob, alice_set_up, alice_text, has_label, recorded_reports, settle, type_text};
+use crate::live::{Bob, alice_set_up_file, alice_text, file, has_label, recorded_reports, settle, type_text};
 
 /// Alice's window with the stub machine and a clock the test moves, joined with Bob.
 fn alice_paused_by(services: Services) -> (Harness<'static, WordApp>, StubSteps, Rc<Cell<f64>>, MemRelay, Bob) {
+    alice_paused_in(services, &file())
+}
+
+/// [`alice_paused_by`] in a room whose file is `bytes`.
+fn alice_paused_in(services: Services, bytes: &[u8]) -> (Harness<'static, WordApp>, StubSteps, Rc<Cell<f64>>, MemRelay, Bob) {
     let relay = MemRelay::new();
-    let bob = Bob::join(&relay);
+    let bob = Bob::join_file(&relay, bytes);
     let steps = StubSteps::new();
     let now = Rc::new(Cell::new(0.0));
     let (machine, clock) = (steps.clone(), Rc::clone(&now));
-    let (h, _hub) = alice_set_up(&relay, Access::Edit, true, services, move |app| {
+    let (h, _hub) = alice_set_up_file(&relay, Access::Edit, true, services, bytes, move |app| {
         app.live_set_clock(Box::new(move || clock.get()));
         app.live_set_steps(Box::new(machine));
     });
@@ -58,7 +64,9 @@ fn typing_during_a_pause_is_kept_and_replayed_in_order() {
     h.step();
     assert!(h.state().live_paused(), "Bob's step pauses Alice");
     let before = (alice_text(&mut h), bob.text());
-    type_text(&mut h, "ab");
+    type_text(&mut h, "a");
+    let r = h.state_mut().run("text.insert", json!({"text": "b"})).unwrap();
+    assert!(is_queued(&r), "a kept command says it was queued, not what it did: {r}");
     h.state_mut().run("caret.left", json!({})).unwrap();
     type_text(&mut h, "X");
     settle(&relay, &mut h, &mut bob);
@@ -84,10 +92,10 @@ fn moving_and_viewing_work_at_once_while_paused() {
     assert_eq!(h.state().session.sel.focus, Pos::body(0, 6), "the caret moves at once: nothing waits");
     let zoom = h.state().session.view.zoom;
     let r = h.state_mut().run("view.zoomIn", json!({})).unwrap();
-    assert_ne!(r, json!({"queued": true}));
+    assert!(!is_queued(&r));
     h.step();
     assert!(h.state().session.view.zoom > zoom, "zoom works during the pause");
-    assert_ne!(h.state_mut().run("edit.copy", json!({})), Ok(json!({"queued": true})), "so does copy");
+    assert!(!h.state_mut().run("edit.copy", json!({})).is_ok_and(|v| is_queued(&v)), "so does copy");
     assert_eq!(h.state().live_queued(), 0, "none of them waits");
 }
 
@@ -109,6 +117,13 @@ fn a_full_queue_drops_the_last_keys_and_says_so_once() {
     assert_eq!(refused, 20, "the keys past the cap are refused");
     h.step();
     assert!(h.query_by_role_and_label(Role::Status, QUEUE_FULL).is_some(), "and the person is told");
+    // A drag with the queue full is not kept, and the selection goes back to where the kept
+    // input left it.
+    let kept = h.state().session.sel.clone();
+    caret(&mut h, 0, 2);
+    h.step();
+    assert_eq!(h.state().session.sel, kept, "the selection is put back");
+    assert_eq!(h.state().live_queued(), QUEUE_CAP);
     steps.land(100.0);
     settle(&relay, &mut h, &mut bob);
     let second = alice_text(&mut h).lines().nth(1).unwrap_or_default().to_string();
@@ -283,4 +298,90 @@ fn a_selection_made_without_a_command_waits_its_turn() {
     steps.land(100.0);
     settle(&relay, &mut h, &mut bob);
     assert_eq!(alice_text(&mut h), "1Hello world\n2Second");
+}
+
+/// A click into a table cell while typing waits lands in that cell, even when Bob's step put a
+/// paragraph above the table.
+#[test]
+fn a_cell_click_kept_during_a_pause_follows_its_table() {
+    // The room's file has a table under its two paragraphs (a table is inserted by a step).
+    let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello world\nSecond"));
+    s.sel = Selection::caret(Pos::body(1, "Second".len()));
+    s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+    let bytes = wordcraft_engine::io::save_bytes("plan.docx", &s.doc).unwrap();
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_in(Services::default(), &bytes);
+    settle(&relay, &mut h, &mut bob);
+    let t = h.state().session.doc.body.iter().position(|b| matches!(**b, wordcraft_doc::Block::Table(_))).expect("a table");
+    let cell = |t: usize| Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![t as u32, 1, 1, 0]), 0);
+    caret(&mut h, 0, "Hello".len());
+    steps.pause(0.0, bobs_step(13, "layout", 10_000));
+    h.step();
+    type_text(&mut h, "a");
+    let r = h.state_mut().run("select.dragUnit", json!({"unit": "word", "start": cell(t), "end": cell(t), "pos": cell(t)})).unwrap();
+    assert!(is_queued(&r));
+    type_text(&mut h, "c");
+    bob.s.sel = Selection::caret(Pos::body(0, 0));
+    bob.le.run(&mut bob.s, "text.insert", &json!({"text": "Top"})).unwrap();
+    bob.le.run(&mut bob.s, "text.newParagraph", &json!({})).unwrap();
+    settle(&relay, &mut h, &mut bob);
+    steps.land(300.0);
+    settle(&relay, &mut h, &mut bob);
+    let in_cell = h.state().session.doc.para_at(&cell(t + 1)).map(|p| p.text.to_string());
+    assert_eq!(in_cell.as_deref(), Some("c"), "typed in the cell it was clicked in");
+    let text = alice_text(&mut h);
+    assert!(text.starts_with("Top\nHelloa world"), "{text}");
+    assert_eq!(bob.text(), text);
+}
+
+/// Typing kept for a paragraph Bob's step removed is left out with one notice, never typed at
+/// a stale place.
+#[test]
+fn typing_for_a_paragraph_that_is_gone_is_left_out_with_a_notice() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, "Hello world".len());
+    steps.pause(0.0, bobs_step(14, "layout", 10_000));
+    h.step();
+    type_text(&mut h, "a");
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(1, 3)})).unwrap();
+    type_text(&mut h, "zz");
+    // Bob's step removes "Second".
+    bob.s.sel = Selection { anchor: Pos::body(0, "Hello world".len()), focus: Pos::body(1, "Second".len()) };
+    bob.le.run(&mut bob.s, "text.delete", &json!({})).unwrap();
+    settle(&relay, &mut h, &mut bob);
+    steps.land(300.0);
+    settle(&relay, &mut h, &mut bob);
+    assert_eq!(alice_text(&mut h), "Hello worlda", "the typing for the gone paragraph is left out");
+    assert_eq!(bob.text(), alice_text(&mut h));
+    h.step();
+    assert!(h.query_by_role_and_label(Role::Status, LEFT_OUT).is_some(), "and the person is told once");
+}
+
+/// Opening another document while typing waits sends the typing to the room first.
+#[test]
+fn a_document_switch_replays_what_waited_first() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, 0);
+    steps.pause(0.0, bobs_step(15, "layout", 10_000));
+    h.step();
+    type_text(&mut h, "Q");
+    h.state_mut().run("file.new", json!({})).unwrap();
+    settle(&relay, &mut h, &mut bob);
+    assert!(bob.text().starts_with("QHello"), "the kept typing reached the room: {}", bob.text());
+    assert!(!h.state().live_paused());
+}
+
+/// A step the room cannot take says why, from the reason the room gave.
+#[test]
+fn an_unavailable_step_says_why() {
+    let (mut h, steps, now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    steps.set_steps_off(Some(StepsOff::NoService));
+    steps.ask(0.0, "styles", false);
+    steps.fail(50.0, StepFailure::Unavailable);
+    now.set(100.0);
+    h.step();
+    h.step();
+    assert!(has_label(&h, NO_SERVICE), "the holder reads why");
 }
