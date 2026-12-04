@@ -16,6 +16,7 @@ use wordcraft_live::{
 
 use super::{Rng, plain, random_off, texts};
 
+mod lists;
 mod paste;
 mod picture;
 mod tracking;
