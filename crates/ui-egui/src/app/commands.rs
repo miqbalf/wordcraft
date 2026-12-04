@@ -83,7 +83,8 @@ impl WordApp {
         }
         let applied = applied_font(id, &params);
         let r = self.execute_user(id, params);
-        // Kept for someone else's step: there is no result yet to act on; the replay runs it.
+        // Kept for someone else's step: there is no result yet to act on; the replay runs it
+        // with the same follow-up (`run_kept`).
         if r.as_ref().is_ok_and(crate::live::steps::is_queued) {
             return r;
         }
@@ -91,6 +92,20 @@ impl WordApp {
         if let (Some(e), true) = (refused, r.is_ok()) {
             self.status(e);
         }
+        self.after_run(id, applied, r)
+    }
+
+    /// A command kept during someone else's step, run on replay: the engine, then the same
+    /// follow-up [`WordApp::run`] gives a typed command ([`WordApp::after_run`]).
+    pub(crate) fn run_kept(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        let applied = applied_font(id, &params);
+        let r = self.execute(id, params);
+        self.after_run(id, applied, r)
+    }
+
+    /// What [`WordApp::run`] does with a command's result: recent fonts, the inserted picture
+    /// selected, the proofing and accessibility panes, the clipboard's explanation, report dialogs.
+    fn after_run(&mut self, id: &str, applied: Option<String>, r: Result<Value, String>) -> Result<Value, String> {
         if let (Ok(_), Some(name)) = (&r, applied) {
             push_recent_font(&mut self.ui.recent_fonts, &name);
         }
