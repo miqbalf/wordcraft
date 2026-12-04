@@ -355,3 +355,42 @@ fn a_step_failure_is_shown_once() {
     assert!(super::is_step_failure_notice("This Undo would change the styles, which someone else has changed since. It wasn't undone."));
     assert!(!super::is_step_failure_notice("Reconnecting…"));
 }
+
+/// Enter in a cell moves positions past it to the cell's next paragraph, and the cell's later
+/// paragraphs one down; an edit at its own range moves positions after the range (J-3).
+#[test]
+fn cell_splits_and_own_range_edits_move_kept_positions() {
+    use super::{Anchor, Shift, Top};
+    let cell = Top::Between { before: Some(1), after: None, nth: 0 };
+    let at = |inner: Vec<u32>, off| Anchor { top: cell.clone(), inner, off, fp: None, twins: 0, lost: false };
+    let split = Shift::CellSplit { key: (cell.clone(), vec![1, 1, 0]), at: 2 };
+    let mut past = at(vec![1, 1, 0], 4);
+    split.apply(&mut past);
+    assert_eq!((past.inner.clone(), past.off), (vec![1, 1, 1], 2), "past the split: the new paragraph");
+    let mut before = at(vec![1, 1, 0], 1);
+    split.apply(&mut before);
+    assert_eq!((before.inner.clone(), before.off), (vec![1, 1, 0], 1), "before it: unmoved");
+    let mut later = at(vec![1, 1, 1], 3);
+    split.apply(&mut later);
+    assert_eq!(later.inner, vec![1, 1, 2], "a later paragraph of the cell: one down");
+    let mut other = at(vec![0, 1, 0], 4);
+    split.apply(&mut other);
+    assert_eq!((other.inner.clone(), other.off), (vec![0, 1, 0], 4), "another cell: unmoved");
+    let top = (Top::Para(7), Vec::new());
+    let replace = Shift::Replace { key: top.clone(), from: 0, to: 5, delta: 2 };
+    let mut a = Anchor { top: Top::Para(7), inner: Vec::new(), off: 9, fp: None, twins: 0, lost: false };
+    replace.apply(&mut a);
+    assert_eq!(a.off, 11, "after the range: by its change");
+    let mut inside = Anchor { off: 3, ..a.clone() };
+    replace.apply(&mut inside);
+    assert_eq!(inside.off, 0, "inside it: its start");
+}
+
+/// Without a machine that reports failures as events, wordcraft-live's notice is all there is,
+/// so it is not filtered (J-2).
+#[test]
+fn only_a_machine_that_reports_failures_takes_over_the_notice() {
+    use super::StepLink;
+    assert!(!super::NoSteps.reports_failures());
+    assert!(super::StubSteps::new().reports_failures());
+}

@@ -162,6 +162,15 @@ pub enum StepEvent {
         at_ms: f64,
         why: StepFailure,
     },
+    /// This window's own step command, which first answered "not run yet" (`{"step":
+    /// "waiting"}`), ran on a later pump: its result, for the follow-up a typed command gets.
+    /// W1 emits it from `retry_waiting` (and, after the R3 merge, when the grant came).
+    StepRan {
+        at_ms: f64,
+        id: String,
+        params: Value,
+        result: Result<Value, String>,
+    },
 }
 
 /// The step machine as the window needs it. Implemented by `wordcraft-live` once the R3 machine
@@ -182,6 +191,18 @@ pub trait StepLink {
     fn steps_off(&self) -> Option<StepsOff> {
         None
     }
+    /// Whether this machine reports the own step's failures as [`StepEvent::Failed`]. The window
+    /// then shows them from the events only, and drops `wordcraft-live`'s English notice for
+    /// them; without a machine that does, the notice is all there is.
+    fn reports_failures(&self) -> bool {
+        true
+    }
+    /// A command this machine runs as a step itself, answered now (`Some`); `None` runs it as
+    /// usual. W1 does this inside `LiveEditing::run` (`drive_step`), so its impl keeps the default;
+    /// the stub uses it to stand for a busy lock.
+    fn intercept(&mut self, _id: &str, _params: &Value) -> Option<Result<Value, String>> {
+        None
+    }
 }
 
 /// No steps: never paused, never holding. A linked window's machine until W1 provides one.
@@ -200,6 +221,9 @@ impl StepLink for NoSteps {
     }
     fn set_standby(&mut self, _: bool) {}
     fn closing(&mut self) {}
+    fn reports_failures(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Default)]
@@ -210,6 +234,10 @@ struct StubState {
     standby: Option<bool>,
     closed: bool,
     off: Option<StepsOff>,
+    /// Commands the stub runs as steps while its lock is busy: they answer "waiting".
+    busy: Vec<String>,
+    /// The command waiting for the lock.
+    waiting: Option<(String, Value)>,
 }
 
 /// A step machine driven by hand: the stub of the R3 API for this lane's tests, and a model of
@@ -290,6 +318,21 @@ impl StubSteps {
         s.events.push(StepEvent::Failed { at_ms, why });
     }
 
+    /// `id` is a step command and the lock is busy: running it answers `{"step": "waiting"}`,
+    /// as W1's `drive_step` does, until [`StubSteps::run_waiting`].
+    pub fn busy(&self, id: &str) {
+        self.0.borrow_mut().busy.push(id.to_string());
+    }
+
+    /// The command that waited for the lock ran, with `result` ([`StepEvent::StepRan`]).
+    pub fn run_waiting(&self, at_ms: f64, result: Result<Value, String>) {
+        let mut s = self.0.borrow_mut();
+        let Some((id, params)) = s.waiting.take() else { return };
+        s.busy.retain(|b| *b != id);
+        s.holding = None;
+        s.events.push(StepEvent::StepRan { at_ms, id, params, result });
+    }
+
     /// Why the room takes no steps now.
     pub fn set_steps_off(&self, off: Option<StepsOff>) {
         self.0.borrow_mut().off = off;
@@ -328,6 +371,15 @@ impl StepLink for StubSteps {
     }
     fn steps_off(&self) -> Option<StepsOff> {
         self.0.borrow().off
+    }
+    fn intercept(&mut self, id: &str, params: &Value) -> Option<Result<Value, String>> {
+        let mut s = self.0.borrow_mut();
+        if !s.busy.iter().any(|b| b == id) {
+            return None;
+        }
+        s.waiting = Some((id.to_string(), params.clone()));
+        s.holding = Some(Holding { phase: HolderPhase::Denied { holder: "Bob".into() }, kind: "table".into(), slow: false });
+        Some(Ok(json!({"step": "waiting", "holder": "Bob"})))
     }
 }
 
@@ -403,8 +455,18 @@ pub fn is_queued(result: &Value) -> bool {
 /// `{"step": "waiting"}` (W1's `drive_step` while another step holds the lock). The one place
 /// that knows them; the W1 merge swaps it for the shared marker in `wordcraft_live::failure`.
 fn not_run_yet(result: &Value) -> bool {
-    result.get(QUEUED).and_then(Value::as_bool) == Some(true) || result.get("step").and_then(Value::as_str) == Some("waiting")
+    result.get(QUEUED).and_then(Value::as_bool) == Some(true) || waits_for_step(result)
 }
+
+/// The second shape alone: the command waits for the step lock and runs on a later pump.
+fn waits_for_step(result: &Value) -> bool {
+    result.get("step").and_then(Value::as_str) == Some("waiting")
+}
+
+/// How long the window keeps input behind its own waiting step once the machine shows no own
+/// step open and has not said it ran: then the input is replayed anyway (a machine that never
+/// reports [`StepEvent::StepRan`], such as [`NoSteps`]).
+pub const OWN_WAIT_GRACE_MS: f64 = 2000.0;
 
 /// Whether a live notice is a step failure in English, as `wordcraft-live` may push it besides
 /// its `StepEvent::Failed`. The window shows a step's failure once, from the event (translated),
@@ -642,6 +704,11 @@ enum Shift {
     /// Top-level `pid` was joined onto the end of `to`, which had `base` characters (Backspace at
     /// the start of `pid`, or Delete at the end of `to`).
     Join { pid: u64, to: u64, base: usize },
+    /// Enter in a table cell: paragraph `key` was split at `at` into the cell's next block.
+    CellSplit { key: ParaKey, at: usize },
+    /// An edit at its own positions replaced characters `from..to` of `key`, changing its length
+    /// by `delta`.
+    Replace { key: ParaKey, from: usize, to: usize, delta: isize },
     /// `key` changed from character `from` on in a way no shift follows (a paste of several
     /// paragraphs, an edit across paragraphs): positions there are left out. In a cell, so are
     /// positions in the cell's later paragraphs.
@@ -677,6 +744,22 @@ impl Shift {
             Shift::Join { pid, to, base } if top_pid == Some(*pid) => {
                 a.top = Top::Para(*to);
                 a.off += base;
+            }
+            Shift::CellSplit { key, at } if a.top == key.0 && a.inner.len() >= 3 && key.1.len() >= 3 && a.inner[..2] == key.1[..2] => {
+                let block = key.1[2];
+                if a.inner[2] == block && a.inner.len() == key.1.len() && a.off >= *at {
+                    a.inner[2] += 1;
+                    a.off -= at;
+                } else if a.inner[2] > block {
+                    a.inner[2] += 1;
+                }
+            }
+            Shift::Replace { key, from, to, delta } if *key == a.key() => {
+                if a.off >= *to {
+                    a.off = a.off.saturating_add_signed(*delta);
+                } else if a.off > *from {
+                    a.off = *from;
+                }
             }
             Shift::Lost { key, from } => {
                 let here = *key == a.key() && a.off >= *from;
@@ -729,6 +812,51 @@ fn spot(doc: &wordcraft_doc::Document, sel: &Selection) -> Option<Spot> {
     Some(Spot { key, at: a.off, len, blocks: doc.body.len(), cell, next, end })
 }
 
+/// An edit that acts at its own positions (improve-apply over a range, an object moved to a
+/// text position): the paragraph they are in, the range they span, and its length before.
+struct OwnPlace {
+    keys: Vec<(ParaKey, usize)>,
+    /// All in one paragraph: its key, the range, its length, and the body's block count.
+    one: Option<(ParaKey, usize, usize, usize, usize)>,
+}
+
+impl OwnPlace {
+    fn of(doc: &wordcraft_doc::Document, anchors: &[(String, Anchor)]) -> OwnPlace {
+        let keys: Vec<(ParaKey, usize)> = anchors.iter().map(|(_, a)| (a.key(), a.off)).collect();
+        let one = match keys.split_first() {
+            Some(((key, _), rest)) if rest.iter().all(|(k, _)| k == key) => {
+                let from = keys.iter().map(|(_, o)| *o).min().unwrap_or(0);
+                let to = keys.iter().map(|(_, o)| *o).max().unwrap_or(0);
+                key_len(doc, key).map(|len| (key.clone(), from, to, len, doc.body.len()))
+            }
+            _ => None,
+        };
+        OwnPlace { keys, one }
+    }
+
+    /// The shifts the edit made, measured at its own positions: a replacement in one paragraph
+    /// when the body kept its blocks; otherwise its paragraphs are lost from its positions on.
+    /// The selection's paragraph, when it is another one and changed (a move's source), is lost
+    /// from the selection on.
+    fn shifts(self, doc: &wordcraft_doc::Document, sel: Option<&Spot>) -> Vec<Shift> {
+        let mut out = Vec::new();
+        match &self.one {
+            Some((key, from, to, len, blocks)) if doc.body.len() == *blocks && key_len(doc, key).is_some() => {
+                let delta = key_len(doc, key).unwrap_or(*len) as isize - *len as isize;
+                out.push(Shift::Replace { key: key.clone(), from: *from, to: *to, delta });
+            }
+            _ => out.extend(self.keys.iter().map(|(key, off)| Shift::Lost { key: key.clone(), from: *off })),
+        }
+        if let Some(b) = sel
+            && !self.keys.iter().any(|(k, _)| *k == b.key)
+            && key_len(doc, &b.key) != Some(b.len)
+        {
+            out.push(Shift::Lost { key: b.key.clone(), from: b.at });
+        }
+        out
+    }
+}
+
 /// The [`Shift`]s a replayed edit made, from the selection before it and after it.
 fn shift_of(doc: &wordcraft_doc::Document, b: &Spot, sel: &Selection) -> Vec<Shift> {
     let blocks = doc.body.len();
@@ -744,6 +872,19 @@ fn shift_of(doc: &wordcraft_doc::Document, b: &Spot, sel: &Selection) -> Vec<Shi
         return Vec::new();
     }
     let Some(a) = anchor_of(doc, &sel.focus) else { return if same_shape && len_now == Some(b.len) { Vec::new() } else { lost() } };
+    // Enter in a table cell: the caret is at the start of the cell's next block.
+    if let Some((_, n)) = b.cell
+        && blocks == b.blocks
+        && cell_now == Some(n + 1)
+        && a.top == b.key.0
+        && a.inner.len() == b.key.1.len()
+        && a.inner.len() >= 3
+        && a.inner[..2] == b.key.1[..2]
+        && a.inner[2] == b.key.1[2] + 1
+        && a.off == 0
+    {
+        return vec![Shift::CellSplit { key: b.key.clone(), at: b.at }];
+    }
     if same_shape && a.key() == b.key {
         let Some(len) = len_now else { return lost() };
         let delta = len as isize - b.len as isize;
@@ -889,12 +1030,21 @@ pub(crate) struct StepUi {
     /// The own step's failure last shown, and when: one failure is shown once, even when the
     /// machine reports it again.
     told_failure: Option<(StepFailure, f64)>,
+    /// Since when this window's own step command waits for the step lock: input after it is
+    /// kept until it ran, so it lands after it.
+    waiting_own: Option<f64>,
 }
 
 impl StepUi {
     /// Whether input is held now.
     pub(crate) fn paused(&self) -> bool {
         self.shown.is_some()
+    }
+
+    /// Whether input is kept now: during someone else's step, or behind this window's own step
+    /// command that has not run yet.
+    fn keeps_input(&self) -> bool {
+        self.shown.is_some() || self.waiting_own.is_some()
     }
 
     pub(crate) fn last(&self) -> Option<&StepMark> {
@@ -936,6 +1086,8 @@ impl StepUi {
 struct Outcome {
     replay: Vec<Queued>,
     notices: Vec<String>,
+    /// Own step commands that ran after waiting: their follow-up comes before the replay.
+    ran: Vec<(String, Value, Result<Value, String>)>,
 }
 
 /// Put the selection back to the one the queue left when it changed outside a command since:
@@ -943,7 +1095,7 @@ struct Outcome {
 /// (the full queue was told). Returns whether the selection was put back.
 fn keep_drift(ui: &mut StepUi, doc: &wordcraft_doc::Document, sel: &mut Selection) -> bool {
     let Some(kept) = ui.sel.clone() else { return false };
-    if ui.queue.is_empty() || !ui.paused() || kept == *sel {
+    if ui.queue.is_empty() || !ui.keeps_input() || kept == *sel {
         return false;
     }
     let moved = std::mem::replace(sel, kept);
@@ -989,7 +1141,7 @@ impl WordApp {
         let replay = end_pause(&mut link.step_ui, now, "closing");
         // The machine's own resume for it is already counted.
         let _ = link.step_link_mut().take_events();
-        self.finish_steps(Outcome { replay, notices: Vec::new() });
+        self.finish_steps(Outcome { replay, ..Outcome::default() });
         if let Some(LiveMode::Linked(link)) = &mut self.live {
             link.editing.flush(&mut self.session);
         }
@@ -1004,7 +1156,7 @@ impl WordApp {
         let Some(LiveMode::Linked(link)) = &mut self.live else { return None };
         let now = (link.clock)();
         let ui = &mut link.step_ui;
-        if !ui.paused() {
+        if !ui.keeps_input() {
             return None;
         }
         // A selection changed outside a command since the last kept one (a drag in the same
@@ -1029,6 +1181,23 @@ impl WordApp {
         Some(Ok(json!({QUEUED: true})))
     }
 
+    /// Right after the pause gate: a command the step machine runs itself
+    /// ([`StepLink::intercept`]).
+    pub(crate) fn live_step_intercept(&mut self, id: &str, params: &Value) -> Option<Result<Value, String>> {
+        let Some(LiveMode::Linked(link)) = &mut self.live else { return None };
+        link.step_link_mut().intercept(id, params)
+    }
+
+    /// A command's result says it waits for the step lock: input after it is kept until it ran.
+    pub(crate) fn live_not_run_yet(&mut self, result: &Value) {
+        if !waits_for_step(result) {
+            return;
+        }
+        let Some(LiveMode::Linked(link)) = &mut self.live else { return };
+        let now = (link.clock)();
+        link.step_ui.waiting_own.get_or_insert(now);
+    }
+
     /// Before the link is pumped: a selection changed outside a command (a drag, a click on a
     /// field) while input waits is queued as a selection, and put back until the replay; with
     /// the queue full it is only put back.
@@ -1046,14 +1215,15 @@ impl WordApp {
         }
         let Some(LiveMode::Linked(link)) = &mut self.live else { return };
         let ui = &mut link.step_ui;
-        if !ui.paused() || ui.queue.is_empty() {
+        if !ui.keeps_input() || ui.queue.is_empty() {
             return;
         }
         let now = (link.clock)();
+        ui.waiting_own = None;
         // The machine may still report this pause: the window is done with it.
         ui.watched_out = ui.shown.as_ref().map(|s| s.pause.token);
         let replay = end_pause(ui, now, "switched");
-        self.finish_steps(Outcome { replay, notices: Vec::new() });
+        self.finish_steps(Outcome { replay, ..Outcome::default() });
         // Sent now: the link stops once the other document shows.
         if let Some(LiveMode::Linked(link)) = &mut self.live {
             link.editing.flush(&mut self.session);
@@ -1100,8 +1270,18 @@ impl WordApp {
             (None, Some(_)) => out.replay.extend(end_pause(ui, now, "released")),
             (None, None) => {}
         }
-        // Left over from a pause that ended while a command was being kept.
-        if !ui.paused() {
+        // The own step command that waits: a machine that shows no own step open and never says
+        // it ran does not keep the input past the grace.
+        if let Some(since) = ui.waiting_own
+            && holding.is_none()
+            && now - since >= OWN_WAIT_GRACE_MS
+        {
+            log::warn!("live: the own step was not reported as run; replaying what waited for it");
+            ui.waiting_own = None;
+        }
+        // Left over from a pause that ended while a command was being kept, or kept behind the
+        // own step until it ran.
+        if !ui.keeps_input() {
             out.replay.extend(ui.queue.drain(..));
         }
         // The own step: when it was first seen open, for its quiet first moments, and its
@@ -1119,7 +1299,7 @@ impl WordApp {
             ui.holder_told = true;
             ui.announcer.start(text, now);
         }
-        ui.sel = ui.paused().then(|| self.session.sel.clone());
+        ui.sel = ui.keeps_input().then(|| self.session.sel.clone());
         self.finish_steps(out);
     }
 
@@ -1141,11 +1321,20 @@ impl WordApp {
             log::info!("live: notice shown: {n}");
             self.status_long(n);
         }
+        // Own step commands that ran after waiting get their follow-up first: they came first.
+        for (id, params, result) in out.ran {
+            let applied = crate::applied_font(&id, &params);
+            if let Err(e) = self.after_run(&id, applied, result) {
+                log::info!("live: the own step {id} was refused when it ran ({e})");
+            }
+        }
         let ime = self.ime_origin;
         let (mut left_out, mut lost_place) = (0usize, false);
         let mut replay = out.replay;
-        for k in 0..replay.len() {
+        let mut k = 0;
+        while k < replay.len() {
             let q = replay[k].clone();
+            k += 1;
             let mv = moves_selection(&q.id);
             let anchored = !q.anchors.is_empty();
             let params = match placed(&self.session.doc, q.params.clone(), &q.anchors) {
@@ -1160,10 +1349,12 @@ impl WordApp {
                 lost_place = false;
             }
             let before = if mv { None } else { spot(&self.session.doc, &self.session.sel) };
+            // An edit at its own positions: measured there ([`OwnPlace`]).
+            let own = (!mv && anchored).then(|| OwnPlace::of(&self.session.doc, &q.anchors));
             // An edit in a table cell: the kept positions in that table, to refit after it.
             let table = before.as_ref().and_then(|b| b.cell).map(|(t, _)| t);
             let in_table: Vec<(usize, usize)> = match table {
-                Some(t) => (k + 1..replay.len())
+                Some(t) => (k..replay.len())
                     .flat_map(|i| (0..replay[i].anchors.len()).map(move |j| (i, j)))
                     .filter(|(i, j)| top_index(&self.session.doc, &replay[*i].anchors[*j].1) == Some(t))
                     .collect(),
@@ -1171,9 +1362,25 @@ impl WordApp {
             };
             self.ime_origin = q.ime;
             match self.run_kept(&q.id, params) {
+                // A step command that waits for the lock: what came after it waits for it too, in
+                // order, positions and all (review J-1).
+                Ok(v) if waits_for_step(&v) => {
+                    let rest: Vec<Queued> = replay.drain(k..).collect();
+                    log::info!("live: replay waits for the own step {} ({} kept commands after it)", q.id, rest.len());
+                    if let Some(LiveMode::Linked(link)) = &mut self.live {
+                        for r in rest.into_iter().rev() {
+                            link.step_ui.queue.push_front(r);
+                        }
+                    }
+                    self.live_not_run_yet(&v);
+                    break;
+                }
                 Ok(_) => {
-                    let shifts = before.map(|b| shift_of(&self.session.doc, &b, &self.session.sel)).unwrap_or_default();
-                    for later in &mut replay[k + 1..] {
+                    let shifts = match own {
+                        Some(own) => own.shifts(&self.session.doc, before.as_ref()),
+                        None => before.map(|b| shift_of(&self.session.doc, &b, &self.session.sel)).unwrap_or_default(),
+                    };
+                    for later in &mut replay[k..] {
                         for (_, a) in &mut later.anchors {
                             for s in &shifts {
                                 s.apply(a);
@@ -1292,7 +1499,12 @@ fn take_event(ui: &mut StepUi, event: StepEvent, now: f64, off: Option<StepsOff>
             ui.asked_at = Some(at_ms);
             ui.told_failure = None;
         }
+        StepEvent::StepRan { id, params, result, .. } => {
+            ui.waiting_own = None;
+            out.ran.push((id, params, result));
+        }
         StepEvent::Done { at_ms, changed } => {
+            ui.waiting_own = None;
             let asked = ui.asked_at.take();
             ui.mark(StepMark { ms: span(asked, at_ms), paused_ms: None, outcome: if changed { "done" } else { "unchanged" } });
         }
@@ -1300,6 +1512,7 @@ fn take_event(ui: &mut StepUi, event: StepEvent, now: f64, off: Option<StepsOff>
             log::debug!("live: step failure {} reported again; shown once", why.code());
         }
         StepEvent::Failed { at_ms, why } => {
+            ui.waiting_own = None;
             ui.told_failure = Some((why, now));
             let asked = ui.asked_at.take();
             ui.mark(StepMark { ms: span(asked, at_ms), paused_ms: None, outcome: why.code() });

@@ -86,7 +86,7 @@ impl WordApp {
         // Kept for someone else's step: there is no result yet to act on; the replay runs it
         // with the same follow-up (`run_kept`).
         if r.as_ref().is_ok_and(crate::live::steps::is_queued) {
-            return r;
+            return self.after_run(id, applied, r);
         }
         // A save error already on the status line is the reason to see; the refusal shows otherwise.
         if let (Some(e), true) = (refused, r.is_ok()) {
@@ -106,8 +106,12 @@ impl WordApp {
     /// What [`WordApp::run`] does with a command's result: recent fonts, the inserted picture
     /// selected, the proofing and accessibility panes, the clipboard's explanation, report dialogs.
     /// A command that has not run yet (kept for a step, or waiting for the step lock) gets none.
+    /// One that waits for the step lock also keeps the input after it until it ran.
     pub(crate) fn after_run(&mut self, id: &str, applied: Option<String>, r: Result<Value, String>) -> Result<Value, String> {
-        if r.as_ref().is_ok_and(crate::live::steps::is_queued) {
+        if let Ok(v) = &r
+            && crate::live::steps::is_queued(v)
+        {
+            self.live_not_run_yet(v);
             return r;
         }
         if let (Ok(_), Some(name)) = (&r, applied) {
@@ -409,6 +413,9 @@ impl WordApp {
         // Someone else's exclusive step pauses this window: an edit (or a selection move after
         // one) waits for it and is replayed in order once it ends.
         if let Some(r) = self.live_step_hold(id, &params) {
+            return r;
+        }
+        if let Some(r) = self.live_step_intercept(id, &params) {
             return r;
         }
         let document = self.session.document_id();
