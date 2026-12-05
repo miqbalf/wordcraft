@@ -905,6 +905,33 @@ async fn an_old_notify_never_reaches_the_relay() {
     assert!(nc.lock().unwrap().forbidden >= 1, "the app refused the old grant");
 }
 
+/// Review m-8: the worker names WordCraft's replica schema, the one every editor's `extras` pin
+/// (`wordcraft_live::extras::schema`), and `serve_grant` hands it to the relay connection: a
+/// bump of the extras format moves the worker with the editors.
+#[tokio::test]
+async fn the_worker_names_the_editors_schema() {
+    use craft_live_worker::DocumentService;
+    let schema = wordcraft_live::extras::schema();
+    assert_eq!(wordcraft_cli::live_worker::WordService.schema(), schema);
+    assert!(craft_collab::is_schema_name(&schema), "{schema}");
+    let (_nc, base) = nextcloud(file(&["One"])).await;
+    let files = RoomFiles::new(Arc::new(Nextcloud::new(&base, worker_secret()).unwrap()), ROOM.into(), watch::channel(TOKEN.to_owned()).1);
+    let relay_secret = Secret::new("CRAFT_RELAY_SECRET", Some(RELAY_SECRET)).unwrap();
+    let clock = Arc::new(TestClock(AtomicU64::new(0)));
+    let joins = Rc::new(RefCell::new(Vec::new()));
+    let (seen, at) = (joins.clone(), clock.clone());
+    let connect = move |join: craft_live_worker::Join| {
+        seen.borrow_mut().push(join);
+        // A day later: the worker gives up after this one try.
+        at.0.store(86_400_000, Ordering::Relaxed);
+        async { Err::<TestHub, String>("the test never connects".into()) }
+    };
+    serve_grant(&relay_secret, files, clock, connect).await;
+    let joins = joins.borrow();
+    assert!(!joins.is_empty(), "a live grant tries the relay");
+    assert!(joins.iter().all(|j| j.schema == schema), "{joins:?}");
+}
+
 #[tokio::test]
 async fn no_file_write_before_ack() {
     // The relay holds its acknowledgement: nothing is written until it comes.
