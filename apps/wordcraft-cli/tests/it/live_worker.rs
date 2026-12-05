@@ -26,7 +26,7 @@ use sha2::Sha256;
 use tokio::sync::watch;
 use wordcraft_cli::live_worker::{
     CONFLICT_TEXT, Clock, Config, EMPTY_GRACE_MS, ENDED_KIND, FileGot, Flow, Grant, HubTicket, NOTICE_KIND, Nextcloud, OpenError, QUIET_MS, Room,
-    RoomFiles, Rooms, SAVE_GIVE_UP_MS, Secret, Spawn, listen, router, serve_grant, service_ticket,
+    RoomFiles, Rooms, SAVE_GIVE_UP_MS, Secret, Spawn, StepSettings, listen, router, serve_grant, serve_grant_with, service_ticket,
 };
 use wordcraft_doc::{Document, Paragraph, Pos, para_block};
 use wordcraft_engine::io::{open_bytes, save_bytes};
@@ -930,6 +930,46 @@ async fn the_worker_names_the_editors_schema() {
     let joins = joins.borrow();
     assert!(!joins.is_empty(), "a live grant tries the relay");
     assert!(joins.iter().all(|j| j.schema == schema), "{joins:?}");
+}
+
+/// Lane W3: the connection names the `step` capability by default (the worker saves steps), and
+/// none when switched off (`--exclusive-steps off`, `CRAFT_EXCLUSIVE_STEPS=0`), with the same
+/// schema either way.
+#[tokio::test]
+async fn the_worker_names_the_step_cap_unless_switched_off() {
+    let (_nc, base) = nextcloud(file(&["One"])).await;
+    let relay_secret = Secret::new("CRAFT_RELAY_SECRET", Some(RELAY_SECRET)).unwrap();
+    let joins_for = |steps: Option<StepSettings>| {
+        let (base, relay_secret) = (base.clone(), Secret::new("CRAFT_RELAY_SECRET", Some(RELAY_SECRET)).unwrap());
+        async move {
+            let files = RoomFiles::new(Arc::new(Nextcloud::new(&base, worker_secret()).unwrap()), ROOM.into(), watch::channel(TOKEN.to_owned()).1);
+            let clock = Arc::new(TestClock(AtomicU64::new(0)));
+            let joins = Rc::new(RefCell::new(Vec::new()));
+            let (seen, at) = (joins.clone(), clock.clone());
+            let connect = move |join: craft_live_worker::Join| {
+                seen.borrow_mut().push(join);
+                at.0.store(86_400_000, Ordering::Relaxed);
+                async { Err::<TestHub, String>("the test never connects".into()) }
+            };
+            match steps {
+                None => serve_grant(&relay_secret, files, clock, connect).await,
+                Some(steps) => serve_grant_with(&relay_secret, files, clock, steps, connect).await,
+            }
+            let joins = joins.borrow().clone();
+            joins
+        }
+    };
+    let _ = &relay_secret;
+    let schema = wordcraft_live::extras::schema();
+    for (steps, name) in [(None, "default"), (Some(StepSettings::default()), "on")] {
+        let joins = joins_for(steps).await;
+        assert!(!joins.is_empty(), "{name}");
+        assert!(joins.iter().all(|j| j.caps == ["step"] && j.schema == schema), "{name}: {joins:?}");
+    }
+    let off = StepSettings::from_values(Some("off"), None).unwrap();
+    let joins = joins_for(Some(off)).await;
+    assert!(!joins.is_empty());
+    assert!(joins.iter().all(|j| j.caps.is_empty() && j.schema == schema), "off: no cap, the same schema: {joins:?}");
 }
 
 #[tokio::test]
