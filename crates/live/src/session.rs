@@ -233,6 +233,8 @@ impl StepSide {
     /// `doc`'s parts outside the body rebuilt from `base` with every `extras` value of `live`
     /// over them; keys whose blob is not there yet are kept to try again.
     fn rebuild(&mut self, d: &mut Document, base: &Document, live: &LiveDoc) {
+        // `base` is the file as opened, Track Changes on; the window keeps it paused (C-1).
+        let paused = d.settings.track_changes_paused;
         let values = read_all(live);
         let blobs = &*self.blobs;
         // Pictures added while live (W12) stay as every other editor keeps them: their bytes are
@@ -240,6 +242,7 @@ impl StepSide {
         let live_media: Vec<(String, Arc<Vec<u8>>)> =
             d.media.iter().filter(|(k, _)| !base.media.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
         extras::rebuild_outside_body(d, base, values.iter().map(|(k, v)| (k.as_str(), v)), blobs);
+        keep_tracking_pause(d, paused);
         for (k, v) in live_media {
             if !values.contains_key(&format!("{}{k}", extras::MEDIA)) {
                 d.media.entry(k).or_insert(v);
@@ -256,6 +259,16 @@ impl StepSide {
             extras::overlay_with(&mut doc, values.iter().map(|(k, v)| (k.as_str(), v)), &*self.blobs);
         }
         doc
+    }
+}
+
+/// Keep Track Changes paused in `d` when the window had it paused (`paused`): a rebuild from
+/// the file as opened, or a `settings` value, would turn it on in the live window, and every
+/// tracked edit would then be refused (review C-1). Copies and resets keep the file's own value.
+pub(crate) fn keep_tracking_pause(d: &mut Document, paused: bool) {
+    if paused {
+        d.settings.track_changes = false;
+        d.settings.track_changes_paused = true;
     }
 }
 
@@ -589,7 +602,10 @@ impl LiveApp<Word> for App<'_> {
             .apply_remote(|d| {
                 map.apply_changes(d, live, &blocks);
                 if !keys.is_empty() {
+                    // A `settings` value is the whole struct: the pause goes on after it (C-1).
+                    let paused = d.settings.track_changes_paused;
                     missing = apply_extras(d, live, &keys, &*side.blobs);
+                    keep_tracking_pause(d, paused);
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -1296,7 +1312,10 @@ impl<H: Hub> LiveEditing<H> {
         if !missing.is_empty() {
             return Err(CheckpointDocError::Unresolved(missing));
         }
-        Ok(crate::step::document_with_extras(&self.base, &live, &*self.side.blobs))
+        let mut doc = crate::step::document_with_extras(&self.base, &live, &*self.side.blobs);
+        // The file keeps its own Track Changes over a paused window's `settings` value (C-1).
+        keep_tracking_pause(&mut doc, self.tracking_paused);
+        Ok(doc.as_file().into_owned())
     }
 
     /// `extras` keys whose blob this replica has not been able to read yet.
@@ -1740,7 +1759,11 @@ impl<H: Hub> LiveEditing<H> {
     /// `session`'s document, with Track Changes as the file had it, which live editing pauses.
     pub fn saved_document(&self, session: &Session, state: &[u8]) -> Result<Document, LiveError> {
         let live = LiveDoc::from_state(state)?;
-        Ok(crate::step::document_with_extras(&session.doc, &live, &*self.side.blobs).as_file().into_owned())
+        let mut doc = crate::step::document_with_extras(&session.doc, &live, &*self.side.blobs);
+        // A step's `settings` value carries the paused window's Track Changes off: the file
+        // keeps its own (C-1); `as_file` writes it on again.
+        keep_tracking_pause(&mut doc, session.doc.settings.track_changes_paused);
+        Ok(doc.as_file().into_owned())
     }
 
     /// Checkpoint the shared document (the saver only): returns the state snapshotted. See

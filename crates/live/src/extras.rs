@@ -559,6 +559,9 @@ pub fn diff_with(before: &Document, after: &Document, opts: Opts<'_>) -> Result<
     for (key, value) in &writes {
         apply_with(&mut probe, key, value, opts.blobs)?;
     }
+    // Whether Track Changes is paused is this window's own (never in a value, review C-1): a
+    // `settings` value leaves it as it was.
+    probe.settings.track_changes_paused = before.settings.track_changes_paused;
     // What the body carries reaches every replica with the body (`take_media`).
     for key in opts.carried.into_iter().flatten() {
         if let Some(b) = after.media.get(key) {

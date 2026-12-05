@@ -1007,3 +1007,38 @@ fn queued_steps_run_in_order_and_answer_what_the_window_waits_on() {
     let _ = CmdError::Disabled(String::new());
     assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "queued table steps");
 }
+
+/// Review C-1: a step that changes a setting writes the holder's settings, Track Changes paused
+/// off, as one value. Every window keeps Track Changes paused, typing after it is shared
+/// untracked, and the saver's file still reopens with Track Changes on.
+#[test]
+fn a_settings_step_keeps_track_changes_in_a_tracked_file() {
+    let mut room = Room::new(&["One", "Two"]);
+    let mut doc = wordcraft_engine::io::open_bytes("plan.docx", &room.bytes).unwrap();
+    doc.settings.track_changes = true;
+    room.bytes = save_bytes("plan.docx", &doc).unwrap();
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.s.doc.settings.track_changes_paused, "a tracked file");
+    a.caret(0, 0);
+    assert!(a.run("design.pageColor", json!({"color": "FFEECC"})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let failed = a.le.take_step_failures();
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(b.s.doc.settings.page_color.is_some(), "the setting reached Bob");
+    for (who, e) in [("alice", &a), ("bob", &b), ("saver", &saver)] {
+        assert!(!e.s.doc.settings.track_changes && e.s.doc.settings.track_changes_paused, "{who}: still paused");
+    }
+    typing(&mut b, 1, " more");
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(texts(&a.s.doc)[1].ends_with(" more"), "typing after the step is shared");
+    assert!(a.s.doc.revisions.is_empty() && b.s.doc.revisions.is_empty(), "nothing was tracked");
+    let state = saver.le.checkpoint().unwrap();
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let saved = saver.le.saved_document(&saver.s, &state).unwrap();
+    assert!(saved.settings.page_color.is_some(), "the file has the step");
+    let reopened = wordcraft_engine::io::open_bytes("plan.docx", &save_bytes("plan.docx", &saved).unwrap()).unwrap();
+    assert!(reopened.settings.track_changes, "the file still tracks changes");
+    assert!(saver.le.document_from_checkpoint(&state).unwrap().settings.track_changes, "so does the checkpoint's");
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after a settings step");
+}
