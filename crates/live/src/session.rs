@@ -79,6 +79,9 @@ pub(crate) struct StepSide {
     history: Arc<Mutex<HistState>>,
     /// The step whose command is being mapped now (between its run and its send).
     run: Option<StepRun>,
+    /// What the observer saw of the command being run: its first edit's `before` and its command
+    /// (review R2-3), so the values are made from the input `local_step` would use.
+    probe: Arc<Mutex<Probe>>,
     /// craft-live rebuilt the session from the replica since this was cleared: an Undo or Redo
     /// it took went through.
     resynced: bool,
@@ -195,9 +198,10 @@ struct StepRun {
     failure: Option<StepFailure>,
     /// Its record for Undo, once its values were written.
     record: Option<StepRecord>,
-    /// Its `extras` values, made and their blobs uploaded after the command ran and before the
-    /// send (review m-2), or why they cannot be carried.
-    values: Option<Result<Vec<Write>, StepFailure>>,
+    /// Its `extras` values and the command they were made for, made and their blobs uploaded
+    /// after the command ran and before the send (review m-2), or why they cannot be carried.
+    /// Used by `local_step` only for the same command (review R2-3).
+    values: Option<(String, Result<Vec<Write>, StepFailure>)>,
 }
 
 /// The `extras` values of a step from `before` to `after` (`command`), each fit for an op of
@@ -252,7 +256,15 @@ fn hist(h: &Mutex<HistState>) -> std::sync::MutexGuard<'_, HistState> {
 
 impl StepSide {
     fn new() -> StepSide {
-        StepSide { blobs: Arc::new(NoBlobs), history: Arc::default(), run: None, resynced: false, reset: false, unresolved: BTreeSet::new() }
+        StepSide {
+            blobs: Arc::new(NoBlobs),
+            history: Arc::default(),
+            run: None,
+            probe: Arc::default(),
+            resynced: false,
+            reset: false,
+            unresolved: BTreeSet::new(),
+        }
     }
 
     /// `doc`'s parts outside the body rebuilt from `base` with every `extras` value of `live`
@@ -462,11 +474,48 @@ pub struct Caret {
     text: String,
 }
 
-struct Observer(craft_live::EditQueue<Box<(Document, Document, String)>>);
+struct Observer(craft_live::EditQueue<Box<(Document, Document, String)>>, Arc<Mutex<Probe>>);
 
 impl EditObserver for Observer {
     fn edited(&mut self, before: &Document, after: &Document, command: &str) {
+        {
+            let mut p = lock_probe(&self.1);
+            if p.armed {
+                // The first edit's `before`, and the command `App::local` names for the batch:
+                // the first that is not shareable, else the last.
+                if p.before.is_none() {
+                    p.before = Some(before.clone());
+                }
+                if p.first_step_command.is_none() && !is_shareable(command) {
+                    p.first_step_command = Some(command.to_owned());
+                }
+                p.last_command = Some(command.to_owned());
+            }
+        }
         self.0.push(Box::new((before.clone(), after.clone(), command.to_owned())));
+    }
+}
+
+fn lock_probe(p: &Mutex<Probe>) -> std::sync::MutexGuard<'_, Probe> {
+    p.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What the observer keeps of one step's command while it runs ([`StepSide::probe`]).
+#[derive(Default)]
+struct Probe {
+    armed: bool,
+    before: Option<Document>,
+    first_step_command: Option<String>,
+    last_command: Option<String>,
+}
+
+impl Probe {
+    /// The first edit's `before` and the batch's command, once, and disarmed.
+    fn take(&mut self) -> Option<(Document, String)> {
+        self.armed = false;
+        let command = self.first_step_command.take().or_else(|| self.last_command.take());
+        self.last_command = None;
+        self.before.take().zip(command)
     }
 }
 
@@ -508,7 +557,7 @@ impl App<'_> {
         };
         // The values first, refused before any op when they cannot be carried: made (and their
         // blobs uploaded) before the send's fence check when the driver could (review m-2).
-        let made = self.steps.run.as_mut().and_then(|r| r.values.take());
+        let made = self.steps.run.as_mut().and_then(|r| r.values.take()).filter(|(made_for, _)| made_for == command).map(|(_, v)| v);
         let mut writes = match made.unwrap_or_else(|| step_values(before, after, command, &self.map.file_media, &*blobs, max)) {
             Ok(w) => w,
             Err(why) => return refuse(&mut self.steps.run, why),
@@ -825,7 +874,7 @@ impl<H: Hub> LiveEditing<H> {
         }
         let map = LiveMap::new(&session.doc, 0);
         let side = StepSide::new();
-        session.set_observer(Some(Box::new(Observer(core.queue()))));
+        session.set_observer(Some(Box::new(Observer(core.queue(), side.probe.clone()))));
         session.live_undo_hook(Some(undo_hook(core.queue().history_hook(), side.history.clone())));
         Ok(LiveEditing {
             core,
@@ -1608,14 +1657,19 @@ impl<H: Hub> LiveEditing<H> {
         let (result, outcome) = if undo {
             self.step_history(session, id == "edit.redo", max)
         } else {
-            let before = session.doc.clone();
             self.side.resynced = false;
             self.refused = false;
+            lock_probe(&self.side.probe).armed = true;
             let r = session.run(&id, &params);
             // The values (and their uploads) before the send, so craft-live's fence check sees
-            // the time they took (review m-2).
-            let values = step_values(&before, &session.doc, &id, &self.map.file_media, &*self.side.blobs, max);
-            self.side.run = Some(StepRun { kind, max, failure: None, record: None, values: Some(values) });
+            // the time they took (review m-2). From the first edit's `before` and the batch's
+            // command, as `local` has them; none when the command made no edit (review R2-3).
+            let seen = lock_probe(&self.side.probe).take();
+            let values = seen.map(|(before, command)| {
+                let v = step_values(&before, &session.doc, &command, &self.map.file_media, &*self.side.blobs, max);
+                (command, v)
+            });
+            self.side.run = Some(StepRun { kind, max, failure: None, record: None, values });
             let sent = self.core.step_flush(
                 &mut App {
                     session,
