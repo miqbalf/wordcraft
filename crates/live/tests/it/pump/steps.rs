@@ -16,6 +16,9 @@ use wordcraft_live::{BlobNotice, Class, OwnPhase, StepFailure, StepOutcome, Step
 
 use super::*;
 
+// W4a: page setup and page numbers.
+mod layout;
+
 /// An editor of a room with steps.
 type Ed = super::Ed<Lossy>;
 
@@ -918,6 +921,19 @@ const SEQUENCE: &[(&str, &str)] = &[
     ("references.footnote", r#"{"text": "A note"}"#),
     ("insert.bookmark", r#"{"name": "seq"}"#),
     ("layout.break", r#"{"kind": "page"}"#),
+    // W4a: page setup and page numbers.
+    ("layout.pageNumberFormat", r#"{"format": "upperRoman", "start": 3}"#),
+    ("layout.size", r#"{"name": "A4"}"#),
+    ("layout.lineNumbers", r#"{"value": "continuous"}"#),
+    ("layout.hyphenation", r#"{"value": true}"#),
+    ("layout.verticalAlign", r#"{"value": "center"}"#),
+    ("layout.sectionRtl", r#"{"value": true}"#),
+    ("layout.textDirection", r#"{"value": "down"}"#),
+    ("layout.differentFirstPage", r#"{"value": true}"#),
+    ("layout.differentOddEven", r#"{"value": true}"#),
+    ("layout.documentGrid", r#"{"type": "lines", "linesPerPage": 30}"#),
+    ("insert.pageNumber", r#"{"position": "top", "align": "right", "format": "x of y"}"#),
+    ("insert.pageNumber", r#"{"position": "current"}"#),
 ];
 
 /// W1-7, merge plan step 13 (the sweep under craft-live's relay): sequences of steps by two

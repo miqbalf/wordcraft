@@ -57,6 +57,19 @@ pub const STEP: &[&str] = &[
     "styles.create",
     "styles.modify",
     // W4a: layout and page numbers.
+    // (insert.pageNumber and layout.margins, orientation, size, columns, break are W1 rows above;
+    // layout.fitOnePage is in STEP_SLOW; layout.section and layout.manualHyphenation change
+    // nothing, so they are View.)
+    "layout.pageNumberFormat",
+    "layout.lineNumbers",
+    "layout.hyphenation",
+    "layout.pageSetup",
+    "layout.verticalAlign",
+    "layout.sectionRtl",
+    "layout.textDirection",
+    "layout.differentFirstPage",
+    "layout.differentOddEven",
+    "layout.documentGrid",
     // W4b: lists.
     // W4c: tables and pictures.
     // W4d: styles, links, fields, header and footer presets.
