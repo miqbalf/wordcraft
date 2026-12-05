@@ -195,6 +195,29 @@ struct StepRun {
     failure: Option<StepFailure>,
     /// Its record for Undo, once its values were written.
     record: Option<StepRecord>,
+    /// Its `extras` values, made and their blobs uploaded after the command ran and before the
+    /// send (review m-2), or why they cannot be carried.
+    values: Option<Result<Vec<Write>, StepFailure>>,
+}
+
+/// The `extras` values of a step from `before` to `after` (`command`), each fit for an op of
+/// `max` bytes: a value no op can hold goes to the blob store whole. Uploads happen here.
+fn step_values(
+    before: &Document,
+    after: &Document,
+    command: &str,
+    file_media: &std::collections::HashSet<String>,
+    blobs: &dyn BlobStore,
+    max: usize,
+) -> Result<Vec<Write>, StepFailure> {
+    let (carried, _) = crate::step::carried_media(before, after, file_media, INLINE_MAX);
+    let opts = Opts { blobs, inline_max: INLINE_MAX, carried: Some(&carried) };
+    let mut writes = crate::step::check_step_with(before, after, command, opts).map_err(|e| {
+        log::warn!("live: {e}");
+        StepFailure::of_map_error(&e).unwrap_or(StepFailure::NotShared)
+    })?;
+    fit_values(&mut writes, max, blobs)?;
+    Ok(writes)
 }
 
 /// A step the driver runs, from the request to its last answer: a state machine over several
@@ -477,21 +500,13 @@ impl App<'_> {
             }
             Err(LocalError::Refused(why.code().to_owned()))
         };
-        let failure = |e: &MapError| StepFailure::of_map_error(e).unwrap_or(StepFailure::NotShared);
-        // The values first: refused before any op when they cannot be carried.
-        let (carried, _) = crate::step::carried_media(before, after, &self.map.file_media, INLINE_MAX);
-        let opts = Opts { blobs: &*blobs, inline_max: INLINE_MAX, carried: Some(&carried) };
-        let mut writes = match crate::step::check_step_with(before, after, command, opts) {
+        // The values first, refused before any op when they cannot be carried: made (and their
+        // blobs uploaded) before the send's fence check when the driver could (review m-2).
+        let made = self.steps.run.as_mut().and_then(|r| r.values.take());
+        let mut writes = match made.unwrap_or_else(|| step_values(before, after, command, &self.map.file_media, &*blobs, max)) {
             Ok(w) => w,
-            Err(e) => {
-                log::warn!("live: {e}");
-                return refuse(&mut self.steps.run, failure(&e));
-            }
+            Err(why) => return refuse(&mut self.steps.run, why),
         };
-        // A value no op can hold goes to the blob store as a whole.
-        if let Err(why) = fit_values(&mut writes, max, &*blobs) {
-            return refuse(&mut self.steps.run, why);
-        }
         let body = if crate::local::same_body(before, after) {
             LocalEdit::default()
         } else if self.map.space() == 0 {
@@ -1587,10 +1602,14 @@ impl<H: Hub> LiveEditing<H> {
         let (result, outcome) = if undo {
             self.step_history(session, id == "edit.redo", max)
         } else {
-            self.side.run = Some(StepRun { kind, max, failure: None, record: None });
+            let before = session.doc.clone();
             self.side.resynced = false;
             self.refused = false;
             let r = session.run(&id, &params);
+            // The values (and their uploads) before the send, so craft-live's fence check sees
+            // the time they took (review m-2).
+            let values = step_values(&before, &session.doc, &id, &self.map.file_media, &*self.side.blobs, max);
+            self.side.run = Some(StepRun { kind, max, failure: None, record: None, values: Some(values) });
             let sent = self.core.step_flush(
                 &mut App {
                     session,
