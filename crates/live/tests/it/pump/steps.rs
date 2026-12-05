@@ -1246,7 +1246,6 @@ fn an_unknown_send_keeps_the_undo_count_in_the_step_record() {
 /// is recorded with the undo count craft-live gave it; the room orders it, and a later Undo
 /// takes back exactly that step and not the typing before it.
 #[test]
-#[ignore = "collab-craft 3112748: the counter of a send the hub failed after delivery is lost, so the holder never sees its step ordered; see REPORT-WM.md, Collab defects"]
 fn a_step_whose_send_is_unknown_is_ordered_and_undone_exactly() {
     let room = Room::new(&["One", "Two"]);
     let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
@@ -1281,7 +1280,6 @@ fn a_step_whose_send_is_unknown_is_ordered_and_undone_exactly() {
 /// step; at the rejoin craft-live rebuilds the replica as the room has it (with the step), so
 /// the step stays, once, everywhere, and no failure is reported for it.
 #[test]
-#[ignore = "collab-craft 3112748: the counter of a send the hub failed after delivery is lost, so the holder never sees its step ordered; see REPORT-WM.md, Collab defects"]
 fn a_step_whose_send_is_unknown_is_settled_on_the_rejoin() {
     let room = Room::new(&["One", "Two"]);
     let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
