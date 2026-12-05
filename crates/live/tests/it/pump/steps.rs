@@ -707,24 +707,57 @@ fn a_waiting_step_gives_up_on_the_clock() {
     assert!(!a.s.doc.last_section.landscape);
 }
 
-/// Merge plan step 4 (the slow lease): a command on the slow list asks for the long lease, so it
-/// is still sent when it drains later than the short lease would allow.
+/// Run `id` on `a` and let the room drain while `a` is not pumped for 12 s (past the usual
+/// 10 s lease, within the long one), then pump `a` once.
+fn granted_then_late(room: &Room, a: &mut Ed, others: &mut [&mut Ed], id: &str, params: Value) {
+    let r = a.le.run(&mut a.s, id, &params).unwrap();
+    assert!(is_pending(&r), "{id}: {r}");
+    for _ in 0..20 {
+        if a.le.holding().is_some_and(|h| h.phase == OwnPhase::Granted) {
+            break;
+        }
+        a.pump();
+    }
+    assert_eq!(a.le.holding().map(|h| h.phase), Some(OwnPhase::Granted), "{id}: granted");
+    for _ in 0..5 {
+        for e in others.iter_mut() {
+            e.pump();
+        }
+    }
+    room.clock.add(12_000.0);
+    a.pump();
+}
+
+/// Merge plan steps 4 and 13 (review m-1): a command that may upload asks for the long lease, so
+/// it is still sent and ordered when it runs 12 s after its grant; a command on the usual lease
+/// in the same spot times out, and nothing of it is anywhere.
 #[test]
 fn a_slow_step_keeps_its_long_lease() {
     let room = Room::new(&["One", "Two"]);
     let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
     settle(&room, &mut [&mut a, &mut b, &mut saver]);
     assert_eq!(a.le.class("references.updateFields"), Class::StepSlow);
-    assert!(a.le.class("references.updateFields").is_step());
-    a.caret(0, 0);
-    let r = a.le.run(&mut a.s, "references.updateFields", &json!({})).unwrap();
-    assert!(is_pending(&r), "{r}");
-    a.pump();
-    let own = a.le.holding().expect("asked");
-    assert!(own.slow, "asked for the long lease");
+    let (big, big64) = with_picture_selected(&mut a);
     settle(&room, &mut [&mut a, &mut b, &mut saver]);
-    assert!(a.le.take_step_failures().is_empty());
+    granted_then_late(&room, &mut a, &mut [&mut b, &mut saver], "picture.change", json!({"data": big64}));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty(), "sent on the long lease");
     assert_eq!(a.le.take_step_ran().len(), 1);
+    assert_eq!(room.step_ops(), 1, "ordered");
+    assert!(b.s.doc.media.values().any(|m| m.len() == big.len()), "Bob has the picture");
+
+    let before = b.s.doc.clone();
+    a.caret(0, 0);
+    granted_then_late(&room, &mut a, &mut [&mut b, &mut saver], "layout.orientation", json!({"value": "landscape"}));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    // The usual lease ran out: craft-live's late guard (`Timeout`) or the relay's fence
+    // (`LockLost`, the lease gone when the op came), whichever sees it first.
+    let late = a.le.take_step_failures();
+    assert!(matches!(late.as_slice(), [StepFailure::Timeout | StepFailure::LockLost]), "the usual lease ran out: {late:?}");
+    assert_eq!(room.step_ops(), 1, "not sent");
+    assert_unchanged(&b, &before, "the other editor");
+    assert!(!a.s.doc.last_section.landscape);
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after the late steps");
 }
 
 /// Review M-11, G-3: a blob another editor cannot read yet is waited for and tried again, never
