@@ -993,6 +993,29 @@ fn first_listed(e: &Ed) -> Option<usize> {
 }
 // W4b end.
 
+/// After a seed's last settle: count the steps that ran at a later pump (the W4a rows of the first
+/// two editors, the W4b rows of any), failing the sweep on an error from one, and check that every
+/// list a paragraph names is defined.
+fn count_later_steps(refs: &mut [&mut Ed], seed: u64, ran: &mut [usize], w4b_run: &mut Vec<&'static str>) {
+    for (i, e) in refs.iter_mut().enumerate() {
+        for r in e.le.take_step_ran() {
+            if i < 2 {
+                tally(ran, seed, &r.command, &r.params, &r.result);
+            }
+            if let Some(id) = W4B_ROWS.iter().find(|row| **row == r.command) {
+                assert!(r.result.is_ok(), "seed {seed}: {id} failed when it ran: {:?}", r.result);
+                w4b_run.push(id);
+            }
+        }
+        let n = &e.s.doc.numbering;
+        for p in e.s.doc.body.iter().filter_map(|b| b.as_para()) {
+            if let Some(r) = p.props.numbering.filter(|r| r.num != 0) {
+                assert!(n.num(r.num).is_some(), "seed {seed}: a paragraph names list {} that nobody defined", r.num);
+            }
+        }
+    }
+}
+
 /// W1-7, merge plan step 13 (the sweep under craft-live's relay): sequences of steps by two
 /// holders, with two other editors typing between and during them, then a late joiner: every
 /// editor and the saver's file end up the same. Seeds from `WORDCRAFT_STEP_SEEDS` (a count), 12
@@ -1015,7 +1038,7 @@ fn step_sequences_with_typing_converge() {
         let mut rng = Rng(seed);
         let mut steps = 0;
         // W4b begin
-        let mut w4b_run: Vec<&str> = Vec::new();
+        let mut w4b_run: Vec<&'static str> = Vec::new();
         let mut w4b_after: Option<(usize, &str, &str)> = None;
         // W4b end.
         for _ in 0..40 {
@@ -1106,23 +1129,7 @@ fn step_sequences_with_typing_converge() {
         // Steps that ran at a later pump: counted, and an error in one of them fails the sweep.
         assert_all_same(&mut refs, 4, &format!("seed {seed}"));
         // W4b begin
-        for (i, e) in refs.iter_mut().enumerate() {
-            for r in e.le.take_step_ran() {
-                if i < 2 {
-                    tally(&mut ran, seed, &r.command, &r.params, &r.result);
-                }
-                if let Some(id) = W4B_ROWS.iter().find(|row| **row == r.command) {
-                    assert!(r.result.is_ok(), "seed {seed}: {id} failed when it ran: {:?}", r.result);
-                    w4b_run.push(id);
-                }
-            }
-            let n = &e.s.doc.numbering;
-            for p in e.s.doc.body.iter().filter_map(|b| b.as_para()) {
-                if let Some(r) = p.props.numbering.filter(|r| r.num != 0) {
-                    assert!(n.num(r.num).is_some(), "seed {seed}: a paragraph names list {} that nobody defined", r.num);
-                }
-            }
-        }
+        count_later_steps(&mut refs, seed, &mut ran, &mut w4b_run);
         for id in w4b_run {
             *w4b_count.entry(id).or_insert(0usize) += 1;
         }
