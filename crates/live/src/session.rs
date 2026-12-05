@@ -1537,7 +1537,14 @@ impl<H: Hub> LiveEditing<H> {
         } else {
             // Refused at its turn (read-only, the link down): its failure is its one event,
             // with no notice of W1's own (review P-6, G-7).
-            let why = if self.editable() { StepFailure::Unavailable } else { StepFailure::LinkLost };
+            let why = if self.editable() {
+                StepFailure::Unavailable
+            } else if !self.core.live().connected() {
+                // Design 4.1's offline text, as craft-live's own `Offline` (review m-4).
+                StepFailure::Offline
+            } else {
+                StepFailure::LinkLost
+            };
             let _ = self.report(&id, &params, why);
         }
         true
