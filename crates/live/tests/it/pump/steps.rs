@@ -16,6 +16,9 @@ use wordcraft_live::{BlobNotice, Class, OwnPhase, StepFailure, StepOutcome, Step
 
 use super::*;
 
+// W4c: table and picture steps.
+mod w4c;
+
 /// An editor of a room with steps.
 type Ed = super::Ed<Lossy>;
 
