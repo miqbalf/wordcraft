@@ -21,6 +21,7 @@ pub use items::{
 };
 use items::{cover_page, date_time, drop_cap, drop_cap_off, field, page_number, symbol};
 pub(crate) use links::link_look;
+pub use links::needs_step as link_needs_step;
 use links::{bookmark, delete_bookmark, link, link_targets};
 pub use links::{bookmark_name_ok, bookmark_range, bookmark_span};
 pub use objects::{base64_decode, base64_encode};

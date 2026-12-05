@@ -184,6 +184,7 @@ impl Session {
             live_undo: None,
             live_doc: None,
             live_awaits: None,
+            live_step: false,
         }
     }
 }

@@ -306,6 +306,7 @@ impl Session {
             live_undo: _,
             live_doc: _,
             live_awaits: _,
+            live_step: _,
             #[cfg(not(target_arch = "wasm32"))]
                 recovery: _,
         } = self;

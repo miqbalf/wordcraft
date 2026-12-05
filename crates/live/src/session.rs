@@ -1074,7 +1074,11 @@ impl<H: Hub> LiveEditing<H> {
     /// given back. While another editor's step runs it waits ([`LiveEditing::step_waiting`]) and
     /// runs once that is done. Undo and Redo of a step run as a step too.
     pub fn run(&mut self, session: &mut Session, id: &str, params: &Value) -> Result<Value, CmdError> {
-        let class = self.class(id);
+        let mut class = self.class(id);
+        // W4d: a link that needs more than the body runs as a step.
+        if self.link_runs_as_step(session, id, params) {
+            class = Class::Step;
+        }
         if class.is_step() && self.editable() && !self.steps_available() && self.core.live().step_caps().is_some() {
             // The room said it takes no steps now: the failure is the report, worded by the
             // window with the room's reason ([`LiveEditing::steps_off`]), shown once (Q-4).
@@ -1111,6 +1115,15 @@ impl<H: Hub> LiveEditing<H> {
             }
         }
         result
+    }
+
+    /// Whether `insert.link` runs as a step now (W4d): it is shared (a character property) unless
+    /// it needs more than the body ([`wordcraft_engine::cmd::insert::link_needs_step`]: the
+    /// `Hyperlink` style is missing, or a heading link adds its hidden bookmark), and only while
+    /// the room takes steps. Otherwise the link stays shared (its look is direct formatting where
+    /// the style is missing).
+    fn link_runs_as_step(&self, session: &Session, id: &str, params: &Value) -> bool {
+        id == "insert.link" && self.editable() && self.steps_available() && wordcraft_engine::cmd::insert::link_needs_step(session, params)
     }
 
     /// Share the edits the session made since the last flush, and run the Undo and Redo it
@@ -1691,7 +1704,9 @@ impl<H: Hub> LiveEditing<H> {
                 return Err(CmdError::Disabled(StepFailure::TargetGone.code().to_owned()));
             };
             lock_probe(&self.side.probe).armed = true;
+            session.set_live_step(true);
             let r = session.run(&id, &params);
+            session.set_live_step(false);
             // The values (and their uploads) before the send, so craft-live's fence check sees
             // the time they took (review m-2). From the first edit's `before` and the batch's
             // command, as `local` has them; none when the command made no edit (review R2-3).

@@ -277,6 +277,9 @@ pub struct Session {
     /// A caret a peer's split left at the end of a paragraph part, waiting for this window's
     /// own text (that part's id, the text) to come back after it (see `Session::apply_remote`).
     live_awaits: Option<(u64, String)>,
+    /// Set by the live step driver while it runs one command under the step lock
+    /// ([`Session::set_live_step`]): what only a step may do (add a style) is allowed then.
+    live_step: bool,
 }
 
 impl Session {

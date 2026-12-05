@@ -16,6 +16,11 @@ use wordcraft_live::{BlobNotice, Class, OwnPhase, StepFailure, StepOutcome, Step
 
 use super::*;
 
+// W4d begin
+#[path = "steps_w4d.rs"]
+mod w4d;
+// W4d end.
+
 // W4a: page setup and page numbers.
 mod layout;
 

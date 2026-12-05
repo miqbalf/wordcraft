@@ -140,6 +140,20 @@ pub const STEP: &[&str] = &[
     "picture.style",
     "picture.effects",
     // W4d: styles, links, fields, header and footer presets.
+    // (insert.header, insert.footer, styles.create and styles.modify are W1's rows above; the slow
+    // references.* ones are in STEP_SLOW. `insert.link` is Shared; the live session runs it as a
+    // step only when `link_needs_step` says so. `format.charStyle` is shared: see SHAREABLE.)
+    "styles.rename",
+    "styles.delete",
+    "styles.updateToMatch",
+    "insert.bookmark",
+    "insert.field",
+    "insert.dateField",
+    "insert.pageField",
+    "insert.removeHeader",
+    "insert.removeFooter",
+    // (layout.differentFirstPage, differentOddEven and linkToPrevious are in the W4a block above.)
+    // W4d end.
 ];
 
 /// Steps whose command lays the whole document out, or updates every field: they get the long

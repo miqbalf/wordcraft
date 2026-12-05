@@ -17,8 +17,8 @@
 ///
 /// Left out, because what they change is not shared in phase 1: inline objects other than body
 /// pictures (shapes, fields, equations, bookmarks, note and comment marks), media, numbering definitions
-/// (bullets and numbering), notes, comments, tracked changes, headers and footers, character
-/// styles (they may add a style definition), the Clipboard pane's pastes, and any table edit.
+/// (bullets and numbering), notes, comments, tracked changes, headers and footers, creating a character
+/// style (a step; applying one is shared), the Clipboard pane's pastes, and any table edit.
 ///
 /// Some shared commands have options that reach outside the body. The safety net in `local.rs`
 /// refuses and puts back those edits, with a notice: a Replace whose match holds a field or
@@ -179,6 +179,9 @@ pub const SHAREABLE: &[&str] = &[
     // character and paragraph formatting picked up in this document.
     "edit.pasteOptions",
     "edit.pasteFormat",
+    // W4d: a character style the document has is a character property (its id), as a paragraph
+    // style is a paragraph one; it adds no style definition (the command refuses an unknown one).
+    "format.charStyle",
     // History, owned by the live layer while live.
     "edit.undo",
     "edit.redo",
