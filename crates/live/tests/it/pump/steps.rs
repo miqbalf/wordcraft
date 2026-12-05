@@ -918,13 +918,18 @@ const SEQUENCE: &[(&str, &str)] = &[
     ("references.footnote", r#"{"text": "A note"}"#),
     ("insert.bookmark", r#"{"name": "seq"}"#),
     ("layout.break", r#"{"kind": "page"}"#),
-    // W4b: lists.
+    // W4b begin
     ("para.multilevel", "{}"),
     ("para.restartNumbering", "{}"),
     ("para.setNumberingValue", r#"{"value": 7}"#),
     ("list.multilevelPreset", r#"{"preset": "headings"}"#),
     // W4b end.
 ];
+
+// W4b begin
+/// The list rows of [`SEQUENCE`]: each must run at least once over the seeds of the sweep.
+const W4B_ROWS: &[&str] = &["para.multilevel", "para.restartNumbering", "para.setNumberingValue", "list.multilevelPreset"];
+// W4b end.
 
 /// W1-7, merge plan step 13 (the sweep under craft-live's relay): sequences of steps by two
 /// holders, with two other editors typing between and during them, then a late joiner: every
@@ -934,6 +939,9 @@ const SEQUENCE: &[(&str, &str)] = &[
 fn step_sequences_with_typing_converge() {
     let seeds: u64 = std::env::var("WORDCRAFT_STEP_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(12);
     let from: u64 = std::env::var("WORDCRAFT_STEP_SEED_FROM").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    // W4b begin
+    let mut w4b_count: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    // W4b end.
     for seed in from..seeds {
         let room = Room::new(&["Alpha beta", "Gamma", "Delta epsilon", ""]);
         let mut eds: Vec<Ed> = ["alice", "bob", "carol", "dan", SERVICE_UID].iter().map(|u| room.open(u)).collect();
@@ -943,17 +951,38 @@ fn step_sequences_with_typing_converge() {
         }
         let mut rng = Rng(seed);
         let mut steps = 0;
+        // W4b begin
+        let mut w4b_run: Vec<&str> = Vec::new();
+        // W4b end.
         for _ in 0..40 {
             let k = rng.below(4);
             let e = &mut eds[k];
             match rng.below(5) {
                 0 if k < 2 => {
-                    let (id, params) = SEQUENCE[rng.below(SEQUENCE.len())];
+                    let (mut id, mut params) = SEQUENCE[rng.below(SEQUENCE.len())];
                     let para = rng.below(e.s.doc.body.len());
                     if e.s.doc.body[para].as_para().is_some() {
                         e.caret(para, 0);
                     }
-                    let _ = e.le.run(&mut e.s, id, &serde_json::from_str(params).unwrap());
+                    // W4b begin
+                    if matches!(id, "para.restartNumbering" | "para.setNumberingValue") {
+                        // These need the caret in a list paragraph: go to one, or number this one.
+                        let listed = e.s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.props.numbering.is_some_and(|n| n.num != 0)));
+                        match listed {
+                            Some(i) => e.caret(i, 0),
+                            None => (id, params) = ("para.numbering", "{}"),
+                        }
+                    }
+                    // W4b end.
+                    let r = e.le.run(&mut e.s, id, &serde_json::from_str(params).unwrap());
+                    // W4b begin
+                    if W4B_ROWS.contains(&id) {
+                        let v = r.as_ref().unwrap_or_else(|err| panic!("seed {seed}: {id} failed to run: {err:?}"));
+                        if !is_pending(v) {
+                            w4b_run.push(id);
+                        }
+                    }
+                    // W4b end.
                     steps += 1;
                 }
                 1 | 2 => {
@@ -979,7 +1008,33 @@ fn step_sequences_with_typing_converge() {
         settle(&room, &mut refs);
         assert!(room.step_ops() > 0, "seed {seed}: steps ran");
         assert_all_same(&mut refs, 4, &format!("seed {seed}"));
+        // W4b begin
+        for e in refs.iter_mut() {
+            for ran in e.le.take_step_ran() {
+                if let Some(id) = W4B_ROWS.iter().find(|r| **r == ran.command) {
+                    assert!(ran.result.is_ok(), "seed {seed}: {id} failed when it ran: {:?}", ran.result);
+                    w4b_run.push(id);
+                }
+            }
+            let n = &e.s.doc.numbering;
+            for p in e.s.doc.body.iter().filter_map(|b| b.as_para()) {
+                if let Some(r) = p.props.numbering.filter(|r| r.num != 0) {
+                    assert!(n.num(r.num).is_some(), "seed {seed}: a paragraph names list {} that nobody defined", r.num);
+                }
+            }
+        }
+        for id in w4b_run {
+            *w4b_count.entry(id).or_insert(0usize) += 1;
+        }
+        // W4b end.
     }
+    // W4b begin
+    if seeds.saturating_sub(from) >= 40 {
+        for id in W4B_ROWS {
+            assert!(w4b_count.get(id).copied().unwrap_or(0) > 0, "no seed ran {id}: {w4b_count:?}");
+        }
+    }
+    // W4b end.
 }
 
 /// W2 addition: a table's stable id is the same on every editor and stays with the table when
@@ -1451,5 +1506,6 @@ fn a_settings_step_keeps_track_changes_in_a_tracked_file() {
     assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after a settings step");
 }
 
-// W4b: lists.
+// W4b begin
 mod w4b_lists;
+// W4b end.

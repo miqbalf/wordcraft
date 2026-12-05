@@ -71,10 +71,10 @@ fn select(e: &mut Ed, from: usize, to: usize) {
 const WAVE: &[(&str, &str, Option<&str>, &[&str])] = &[
     ("para.bullets", "{}", None, &["\u{2022}", "\u{2022}", "\u{2022}"]),
     ("para.numbering", r#"{"kind": "lowerRoman"}"#, None, &["i.", "ii.", "iii."]),
-    ("para.multilevel", "{}", None, &[]),
+    ("para.multilevel", "{}", None, &["1.", "2.", "3."]),
     ("para.restartNumbering", "{}", Some("para.numbering"), &["1.", "1.", "2."]),
     ("para.setNumberingValue", r#"{"value": 7}"#, Some("para.numbering"), &["1.", "7.", "8."]),
-    ("list.multilevelPreset", r#"{"preset": "headings"}"#, None, &[]),
+    ("list.multilevelPreset", r#"{"preset": "headings"}"#, None, &["1", "2", "3"]),
 ];
 
 /// Design 7.3: for every list command, the holder runs it while two peers type before, during and
@@ -117,11 +117,7 @@ fn list_steps_converge_while_two_peers_type() {
         let t = texts(&a.s.doc).join("|");
         assert!(["b1", "b2", "b3", "c1", "c2", "c3"].iter().all(|w| t.contains(w)), "{id}: every keystroke is kept: {t}");
         assert_numbering_same(&mut [&mut a, &mut b, &mut c, &mut saver], 3, id);
-        if !want.is_empty() {
-            assert_eq!(labels(&b.s.doc), *want, "{id}: the numbers");
-        } else {
-            assert!(labels(&b.s.doc).iter().any(|l| l != "-"), "{id}: something is numbered: {:?}", labels(&b.s.doc));
-        }
+        assert_eq!(labels(&b.s.doc), *want, "{id}: the numbers");
     }
 }
 
@@ -143,7 +139,8 @@ fn two_peers_creating_lists_at_once_never_share_a_numbering_id() {
     ];
     for (i, (first, p1)) in makers.iter().enumerate() {
         for (j, (second, p2)) in makers.iter().enumerate() {
-            let what = format!("{first} then {second}");
+            // Bob asks first, so his command runs first and Alice's second.
+            let what = format!("Bob {second}, then Alice {first}");
             let room = Room::new(&["One", "Two", "Three", "Four"]);
             let (mut a, mut b, mut c, mut saver) = (room.open("alice"), room.open("bob"), room.open("carol"), room.open(SERVICE_UID));
             settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
@@ -171,10 +168,18 @@ fn two_peers_creating_lists_at_once_never_share_a_numbering_id() {
             let (la, lb) = (labels(&a.s.doc)[0].clone(), labels(&a.s.doc)[2].clone());
             assert_ne!(la, "-", "{what}: Alice's paragraph is numbered");
             assert_ne!(lb, "-", "{what}: Bob's paragraph is numbered");
-            if i == j && (i == 0 || i == 3) {
-                // Plain bullets, or one preset (its list is linked to the Heading styles), asked
-                // twice may be one list: no new id is needed.
+            if i == 0 && j == 0 {
+                // Plain bullets asked twice may join one list: no new id is needed.
                 assert!(pa.is_some() && pb.is_some(), "{what}: both bulleted");
+            } else if i == 3 && j == 3 {
+                // A preset always makes a new list and relinks Heading 1-9 to it, so the later
+                // preset (Alice's) owns both paragraphs and the earlier list is left unused.
+                assert!(ids.len() >= file_lists + 2, "{what}: two lists were made: {ids:?}");
+                assert_eq!(pa.map(|n| n.num), pb.map(|n| n.num), "{what}: both headings show one list");
+                let heading =
+                    a.s.doc.styles.resolve_para(&wordcraft_doc::props::ParaProps { style: Some("Heading1".into()), ..Default::default() }).numbering;
+                assert_eq!(heading.map(|n| n.num), pa.map(|n| n.num), "{what}: Heading 1 links to the list the paragraphs show");
+                assert_eq!(pa.map(|n| n.num), ids.iter().max().copied(), "{what}: the later preset's list, the newest id");
             } else {
                 assert_ne!(pa.map(|n| n.num), pb.map(|n| n.num), "{what}: two lists, two ids");
                 assert!(ids.len() >= file_lists + 2, "{what}: both definitions are in the document: {ids:?}");
@@ -332,4 +337,118 @@ fn a_file_with_lists_takes_new_ones_without_taking_its_ids() {
     // A list kind the file has is joined, as the editor does outside live; any other is new.
     assert!(num(&b, plain).is_some(), "the multilevel list is numbered");
     assert!(num(&b, last).is_some(), "the bullet is numbered");
+}
+
+/// After a refused Undo (`eds[0]` is the holder): nothing was sent or changed, the refusal says
+/// it is the list that conflicts, and every editor and the saver's file agree.
+fn assert_refused(room: &Room, ops: usize, eds: &mut [&mut Ed], saver: usize, what: &str) {
+    assert_eq!(room.step_ops(), ops, "{what}: nothing was sent");
+    assert_eq!(eds[0].le.take_step_failures(), vec![StepFailure::UndoConflict { kind: "lists" }], "{what}: refused, as a list conflict");
+    assert_numbering_same(eds, saver, what);
+}
+
+/// Review I-1, scenario A: Bob's bullets join Alice's new list (a body edit that writes no
+/// numbering key). Alice's Undo would remove the list Bob's paragraph shows, so it is refused.
+#[test]
+fn undo_of_a_list_another_peer_joined_is_refused() {
+    let room = Room::new(&["One", "Two", "Three"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    a.caret(0, 0);
+    assert!(a.run("para.bullets", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let lists = list_ids(&a.s.doc).len();
+    b.caret(1, 0);
+    assert!(b.run("para.bullets", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(list_ids(&b.s.doc).len(), lists, "Bob joined Alice's list: no new definition");
+    assert_eq!(labels(&b.s.doc), ["\u{2022}", "\u{2022}", "-"]);
+    let ops = room.step_ops();
+    let _ = a.run("edit.undo", json!({}));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_refused(&room, ops, &mut [&mut a, &mut b, &mut saver], 2, "scenario A");
+    assert_eq!(labels(&b.s.doc), ["\u{2022}", "\u{2022}", "-"], "both bullets stay");
+}
+
+/// Review I-1, scenario B: Bob presses Enter at the end of Alice's list item; the new empty
+/// paragraph carries her list and no text of his is typed. Her Undo is refused.
+#[test]
+fn undo_of_a_list_with_a_new_paragraph_in_it_is_refused() {
+    let room = Room::new(&["One", "Two"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    a.caret(0, 0);
+    assert!(a.run("para.numbering", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    b.end_of(0);
+    assert!(b.run("text.newParagraph", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(texts(&b.s.doc), ["One", "", "Two"]);
+    assert_ne!(labels(&b.s.doc)[1], "-", "the new paragraph is in the list");
+    let ops = room.step_ops();
+    let _ = a.run("edit.undo", json!({}));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_refused(&room, ops, &mut [&mut a, &mut b, &mut saver], 2, "scenario B");
+}
+
+/// Undo and Redo of one list command run after `setup` (selection: all paragraphs, or the caret
+/// in paragraph 1 when `caret`): one step op each, the same on every editor and in the saved file.
+fn undo_redo_roundtrip(id: &str, params: Value, setup: Option<(&str, Value)>, caret: bool) {
+    let room = Room::new(&["One", "Two", "Three"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    select(&mut a, 0, 2);
+    if let Some((first, p)) = setup {
+        assert!(a.run(first, p), "{id}: setup {first}");
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        if caret {
+            a.caret(1, 0);
+        }
+    }
+    let before = a.s.doc.clone();
+    let r = a.le.run(&mut a.s, id, &params);
+    assert!(r.is_ok(), "{id}: {r:?}");
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty(), "{id}");
+    let after = a.s.doc.clone();
+    assert!(after != before, "{id} changed the document");
+    assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, &format!("{id}: after the step"));
+    let ops = room.step_ops();
+    assert!(a.run("edit.undo", json!({})), "{id}: undo");
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(a.le.take_step_failures(), vec![], "{id}: the Undo happened");
+    assert_eq!(room.step_ops(), ops + 1, "{id}: the Undo is one step op");
+    assert_unchanged(&b, &before, &format!("{id}: undone on Bob"));
+    assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, &format!("{id}: after the Undo"));
+    assert!(a.run("edit.redo", json!({})), "{id}: redo");
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(a.le.take_step_failures(), vec![], "{id}: the Redo happened");
+    assert_eq!(room.step_ops(), ops + 2, "{id}: the Redo is one step op");
+    assert_eq!(labels(&b.s.doc), labels(&after), "{id}: Redo brings the numbers back");
+    assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, &format!("{id}: after the Redo"));
+}
+
+/// Review M-1: toggling a list off, and the list dialogs' commands, as steps with Undo and Redo.
+#[test]
+fn toggle_off_and_the_list_dialogs_undo_and_redo() {
+    undo_redo_roundtrip("para.bullets", json!({"off": true}), Some(("para.bullets", json!({}))), false);
+    undo_redo_roundtrip("para.numbering", json!({"off": true}), Some(("para.numbering", json!({}))), false);
+    undo_redo_roundtrip("list.define", json!({"levels": [{"format": "upperLetter", "text": "%1)"}]}), None, false);
+    undo_redo_roundtrip("para.defineBullet", json!({"char": "*"}), None, false);
+    undo_redo_roundtrip("para.defineNumber", json!({"format": "upperRoman", "text": "%1:", "start": 3}), None, false);
+}
+
+/// The toggled-off paragraphs show no list, and the others still see the same.
+#[test]
+fn toggling_a_list_off_shows_no_number_everywhere() {
+    let room = Room::new(&["One", "Two", "Three"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    select(&mut a, 0, 2);
+    assert!(a.run("para.numbering", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.run("para.numbering", json!({"off": true})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(labels(&b.s.doc), ["-", "-", "-"]);
+    assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, "toggled off");
 }
