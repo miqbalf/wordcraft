@@ -414,15 +414,15 @@ fn picture_steps_converge_while_two_peers_type() {
 
 /// Commands of the family that stay generic steps (covered by the sweep only), with the reason.
 const LEFT_GENERIC: &[(&str, &str)] = &[
-    // They draw the bitmap again, as `picture.border` does (a new `media/<key>` in the step:
-    // the same 4 MiB limit, the same Reset note), and are not in the §6.2 row. They run as
-    // generic steps, covered by the command sweep of the whole registry only.
-    ("picture.corrections", "redraws the bitmap, not in the 6.2 row"),
-    ("picture.color", "redraws the bitmap, not in the 6.2 row"),
-    ("picture.compress", "redraws the bitmap, not in the 6.2 row"),
-    ("picture.iconColor", "redraws the bitmap, not in the 6.2 row"),
-    ("picture.removeBackground", "redraws the bitmap, not in the 6.2 row"),
-    ("picture.transparency", "redraws the bitmap, not in the 6.2 row"),
+    // They draw the bitmap again, as `picture.border` (a Step, with its own cases) does: a new
+    // `media/<key>` in the step, the same 4 MiB limit. They are not in the 6.2 row and have no
+    // case of their own yet; they run as generic steps, covered by the registry sweep only.
+    ("picture.corrections", "kept Generic: redraws the bitmap like picture.border (same 4 MiB limit), no case of its own yet"),
+    ("picture.color", "kept Generic: redraws the bitmap like picture.border (same 4 MiB limit), no case of its own yet"),
+    ("picture.compress", "kept Generic: redraws the bitmap like picture.border (same 4 MiB limit), no case of its own yet"),
+    ("picture.iconColor", "kept Generic: redraws the bitmap like picture.border (same 4 MiB limit), no case of its own yet"),
+    ("picture.removeBackground", "kept Generic: redraws the bitmap like picture.border (same 4 MiB limit), no case of its own yet"),
+    ("picture.transparency", "kept Generic: redraws the bitmap like picture.border (same 4 MiB limit), no case of its own yet"),
     ("picture.change", "brings a new picture, not in the 6.2 row"),
     // Groups and copies of drawing objects: phase 3 (shapes and canvases), each family needs
     // its own check.
@@ -715,7 +715,8 @@ fn a_drag_whose_table_is_gone_does_nothing_and_says_so() {
     assert!(table_at(&a.s.doc).is_none(), "Bob's delete went through");
     let outcomes = a.le.take_step_outcomes();
     assert_eq!(failures(&outcomes), vec![StepFailure::TargetGone], "{outcomes:?}");
-    assert_eq!(StepFailure::TargetGone.text_key(None), wordcraft_live::failure::STEP_FAILED, "the notice the user reads");
+    assert_eq!(StepFailure::TargetGone.text_key(None), wordcraft_live::failure::STEP_TARGET_GONE, "the notice the user reads");
+    assert!(!wordcraft_live::failure::STEP_TARGET_GONE.contains("try again"), "retrying cannot help");
     assert_eq!(room.step_ops(), ops + 1, "only Bob's step was ordered");
     assert!(!room.held(), "the lock went back");
     assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "a drag at a deleted table");
@@ -901,4 +902,42 @@ fn reset_after_a_peers_redraw_restores_the_original_or_refuses() {
     assert_all_same(&mut [&mut a, &mut b, &mut late, &mut saver], 3, "after Bob's Reset");
     settle(&room, &mut [&mut a, &mut b, &mut late, &mut saver]);
     assert_eq!(shown(&saved_doc(&mut saver)), original, "and so does the saved file");
+}
+
+/// R-5: two pictures, one drawn again, the file saved and read back: Reset on the redrawn one
+/// restores its own original or refuses, and never turns it into the other picture. The other
+/// picture is untouched.
+#[test]
+fn reset_after_save_and_reopen_never_restores_another_picture() {
+    let room = Room::new(PARAS);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    prepare(&room, &mut [&mut a, &mut b, &mut saver], Setup::Picture);
+    a.end_of(1);
+    let other = wordcraft_engine::cmd::insert::base64_encode(&noise_png(8, 8));
+    assert!(a.run("insert.picture", json!({"data": other})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let original = shown(&a.s.doc);
+    assert_eq!(original.len(), 2, "two pictures");
+    select(&mut a, Sel::Picture);
+    assert!(a.run("picture.border", json!({"color": "FF0000", "width": 6})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let saved = saved_doc(&mut saver);
+    let mut s = Session::new(saved);
+    select_in(&mut s, 0);
+    let reset = s.run("picture.reset", &json!({}));
+    let now = shown(&s.doc);
+    match reset {
+        Ok(_) => assert_eq!(now[0].1, original[0].1, "Reset restored the picture's own original"),
+        Err(wordcraft_engine::CmdError::Failed(m)) => assert_eq!(m, wordcraft_engine::cmd::objects::RESET_NO_ORIGINAL),
+        Err(e) => panic!("{e:?}"),
+    }
+    assert_ne!(now[0].1, original[1].1, "never the other picture");
+    assert_eq!(now[1].1, original[1].1, "the other picture is untouched");
+}
+
+/// The picture in body paragraph `para`, selected in `s`.
+fn select_in(s: &mut Session, para: usize) {
+    let at = s.doc.body[para].as_para().unwrap().text.find('\u{FFFC}').expect("a picture");
+    s.sel = Selection { anchor: Pos::body(para, at), focus: Pos::body(para, at + '\u{FFFC}'.len_utf8()) };
 }
