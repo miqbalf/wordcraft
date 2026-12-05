@@ -19,6 +19,7 @@ fn page_setup_with_a_base_applies_only_what_changed() {
     let mut section = base.clone();
     section["marginTop"] = json!(50.0);
     section["landscape"] = json!(true);
+    (section["pageW"], section["pageH"]) = (base["pageH"].clone(), base["pageW"].clone());
     // Meanwhile another editor changed the left margin and added a footer reference.
     s.run("layout.margins", &json!({"left": 20})).unwrap();
     s.run("insert.pageNumber", &json!({"position": "bottom", "align": "center"})).unwrap();
