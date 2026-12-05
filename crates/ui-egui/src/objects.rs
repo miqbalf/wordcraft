@@ -1007,7 +1007,9 @@ pub fn key(app: &mut WordApp, key: egui::Key, m: egui::Modifiers) -> bool {
         n.at = at;
         // A key held for a long time: send what has been summed so far, so the picture moves
         // while the key is down (W4c N-1).
-        if at - n.since >= NUDGE_MAX_HOLD_MS {
+        // Not while input is kept (a peer's step, or this window's own waiting): the nudge goes
+        // once when input resumes, not as one queued nudge every 300 ms (review I-1).
+        if at - n.since >= NUDGE_MAX_HOLD_MS && !app.live_keeps_input() {
             flush_nudge(app);
         }
         return true;
@@ -1048,7 +1050,7 @@ pub fn tick_nudge(app: &mut WordApp, ctx: &egui::Context) {
     let down = ctx.input(|i| [egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::ArrowUp, egui::Key::ArrowDown].iter().any(|k| i.key_down(*k)));
     let now = crate::clock::now_ms();
     let waited = now - n.at;
-    if !down || waited >= NUDGE_DEBOUNCE_MS || now - n.since >= NUDGE_MAX_HOLD_MS {
+    if !down || waited >= NUDGE_DEBOUNCE_MS || (now - n.since >= NUDGE_MAX_HOLD_MS && !app.live_keeps_input()) {
         flush_nudge(app);
     } else {
         let until_max = NUDGE_MAX_HOLD_MS - (now - n.since);

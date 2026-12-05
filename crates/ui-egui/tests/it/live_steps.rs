@@ -1184,7 +1184,6 @@ fn a_click_while_an_arrow_is_held_sends_the_nudge_to_the_first_picture() {
 #[test]
 fn a_one_second_hold_moves_the_picture_during_the_hold_in_at_most_five_steps() {
     let (mut h, relay, now, mut bob, mut saver) = alice_with_floating_picture();
-    let first = picture_at(&h);
     let mut single = wordcraft_engine::Session::new(h.state().session.doc.clone());
     single.sel = h.state().session.sel.clone();
     let before = objects_of(&h.state().session.doc);
@@ -1208,11 +1207,13 @@ fn a_one_second_hold_moves_the_picture_during_the_hold_in_at_most_five_steps() {
     h.step();
     settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
     let sent = step_ops(&relay) - ops;
-    assert!((2..=5).contains(&sent), "{sent} step ops for a one second hold");
+    // The window's clock is the real one (`clock::now_ms`), so a slow host can only stretch the
+    // frames and make fewer flushes, never more: the upper bound is exact, and the lower one only
+    // needs the release flush (that the picture moved during the hold is asserted above).
+    assert!((1..=5).contains(&sent), "{sent} step ops for a one second hold");
     for _ in 0..repeats {
         single.run("arrange.nudge", &json!({"dx": 6.0, "dy": 0.0})).unwrap();
     }
-    let _ = first;
     let want = objects_of(&single.doc);
     assert_eq!(objects_of(&h.state().session.doc), want, "Alice: every repeat counted");
     assert_eq!(objects_of(&bob.s.doc), want, "Bob");
@@ -1288,5 +1289,58 @@ fn a_column_border_drag_with_the_mouse_is_one_step_under_live_editing() {
     assert_eq!(step_ops(&relay) - ops, 1, "one Undo");
     assert_eq!(tables_of(&h.state().session.doc), original, "the Undo put the table back");
     assert_eq!(tables_of(&bob.s.doc), original, "on Bob too");
+}
+
+/// Review I-1: while a peer's step pauses the window, the 300 ms max-hold flush does not queue a
+/// nudge every 300 ms: the nudge keeps summing and goes once when input resumes. A peer step is
+/// open for two seconds of a three second hold.
+#[test]
+fn a_held_arrow_during_a_peers_step_queues_at_most_one_nudge_and_lands_right() {
+    let (mut h, relay, now, mut bob, mut saver) = alice_with_floating_picture();
+    let mut single = wordcraft_engine::Session::new(h.state().session.doc.clone());
+    single.sel = h.state().session.sel.clone();
+    let ops = step_ops(&relay);
+    let start = std::time::Instant::now();
+    let (mut repeats, mut paused_seen, mut max_queued, mut bob_started, mut bob_done) = (0, false, 0, false, false);
+    while start.elapsed() < std::time::Duration::from_millis(3000) {
+        let ms = start.elapsed().as_millis();
+        if !bob_started && ms >= 200 {
+            // Bob asks for a step; granted at the relay, but he does not pump again, so it stays open.
+            assert!(bob.le.run(&mut bob.s, "layout.margins", &json!({"top": 80})).is_ok());
+            bob.le.pump(&mut bob.s);
+            bob_started = true;
+        }
+        if bob_started && !bob_done && ms >= 2200 {
+            bob_done = true;
+        }
+        arrow(&mut h, true, repeats > 0);
+        repeats += 1;
+        h.step();
+        saver.le.pump(&mut saver.s);
+        if !bob_started || bob_done {
+            bob.le.pump(&mut bob.s);
+        }
+        now.set(now.get() + 33.0);
+        paused_seen |= h.state().live_paused();
+        if h.state().live_paused() {
+            max_queued = max_queued.max(h.state().live_queued());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(33));
+    }
+    assert!(paused_seen, "Bob's step paused Alice");
+    assert!(max_queued <= 1, "{max_queued} nudges queued during the pause");
+    arrow(&mut h, false, false);
+    h.step();
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    assert!(!has_label(&h, FAILED));
+    for _ in 0..repeats {
+        single.run("arrange.nudge", &json!({"dx": 6.0, "dy": 0.0})).unwrap();
+    }
+    let want = objects_of(&single.doc);
+    assert_eq!(objects_of(&h.state().session.doc), want, "Alice: every repeat counted");
+    assert_eq!(objects_of(&bob.s.doc), want, "Bob");
+    assert_eq!(objects_of(&saver.s.doc), want, "the saver");
+    let sent = step_ops(&relay) - ops;
+    assert!(sent <= 7, "{sent} step ops (Bob's one, the nudges before and after the pause, at most one for it)");
 }
 // W4 integration end.

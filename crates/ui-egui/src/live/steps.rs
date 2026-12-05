@@ -1176,6 +1176,12 @@ impl WordApp {
         }
     }
 
+    /// Whether input is kept now: a peer's step pauses the window, or its own step waits for the
+    /// lock.
+    pub(crate) fn live_keeps_input(&self) -> bool {
+        matches!(&self.live, Some(LiveMode::Linked(link)) if link.step_ui.keeps_input())
+    }
+
     /// The pause gate in [`WordApp::execute`], right before the engine runs: while paused, a
     /// command that edits, or that moves the selection once something waits, is kept for the
     /// replay. `None` runs it now.

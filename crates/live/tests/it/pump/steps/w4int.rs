@@ -84,3 +84,38 @@ fn a_second_undo_after_a_redo_of_a_list_in_a_table_cell_goes_through() {
         assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, &format!("{id}: after the last undo"));
     }
 }
+
+/// Review M-2: through `run_step` itself, a command that panics or fails leaves the live-step
+/// flag clear. Commands the gate does not know run as steps (Generic), so two test commands do.
+#[test]
+fn a_step_command_that_panics_or_fails_leaves_the_live_step_flag_clear() {
+    use wordcraft_engine::{CmdError, CommandSpec, Registry};
+    let room = Room::new(&["One", "Two"]);
+    let (mut a, mut saver) = (room.open("alice"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut saver]);
+    static BOOM_RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let boom = CommandSpec::new("test.boom", "Boom", "Test", |s, _| {
+        assert!(s.in_live_step(), "the flag is set while a step command runs");
+        BOOM_RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+        panic!("a step command panicked");
+    });
+    let fail = CommandSpec::new("test.fail", "Fail", "Test", |s, _| {
+        assert!(s.in_live_step(), "the flag is set while a step command runs");
+        Err(CmdError::Failed("a step command failed".into()))
+    });
+    a.s.registry = std::sync::Arc::new(Registry::new(vec![boom, fail]));
+    assert!(wordcraft_live::class_of(&a.s.registry, "test.fail").is_step());
+    // The error path: the flag is clear once the step has run.
+    let _ = a.le.run(&mut a.s, "test.fail", &json!({}));
+    settle(&room, &mut [&mut a, &mut saver]);
+    assert!(!a.s.in_live_step(), "an erroring step command leaves the flag clear");
+    // The panic path.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = a.le.run(&mut a.s, "test.boom", &json!({}));
+        settle(&room, &mut [&mut a, &mut saver]);
+    }));
+    // The engine may catch the panic itself or let it through: either way the flag is clear.
+    let _ = r;
+    assert!(BOOM_RAN.load(std::sync::atomic::Ordering::SeqCst), "the command ran, as a step, and panicked");
+    assert!(!a.s.in_live_step(), "a panicking step command leaves the flag clear");
+}
