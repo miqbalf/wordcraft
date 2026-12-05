@@ -122,6 +122,7 @@ pub use gate::{Class, class_of, kind_of};
 pub use map::{RECOVERED_STYLE, RECOVERED_STYLE_ID, assign_seed_pids, seed_blocks, seed_ids, write_pids};
 #[cfg(feature = "test-util")]
 pub use session::CheckpointDocError;
+pub use session::LiveStepGuard;
 pub use session::{
     Access, ENDED_KIND, LIST_AND, LiveEditing, LiveFail, LiveNotice, LiveStatus, NOT_PASTED, NOTICE_KIND, PASTE_ITEM_CONTEXT, PASTE_REFUSED,
     PASTED_AS_TEXT, PASTED_ITEMS, PASTED_WITHOUT_FORMATTING, PICTURE_SHRUNK, PasteNotice, Peer, REPLACE_REFUSED, SAVED_KIND, SERVICE_UID,

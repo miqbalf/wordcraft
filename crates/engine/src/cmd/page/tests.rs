@@ -460,3 +460,31 @@ fn page_number_format_keeps_or_clears_the_start() {
     assert_eq!(back["pageNumFormat"], "decimal");
     assert_eq!(back["pageNumStart"], 1);
 }
+
+/// R1-2: the orientation follows the sides only when the sides or the flag are among the changed
+/// fields; a section whose flag disagrees with its sides keeps the flag through an unrelated
+/// change such as a margin, with or without a `base`.
+#[test]
+fn page_setup_keeps_a_flag_that_disagrees_with_its_sides_through_an_unrelated_change() {
+    let mut s = doc();
+    with_sect(&mut s, |x| x.landscape = true).unwrap();
+    let (before, base) = (sect(&s), serde_json::to_value(sect(&s)).unwrap());
+    assert!(before.landscape && before.page_w < before.page_h, "portrait sides, landscape flag");
+    let mut section = base.clone();
+    section["marginTop"] = json!(50.0);
+    s.run("layout.pageSetup", &json!({"section": section, "base": base})).unwrap();
+    let x = sect(&s);
+    assert_eq!((x.margin_top, x.landscape), (50.0, true), "with a base: the margin changed, the flag stays");
+    s.run("layout.pageSetup", &json!({"section": section})).unwrap();
+    assert!(sect(&s).landscape, "without a base: the flag stays");
+    // Changing the sides does derive it.
+    section["pageW"] = json!(300.0);
+    section["pageH"] = json!(700.0);
+    s.run("layout.pageSetup", &json!({"section": section, "base": base})).unwrap();
+    assert!(!sect(&s).landscape, "a changed side turns the flag with the sides");
+    let mut wide = serde_json::to_value(sect(&s)).unwrap();
+    let was = wide.clone();
+    (wide["pageW"], wide["pageH"]) = (json!(700.0), json!(300.0));
+    s.run("layout.pageSetup", &json!({"section": wide, "base": was})).unwrap();
+    assert!(sect(&s).landscape);
+}

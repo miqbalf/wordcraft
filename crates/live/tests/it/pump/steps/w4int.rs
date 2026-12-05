@@ -1,0 +1,86 @@
+//! W4 integration lane: tests for the follow-ups parked by the lane reviews.
+
+use super::*;
+
+/// The paragraph of cell (0, 0) of the body table, at the start.
+fn in_first_cell(e: &mut Ed) {
+    let t = e.s.doc.body.iter().position(|b| b.as_para().is_none() && b.as_table().is_some()).expect("a table") as u32;
+    e.s.sel = Selection::caret(Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![t, 0, 0, 0]), 0));
+}
+
+/// Whether any paragraph of the body's first table is in a list.
+fn cell_in_list(doc: &Document) -> bool {
+    doc.body
+        .iter()
+        .filter_map(|b| b.as_table())
+        .any(|_| doc.para(wordcraft_doc::StoryRef::Body, &first_cell_path(doc)).is_some_and(|p| p.props.numbering.is_some_and(|n| n.num != 0)))
+}
+
+fn first_cell_path(doc: &Document) -> wordcraft_doc::Path {
+    let t = doc.body.iter().position(|b| b.as_table().is_some()).expect("a table") as u32;
+    wordcraft_doc::Path(vec![t, 0, 0, 0])
+}
+
+/// W4d N-1: the live-step flag is cleared by a guard, so a panic inside the command cannot leave
+/// it set for the next command.
+#[test]
+fn a_panic_inside_a_step_command_leaves_the_live_step_flag_clear() {
+    let room = Room::new(&["One", "Two"]);
+    let mut a = room.open("alice");
+    let mut saver = room.open(SERVICE_UID);
+    settle(&room, &mut [&mut a, &mut saver]);
+    assert!(!a.s.in_live_step(), "clear to begin with");
+    {
+        let mut g = wordcraft_live::LiveStepGuard::on(&mut a.s);
+        assert!(g.in_live_step(), "set while the guard lives");
+        let _ = &mut *g;
+    }
+    assert!(!a.s.in_live_step(), "cleared when the guard is dropped");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let g = wordcraft_live::LiveStepGuard::on(&mut a.s);
+        assert!(g.in_live_step());
+        panic!("a command panicked");
+    }));
+    assert!(result.is_err());
+    assert!(!a.s.in_live_step(), "a panic does not leave the flag set");
+}
+
+/// W4b nit: Undo, Redo and a second Undo of a list in a table cell: every one goes through
+/// (never refused), and every editor and the saver's file agree after each.
+#[test]
+fn a_second_undo_after_a_redo_of_a_list_in_a_table_cell_goes_through() {
+    for id in ["para.bullets", "para.numbering"] {
+        let room = Room::new(&["One", "Two"]);
+        let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        a.caret(1, 0);
+        assert!(a.run("insert.table", json!({"rows": 2, "cols": 2})));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        in_first_cell(&mut a);
+        assert!(a.run(id, json!({})), "{id}");
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        assert!(cell_in_list(&b.s.doc), "{id}: the list reached Bob");
+        for round in 1..=2 {
+            let ops = room.step_ops();
+            assert!(a.run("edit.undo", json!({})), "{id}: undo {round}");
+            settle(&room, &mut [&mut a, &mut b, &mut saver]);
+            assert_eq!(a.le.take_step_failures(), vec![], "{id}: undo {round} is not refused");
+            assert_eq!(room.step_ops(), ops + 1, "{id}: undo {round} went out");
+            assert!(!cell_in_list(&a.s.doc) && !cell_in_list(&b.s.doc), "{id}: undo {round} took the list off");
+            assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, &format!("{id}: after undo {round}"));
+            let ops = room.step_ops();
+            assert!(a.run("edit.redo", json!({})), "{id}: redo {round}");
+            settle(&room, &mut [&mut a, &mut b, &mut saver]);
+            assert_eq!(a.le.take_step_failures(), vec![], "{id}: redo {round} is not refused");
+            assert_eq!(room.step_ops(), ops + 1, "{id}: redo {round} went out");
+            assert!(cell_in_list(&a.s.doc) && cell_in_list(&b.s.doc), "{id}: redo {round} brought the list back");
+            assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, &format!("{id}: after redo {round}"));
+        }
+        // The last word: an Undo after the second Redo.
+        assert!(a.run("edit.undo", json!({})), "{id}: last undo");
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        assert_eq!(a.le.take_step_failures(), vec![], "{id}: the last undo is not refused");
+        assert!(!cell_in_list(&b.s.doc));
+        assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, &format!("{id}: after the last undo"));
+    }
+}

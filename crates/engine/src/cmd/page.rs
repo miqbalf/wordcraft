@@ -42,15 +42,28 @@ pub fn specs() -> Vec<CommandSpec> {
             .pure(),
         CommandSpec::new("layout.fitOnePage", "Fit One Page", "Layout › Page Setup", fit_page::fit_one_page)
             .params(r#"{"maxDeltaPt"?: pt (default: 2.0), "stepPt"?: pt (default: the built-in discrete candidate table; when given, up to 20 fine steps), "adjustSpacing"?: bool (default: true)}"#),
+        // API and agent callers that pass `section` must also pass `base`, the section they
+        // read it from. Without it the whole section replaces what is there when the command
+        // runs, and under live editing that can undo another editor's step that landed between
+        // the caller's read and the run. (`LiveEditing::run` adds `base` itself from the section
+        // at call time, which is only right when the caller read the section just before; the
+        // Page Setup dialog does not pass `section`, it sends the changed fields as `base`/`section`
+        // in one call.)
         CommandSpec::new("layout.pageSetup", "Page Setup", "Layout › Page Setup", |s, v| {
             if let Some(props) = v.get("section") {
                 let mut new: SectionProps = serde_json::from_value(props.clone()).map_err(|e| CmdError::Params(e.to_string()))?;
-                validate_section(&mut new)?;
+                // Whether the sides or the flag are among what the caller changes: only then
+                // does the orientation follow the sides (R1-2); a section whose flag disagrees
+                // with its sides keeps the flag through an unrelated change such as a margin.
+                let now = sect(s);
+                let sides_changed = new.page_w != now.page_w || new.page_h != now.page_h || new.landscape != now.landscape;
+                validate_section(&mut new, sides_changed)?;
                 // With `base` (the section the caller started from) only the fields that differ
                 // from it are applied, onto the section as it stands now: a step that waited for
                 // its lock must not put back what another editor changed meanwhile (a header or
                 // footer reference, a margin).
                 let Some(base) = v.get("base") else { return with_sect(s, |x| *x = new.clone()) };
+                let orientation_keys = ["pageW", "pageH", "landscape"];
                 serde_json::from_value::<SectionProps>(base.clone()).map_err(|e| CmdError::Params(format!("base: {e}")))?;
                 let (Some(want), Some(was)) = (props.as_object(), base.as_object()) else {
                     return Err(CmdError::Params("section and base must be objects".into()));
@@ -58,18 +71,21 @@ pub fn specs() -> Vec<CommandSpec> {
                 let bad = std::cell::RefCell::new(None);
                 let result = with_sect(s, |x| {
                     let Ok(Value::Object(mut now)) = serde_json::to_value(&*x) else { return };
+                    let mut derive = false;
                     for (k, val) in want {
                         if was.get(k) != Some(val) {
                             now.insert(k.clone(), val.clone());
+                            derive |= orientation_keys.contains(&k.as_str());
                         }
                     }
                     for k in was.keys() {
                         if !want.contains_key(k) {
                             now.remove(k);
+                            derive |= orientation_keys.contains(&k.as_str());
                         }
                     }
                     match serde_json::from_value::<SectionProps>(Value::Object(now)) {
-                        Ok(mut merged) => match validate_section(&mut merged) {
+                        Ok(mut merged) => match validate_section(&mut merged, derive) {
                             Ok(()) => *x = merged,
                             Err(e) => *bad.borrow_mut() = Some(e),
                         },
@@ -446,7 +462,11 @@ pub fn columns_preset_at(s: &Session) -> Option<&'static str> {
 /// Checks a whole section handed to `layout.pageSetup` by the rules of Size, Margins, Columns,
 /// Line Numbers, Footnotes and Page Borders: a non-finite number or margins that leave no room
 /// for text is an error; the rest is clamped to the ranges those commands use.
-fn validate_section(x: &mut SectionProps) -> Result<(), CmdError> {
+///
+/// `derive_landscape` says whether the orientation follows the sides (as in Size): only when the
+/// sides or the flag are among the changed fields, so an unrelated change keeps a flag that
+/// disagrees with its sides.
+fn validate_section(x: &mut SectionProps, derive_landscape: bool) -> Result<(), CmdError> {
     let bad = |what: &str| CmdError::Params(format!("section: {what} must be a finite number"));
     let finite = [x.page_w, x.page_h, x.margin_top, x.margin_bottom, x.margin_left, x.margin_right, x.header, x.footer, x.gutter, x.columns.space];
     if finite.iter().any(|n| !n.is_finite()) {
@@ -467,7 +487,7 @@ fn validate_section(x: &mut SectionProps) -> Result<(), CmdError> {
     x.page_w = x.page_w.clamp(MIN_PAGE_SIDE, MAX_PAGE_SIDE);
     x.page_h = x.page_h.clamp(MIN_PAGE_SIDE, MAX_PAGE_SIDE);
     // Like Size, the orientation follows the sides.
-    if x.page_w != x.page_h {
+    if derive_landscape && x.page_w != x.page_h {
         x.landscape = x.page_w > x.page_h;
     }
     x.margin_top = x.margin_top.max(0.0);

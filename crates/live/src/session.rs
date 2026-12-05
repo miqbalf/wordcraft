@@ -1704,9 +1704,8 @@ impl<H: Hub> LiveEditing<H> {
                 return Err(CmdError::Disabled(StepFailure::TargetGone.code().to_owned()));
             };
             lock_probe(&self.side.probe).armed = true;
-            session.set_live_step(true);
-            let r = session.run(&id, &params);
-            session.set_live_step(false);
+            // The guard clears the flag when the command ends, even by a panic (W4d N-1).
+            let r = LiveStepGuard::on(session).run(&id, &params);
             // The values (and their uploads) before the send, so craft-live's fence check sees
             // the time they took (review m-2). From the first edit's `before` and the batch's
             // command, as `local` has them; none when the command made no edit (review R2-3).
@@ -2188,4 +2187,36 @@ pub(crate) fn fill_body(doc: &mut Document, live: &LiveDoc) {
     let all: Vec<BlockChange> = live.order().into_iter().enumerate().map(|(at, id)| BlockChange::Inserted { at, id }).collect();
     map.apply_changes(doc, live, &all);
     doc.ensure_nonempty();
+}
+
+/// Tells a session that a live step runs its command now ([`Session::set_live_step`]) for as
+/// long as it lives, and clears that when it is dropped, so a panic inside the command cannot
+/// leave the flag set. It dereferences to the session.
+pub struct LiveStepGuard<'a>(&'a mut Session);
+
+impl<'a> LiveStepGuard<'a> {
+    /// Set the flag on `session` until the guard is dropped.
+    pub fn on(session: &'a mut Session) -> Self {
+        session.set_live_step(true);
+        Self(session)
+    }
+}
+
+impl std::ops::Deref for LiveStepGuard<'_> {
+    type Target = Session;
+    fn deref(&self) -> &Session {
+        self.0
+    }
+}
+
+impl std::ops::DerefMut for LiveStepGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Session {
+        self.0
+    }
+}
+
+impl Drop for LiveStepGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_live_step(false);
+    }
 }

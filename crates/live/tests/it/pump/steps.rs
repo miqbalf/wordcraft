@@ -968,7 +968,11 @@ const W4A_LEN: usize = 12;
 
 /// Count one W4a row's step that ran; an error is a failure of the sweep.
 fn tally(ran: &mut [usize], seed: u64, command: &str, params: &Value, result: &Result<Value, CmdError>) {
-    let Some(i) = SEQUENCE.iter().skip(W4A_FROM).take(W4A_LEN).position(|(id, p)| *id == command && serde_json::from_str::<Value>(p).ok().as_ref() == Some(params))
+    let Some(i) = SEQUENCE
+        .iter()
+        .skip(W4A_FROM)
+        .take(W4A_LEN)
+        .position(|(id, p)| *id == command && serde_json::from_str::<Value>(p).ok().as_ref() == Some(params))
     else {
         return;
     };
@@ -1610,3 +1614,7 @@ fn a_settings_step_keeps_track_changes_in_a_tracked_file() {
 // W4b begin
 mod w4b_lists;
 // W4b end.
+
+// W4 integration begin
+mod w4int;
+// W4 integration end.
