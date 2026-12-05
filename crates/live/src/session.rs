@@ -586,7 +586,10 @@ impl App<'_> {
         let has_body = !body.updates.is_empty();
         let mut updates = body.updates.clone();
         match write_step(live, kind, &writes, has_body) {
-            Ok((update, record)) => {
+            Ok((update, mut record)) => {
+                // W4b begin
+                record.refs = crate::step::step_list_refs(&writes, after);
+                // W4b end.
                 if !update.is_empty() {
                     updates.push(update);
                 }
@@ -1763,7 +1766,13 @@ impl<H: Hub> LiveEditing<H> {
             None => Err(StepFailure::ReplicaBroken),
             Some(live) => {
                 let opts = Opts { blobs: &*self.side.blobs, inline_max: INLINE_MAX, carried: None };
-                record.undo(live, &self.base, opts).map_err(|kind| StepFailure::UndoConflict { kind })
+                record.undo(live, &self.base, opts).map_err(|kind| StepFailure::UndoConflict { kind }).and_then(|writes| {
+                    // W4b begin
+                    let (base, blobs) = (&self.base, &*self.side.blobs);
+                    let now = || crate::step::document_with_extras(base, live, blobs);
+                    if record.leaves_dangling_list(&writes, &now) { Err(StepFailure::UndoConflict { kind: record.kind }) } else { Ok(writes) }
+                    // W4b end.
+                })
             }
         };
         let checked = checked.and_then(|mut writes| {

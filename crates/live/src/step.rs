@@ -201,7 +201,7 @@ pub fn document_with_extras(base: &Document, live: &LiveDoc, blobs: &dyn BlobSto
 /// undo as well).
 pub fn write_step(live: &mut LiveDoc, kind: &'static str, writes: &[Write], body: bool) -> Result<(Vec<u8>, StepRecord), LiveError> {
     let prior = |k: &str| live.extra(k).and_then(|t| serde_json::from_str(&t).ok());
-    let record = StepRecord { kind, body, steps: 0, keys: writes.iter().map(|(k, v)| (k.clone(), prior(k), v.clone())).collect() };
+    let record = StepRecord { kind, body, steps: 0, keys: writes.iter().map(|(k, v)| (k.clone(), prior(k), v.clone())).collect(), refs: Vec::new() };
     let update = if writes.is_empty() { Vec::new() } else { set_extras(live, writes)? };
     Ok((update, record))
 }
@@ -226,6 +226,11 @@ pub struct StepRecord {
     pub steps: usize,
     /// `(key, value before the step (None: not in extras), value the step wrote)`.
     pub keys: Vec<(String, Option<Value>, Value)>,
+    // W4b begin
+    /// For each list (`num` id) the step defined: how many paragraphs showed it right after the
+    /// step. An Undo that would remove a list is refused when more paragraphs show it now.
+    pub refs: Vec<(u32, usize)>,
+    // W4b end.
 }
 
 impl StepRecord {
@@ -238,8 +243,8 @@ impl StepRecord {
     /// file would win over it only until the next step wrote the key.
     pub fn undo(&self, now: &LiveDoc, file: &Document, opts: Opts<'_>) -> Result<Vec<Write>, &'static str> {
         let current = |k: &str| now.extra(k).and_then(|t| serde_json::from_str::<Value>(&t).ok());
-        if self.keys.iter().any(|(k, _, wrote)| current(k).as_ref() != Some(wrote)) {
-            return Err(self.kind);
+        if let Some((k, _, _)) = self.keys.iter().find(|(k, _, wrote)| current(k).as_ref() != Some(wrote)) {
+            return Err(self.conflict_kind(k));
         }
         let mut out = Vec::with_capacity(self.keys.len());
         for (k, was, _) in &self.keys {
@@ -342,6 +347,7 @@ impl StepRecord {
             kind: self.kind,
             body: self.body,
             steps: self.steps,
+            refs: self.refs,
             keys: self
                 .keys
                 .into_iter()
@@ -350,6 +356,62 @@ impl StepRecord {
         }
     }
 }
+
+// W4b begin
+impl StepRecord {
+    /// What a refused Undo says it would change, given the `key` someone else wrote: a list step
+    /// also writes styles (the heading levels), so a key outside `num/` is named by its own kind.
+    fn conflict_kind(&self, key: &str) -> &'static str {
+        match (self.kind, key) {
+            ("lists", k) if k.starts_with("num/") => self.kind,
+            ("lists", k) if k.starts_with("style/") => "styles",
+            ("lists", _) => "document",
+            _ => self.kind,
+        }
+    }
+
+    /// Whether taking the step back with `writes` would leave a paragraph of `now` (the room's
+    /// document) showing a list the Undo removes: someone joined the list, or pressed Enter in
+    /// it, without writing a `num` key. Counted against what the step's own paragraphs showed.
+    pub fn leaves_dangling_list(&self, writes: &[Write], now: &dyn Fn() -> Document) -> bool {
+        let removed: Vec<u32> = writes
+            .iter()
+            .filter(|(k, v)| v.is_null() && k.starts_with(extras::NUM))
+            .filter_map(|(k, _)| k[extras::NUM.len()..].parse().ok())
+            .collect();
+        if removed.is_empty() {
+            return false;
+        }
+        let shown = list_refs(&now());
+        removed.iter().any(|id| shown.get(id).copied().unwrap_or(0) > self.refs.iter().find(|(i, _)| i == id).map_or(0, |(_, n)| *n))
+    }
+}
+
+/// How many paragraphs (every story, tables included) show each list of `doc`.
+pub fn list_refs(doc: &Document) -> HashMap<u32, usize> {
+    let mut out = HashMap::new();
+    let stories = std::iter::once(wordcraft_doc::StoryRef::Body).chain(doc.parts.keys().map(|id| wordcraft_doc::StoryRef::Part(*id)));
+    for story in stories {
+        for path in doc.para_paths(story) {
+            if let Some(n) = doc.para(story, &path).and_then(|p| p.props.numbering).filter(|n| n.num != 0) {
+                *out.entry(n.num).or_insert(0) += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The step's own lists with how many paragraphs of `after` show each: for [`StepRecord::refs`].
+pub fn step_list_refs(writes: &[Write], after: &Document) -> Vec<(u32, usize)> {
+    let shown = list_refs(after);
+    writes
+        .iter()
+        .filter(|(k, v)| !v.is_null() && k.starts_with(extras::NUM))
+        .filter_map(|(k, _)| k[extras::NUM.len()..].parse::<u32>().ok())
+        .map(|id| (id, shown.get(&id).copied().unwrap_or(0)))
+        .collect()
+}
+// W4b end.
 
 /// The keys of `writes`, for a log line or a check.
 pub fn keys_of(writes: &[Write]) -> HashSet<&str> {
