@@ -210,12 +210,12 @@ fn prepare(room: &Room, eds: &mut [&mut Ed], setup: Setup) {
             assert!(eds[0].run("insert.picture", json!({"data": PIXEL})));
             settle(room, eds);
             if setup == Setup::PictureFloating {
-                select(&mut eds[0], Sel::Picture);
+                select(eds[0], Sel::Picture);
                 assert!(eds[0].run("arrange.wrap", json!({"wrap": "square"})));
                 settle(room, eds);
             }
             if setup == Setup::PictureEdited {
-                select(&mut eds[0], Sel::Picture);
+                select(eds[0], Sel::Picture);
                 assert!(eds[0].run("picture.crop", json!({"left": 0.2, "width": 30.0, "height": 20.0})));
                 settle(room, eds);
             }
