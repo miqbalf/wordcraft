@@ -1042,3 +1042,37 @@ fn a_settings_step_keeps_track_changes_in_a_tracked_file() {
     assert!(saver.le.document_from_checkpoint(&state).unwrap().settings.track_changes, "so does the checkpoint's");
     assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after a settings step");
 }
+
+/// Review I-1: an extras-only step clears this editor's step history's Redo but not craft-live's.
+/// A plain Redo after it would replay an undone step's body outside its fence, without its
+/// values; it is refused, and nothing is sent.
+#[test]
+fn redo_after_an_extras_only_step_redoes_nothing() {
+    let room = Room::new(&["One", "Two"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    a.caret(1, 0);
+    assert!(a.run("para.bullets", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(a.le.class("edit.undo"), Class::Step);
+    assert!(a.run("edit.undo", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty());
+    assert!(a.le.step_history_can(true), "the bullets can be redone");
+    a.caret(0, 0);
+    assert!(a.run("layout.orientation", json!({"value": "landscape"})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty());
+    assert!(!a.le.step_history_can(true), "a new step ends the Redo");
+    let (ops, sent, before) = (room.step_ops(), room.relay.ops().len(), b.s.doc.clone());
+    assert_ne!(a.le.class("edit.redo"), Class::Step);
+    let _ = a.run("edit.redo", json!({}));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!((room.step_ops(), room.relay.ops().len()), (ops, sent), "nothing was sent");
+    assert_unchanged(&a, &before, "the holder");
+    assert_unchanged(&b, &before, "the other editor");
+    assert!(a.s.doc.body.iter().all(|bl| bl.as_para().is_none_or(|p| p.props.numbering.is_none())), "no list paragraph without its list");
+    assert!(!a.le.step_history_can(true));
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after the refused Redo");
+}
+

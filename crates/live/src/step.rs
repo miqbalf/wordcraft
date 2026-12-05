@@ -277,6 +277,14 @@ impl StepHistory {
         self.undo.push(step);
         self.redo.clear();
     }
+
+    /// Whether there is anything to Undo (or Redo, `redo`) in this history: the authority on what
+    /// may be redone, since an untracked step clears the redo here and not in craft-live's
+    /// stacks (review I-1).
+    pub fn can(&self, redo: bool) -> bool {
+        !if redo { &self.redo } else { &self.undo }.is_empty()
+    }
+
     /// Whether Undo (`redo` false) or Redo now takes back a step.
     pub fn next_is_step(&self, redo: bool) -> bool {
         self.next(redo).is_some()

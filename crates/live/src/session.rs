@@ -302,6 +302,12 @@ pub(crate) fn keep_tracking_pause(d: &mut Document, paused: bool) {
 fn undo_hook(mut inner: Box<dyn FnMut(bool) -> bool + Send>, state: Arc<Mutex<HistState>>) -> Box<dyn FnMut(bool) -> bool + Send> {
     Box::new(move |redo| {
         let mut h = hist(&state);
+        if redo && !h.hist.can(true) {
+            // An extras-only step cleared this redo but not craft-live's (review I-1): what it
+            // would redo is a step's body outside its fence.
+            log::info!("live: nothing to redo since the last step");
+            return false;
+        }
         if h.hist.next_is_step(redo) {
             log::info!("live: the Undo of a step runs as a step; LiveEditing::run routes it");
             return false;
@@ -1490,7 +1496,7 @@ impl<H: Hub> LiveEditing<H> {
             let phase = self.step.as_ref().map_or(Phase::Asked, |d| d.phase);
             if phase != Phase::Submitted && !self.steps_available() && self.core.live().step_caps().is_some() {
                 // Steps went off while it waited: the request is dropped, and the host is told.
-                self.core.step_release(None);
+                self.release_step();
                 self.end_step(Some(StepFailure::Unavailable));
                 continue;
             }
@@ -1696,7 +1702,7 @@ impl<H: Hub> LiveEditing<H> {
         let refused = |why: StepFailure| (Err(CmdError::Disabled(why.code().to_owned())), Err((why, false)));
         let Some(record) = hist(&self.side.history).hist.next(redo).cloned() else {
             // Nothing to undo any more: the lock goes back.
-            self.core.step_release(None);
+            self.release_step();
             return (Ok(Value::Null), Ok(false));
         };
         let checked = match self.core.live().doc() {
@@ -1718,7 +1724,7 @@ impl<H: Hub> LiveEditing<H> {
             Ok(w) => w,
             Err(why) => {
                 // Nothing was made: the lock goes back.
-                self.core.step_release(None);
+                self.release_step();
                 return refused(why);
             }
         };
@@ -1750,9 +1756,23 @@ impl<H: Hub> LiveEditing<H> {
         }
     }
 
-    /// This editor's step history, for a host that records steps it published itself.
-    pub fn with_step_history<R>(&mut self, f: impl FnOnce(&mut StepHistory) -> R) -> R {
-        f(&mut hist(&self.side.history).hist)
+    /// Whether this editor's step history has anything to Undo (or Redo, `redo`), for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn step_history_can(&self, redo: bool) -> bool {
+        hist(&self.side.history).hist.can(redo)
+    }
+
+    /// The step the next Undo (or Redo, `redo`) would take back, if it is one, for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn step_history_next(&self, redo: bool) -> Option<StepRecord> {
+        hist(&self.side.history).hist.next(redo).cloned()
+    }
+
+    /// Give the step lock back and drop any answer craft-live still holds for it, so the next
+    /// step never reads a stale `Granted` or `Drained` (review m-5).
+    fn release_step(&mut self) {
+        self.core.step_release(None);
+        while self.core.step_poll().is_some() {}
     }
 
     /// Whether the newest save announced holds every local edit this replica made: each one
@@ -1846,7 +1866,7 @@ impl<H: Hub> LiveEditing<H> {
     pub fn end(&mut self, reason: &str) {
         if self.step.as_ref().is_some_and(|d| d.phase != Phase::Submitted) {
             // A step that has not run is dropped with the link: the host is told.
-            self.core.step_release(None);
+            self.release_step();
             self.end_step(Some(StepFailure::LinkLost));
         }
         self.drop_queued(StepFailure::LinkLost);
