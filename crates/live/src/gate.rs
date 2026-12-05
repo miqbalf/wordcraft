@@ -71,6 +71,11 @@ pub const STEP: &[&str] = &[
     "insert.field",
     "insert.dateField",
     "insert.pageField",
+    "insert.removeHeader",
+    "insert.removeFooter",
+    "layout.differentFirstPage",
+    "layout.differentOddEven",
+    "layout.linkToPrevious",
 ];
 
 /// Steps whose command lays the whole document out, or updates every field: they get the long
