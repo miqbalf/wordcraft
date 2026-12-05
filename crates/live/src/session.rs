@@ -588,7 +588,7 @@ impl App<'_> {
         match write_step(live, kind, &writes, has_body) {
             Ok((update, mut record)) => {
                 // W4b begin
-                record.refs = crate::step::step_list_refs(&writes, after);
+                record.refs = crate::step::step_list_refs(&writes, after, &body.pids);
                 // W4b end.
                 if !update.is_empty() {
                     updates.push(update);

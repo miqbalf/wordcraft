@@ -227,9 +227,10 @@ pub struct StepRecord {
     /// `(key, value before the step (None: not in extras), value the step wrote)`.
     pub keys: Vec<(String, Option<Value>, Value)>,
     // W4b begin
-    /// For each list (`num` id) the step defined: how many paragraphs showed it right after the
-    /// step. An Undo that would remove a list is refused when more paragraphs show it now.
-    pub refs: Vec<(u32, usize)>,
+    /// For each list (`num` id) the step defined: the paragraphs (by shared id) that showed it
+    /// right after the step, which are the ones the step created or set. An Undo that would
+    /// remove a list is refused when a paragraph not among them shows it now.
+    pub refs: Vec<(u32, Vec<u64>)>,
     // W4b end.
 }
 
@@ -372,7 +373,8 @@ impl StepRecord {
 
     /// Whether taking the step back with `writes` would leave a paragraph of `now` (the room's
     /// document) showing a list the Undo removes: someone joined the list, or pressed Enter in
-    /// it, without writing a `num` key. Counted against what the step's own paragraphs showed.
+    /// it, without writing a `num` key. Paragraphs are compared by their shared id against the
+    /// ones the step itself created or set; a paragraph with no id counts as someone else's.
     pub fn leaves_dangling_list(&self, writes: &[Write], now: &dyn Fn() -> Document) -> bool {
         let removed: Vec<u32> = writes
             .iter()
@@ -382,33 +384,51 @@ impl StepRecord {
         if removed.is_empty() {
             return false;
         }
-        let shown = list_refs(&now());
-        removed.iter().any(|id| shown.get(id).copied().unwrap_or(0) > self.refs.iter().find(|(i, _)| i == id).map_or(0, |(_, n)| *n))
+        let shown = list_refs(&now(), &[]);
+        removed.iter().any(|id| {
+            let own = self.refs.iter().find(|(i, _)| i == id).map(|(_, p)| p.as_slice()).unwrap_or(&[]);
+            shown.get(id).is_some_and(|pids| pids.iter().any(|pid| *pid == 0 || !own.contains(pid)))
+        })
     }
 }
 
-/// How many paragraphs (every story, tables included) show each list of `doc`.
-pub fn list_refs(doc: &Document) -> HashMap<u32, usize> {
-    let mut out = HashMap::new();
-    let stories = std::iter::once(wordcraft_doc::StoryRef::Body).chain(doc.parts.keys().map(|id| wordcraft_doc::StoryRef::Part(*id)));
-    for story in stories {
-        for path in doc.para_paths(story) {
-            if let Some(n) = doc.para(story, &path).and_then(|p| p.props.numbering).filter(|n| n.num != 0) {
-                *out.entry(n.num).or_insert(0) += 1;
+/// The shared ids of the paragraphs (every story, tables included) that show each list of `doc`.
+/// `new_ids` are `(body index, id)` pairs not written into `doc` yet ([`crate::LocalEdit::pids`]).
+pub fn list_refs(doc: &Document, new_ids: &[(usize, u64)]) -> HashMap<u32, Vec<u64>> {
+    fn walk(blocks: &[std::sync::Arc<wordcraft_doc::Block>], new_ids: &[(usize, u64)], top: bool, out: &mut HashMap<u32, Vec<u64>>) {
+        for (i, b) in blocks.iter().enumerate() {
+            match &**b {
+                wordcraft_doc::Block::Para(p) => {
+                    if let Some(n) = p.props.numbering.filter(|n| n.num != 0) {
+                        let pid = if p.pid != 0 || !top { p.pid } else { new_ids.iter().find(|(at, _)| *at == i).map_or(0, |(_, id)| *id) };
+                        out.entry(n.num).or_default().push(pid);
+                    }
+                }
+                wordcraft_doc::Block::Table(t) => {
+                    for cell in t.rows.iter().flat_map(|r| &r.cells) {
+                        walk(&cell.blocks, new_ids, false, out);
+                    }
+                }
             }
         }
+    }
+    let mut out = HashMap::new();
+    walk(&doc.body, new_ids, true, &mut out);
+    for part in doc.parts.values() {
+        walk(&part.blocks, new_ids, false, &mut out);
     }
     out
 }
 
-/// The step's own lists with how many paragraphs of `after` show each: for [`StepRecord::refs`].
-pub fn step_list_refs(writes: &[Write], after: &Document) -> Vec<(u32, usize)> {
-    let shown = list_refs(after);
+/// The step's own lists with the paragraphs of `after` that show each: for [`StepRecord::refs`].
+/// `new_ids` are the ids the step's body edit gives new paragraphs.
+pub fn step_list_refs(writes: &[Write], after: &Document, new_ids: &[(usize, u64)]) -> Vec<(u32, Vec<u64>)> {
+    let mut shown = list_refs(after, new_ids);
     writes
         .iter()
         .filter(|(k, v)| !v.is_null() && k.starts_with(extras::NUM))
         .filter_map(|(k, _)| k[extras::NUM.len()..].parse::<u32>().ok())
-        .map(|id| (id, shown.get(&id).copied().unwrap_or(0)))
+        .map(|id| (id, shown.remove(&id).unwrap_or_default()))
         .collect()
 }
 // W4b end.
