@@ -33,8 +33,8 @@ use wordcraft_engine::Selection;
 
 pub use super::step_failure::{
     STEP_FAILED as FAILED, STEP_NO_RIGHT as NO_RIGHT, STEP_NO_SERVICE as NO_SERVICE, STEP_OFF as OFF, STEP_OFFLINE as OFFLINE,
-    STEP_OLD_CLIENT as OLD_CLIENT, STEP_PAUSED as STEPS_PAUSED, STEP_TOO_LARGE as TOO_LARGE, STEP_UNDO_CONFLICT as UNDO_CONFLICT,
-    STEP_UNDO_RESET as UNDO_RESET, StepFailure, StepsOff, what_key,
+    STEP_OLD_CLIENT as OLD_CLIENT, STEP_PAUSED as STEPS_PAUSED, STEP_READ_ONLY as READ_ONLY, STEP_TOO_LARGE as TOO_LARGE,
+    STEP_UNDO_CONFLICT as UNDO_CONFLICT, STEP_UNDO_RESET as UNDO_RESET, StepFailure, StepsOff, what_key,
 };
 use super::{LiveMode, caret_of};
 use crate::{WordApp, i18n};
@@ -448,11 +448,22 @@ pub const OWN_WAIT_BACKSTOP_MS: f64 = 32_000.0;
 /// so such a notice is not shown again.
 pub fn is_step_failure_notice(line: &str) -> bool {
     use super::step_failure::{
-        STEP_FAILED, STEP_NO_RIGHT, STEP_NO_SERVICE, STEP_OFF, STEP_OFFLINE, STEP_OLD_CLIENT, STEP_PAUSED, STEP_TOO_LARGE, STEP_UNDO_CONFLICT,
-        STEP_UNDO_RESET,
+        STEP_FAILED, STEP_NO_RIGHT, STEP_NO_SERVICE, STEP_OFF, STEP_OFFLINE, STEP_OLD_CLIENT, STEP_PAUSED, STEP_READ_ONLY, STEP_TOO_LARGE,
+        STEP_UNDO_CONFLICT, STEP_UNDO_RESET,
     };
-    if [STEP_FAILED, STEP_TOO_LARGE, STEP_OFFLINE, STEP_OLD_CLIENT, STEP_NO_SERVICE, STEP_OFF, STEP_NO_RIGHT, STEP_PAUSED, STEP_UNDO_RESET]
-        .contains(&line)
+    if [
+        STEP_FAILED,
+        STEP_TOO_LARGE,
+        STEP_OFFLINE,
+        STEP_OLD_CLIENT,
+        STEP_NO_SERVICE,
+        STEP_OFF,
+        STEP_NO_RIGHT,
+        STEP_PAUSED,
+        STEP_READ_ONLY,
+        STEP_UNDO_RESET,
+    ]
+    .contains(&line)
     {
         return true;
     }

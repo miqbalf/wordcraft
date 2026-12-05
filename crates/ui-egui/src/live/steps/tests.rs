@@ -141,6 +141,22 @@ fn unavailable_steps_say_why_from_the_reason() {
     assert_eq!(StepsOff::from_wire("something_new"), StepsOff::Other);
 }
 
+/// A step refused for lack of the right, or from a read ticket, is lasting: it never reads
+/// "try again in a moment", even when the room said steps are available (review m-3).
+#[test]
+fn a_step_refused_for_lack_of_right_never_says_try_again() {
+    set_current(Lang::EN);
+    assert_eq!(failure_text(StepFailure::NoRight, None), super::NO_RIGHT);
+    assert_eq!(failure_text(StepFailure::ReadOnly, None), super::READ_ONLY);
+    for why in [StepFailure::NoRight, StepFailure::ReadOnly] {
+        assert!(!failure_text(why, None).contains("Try again"), "{why:?}");
+        assert!(super::is_step_failure_notice(&failure_text(why, None)));
+    }
+    let failure_of = wordcraft_live::failure_of;
+    assert_eq!(failure_of(wordcraft_live::machine::StepFailure::NoRight), StepFailure::NoRight);
+    assert_eq!(failure_of(wordcraft_live::machine::StepFailure::ReadOnly), StepFailure::ReadOnly);
+}
+
 /// Every text of a step and every `{what}` has an Indonesian translation, in the catalogs the
 /// app embeds (the owner reviews the Indonesian wording).
 #[test]

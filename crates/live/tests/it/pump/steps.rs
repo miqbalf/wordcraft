@@ -781,7 +781,7 @@ fn a_step_that_fails_in_its_own_run_is_reported_once() {
     let r = a.le.run(&mut a.s, "layout.orientation", &json!({"value": "landscape"}));
     settle(&room, &mut [&mut a, &mut saver]);
     let outcomes = a.le.take_step_outcomes();
-    assert_eq!(failures(&outcomes), vec![StepFailure::Unavailable], "{outcomes:?}");
+    assert_eq!(failures(&outcomes), vec![StepFailure::NoRight], "a lasting refusal, its own text (m-3): {outcomes:?}");
     let r = r.unwrap();
     assert!(is_pending(&r), "no error of its own: {r}");
 }

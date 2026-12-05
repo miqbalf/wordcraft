@@ -180,7 +180,9 @@ pub fn failure_of(why: machine::StepFailure) -> StepFailure {
         M::NotShared => StepFailure::NotShared,
         M::TooLarge => StepFailure::TooLarge,
         M::Offline => StepFailure::Offline,
-        M::Unavailable | M::NoRight | M::ReadOnly => StepFailure::Unavailable,
+        M::Unavailable => StepFailure::Unavailable,
+        M::NoRight => StepFailure::NoRight,
+        M::ReadOnly => StepFailure::ReadOnly,
     }
 }
 

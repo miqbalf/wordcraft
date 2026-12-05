@@ -28,6 +28,9 @@ pub const STEP_UNDO_CONFLICT: &str = "This Undo would change {what}, which someo
 pub const STEP_OFF: &str = "This feature is turned off while others are editing.";
 /// This editor's ticket has no step right (`reason: no_right`).
 pub const STEP_NO_RIGHT: &str = "You can't make this change while others are editing: your access does not include it.";
+/// The holder's text when the room refuses a step from a read ticket: the same words as
+/// craft-live's read-only status (design 4.1, last row: today's texts).
+pub const STEP_READ_ONLY: &str = "This file is read-only for you.";
 /// The room takes no steps now, for a reason this build does not know.
 pub const STEP_PAUSED: &str = "This feature is paused while others are editing. Try again in a moment.";
 
@@ -112,6 +115,11 @@ pub enum StepFailure {
     /// The blob store did not take the step's bytes (review G-3): nothing was sent, and the
     /// bytes never go inline over the cap instead. Trying again may work.
     UploadFailed,
+    /// `step_no_right`: this editor's ticket has no step right (review m-3). Lasting, so it
+    /// never reads "try again in a moment".
+    NoRight,
+    /// `step_read_only`, or a read ticket: the file is read-only for this editor.
+    ReadOnly,
 }
 
 impl StepFailure {
@@ -143,6 +151,8 @@ impl StepFailure {
             StepFailure::Rate => "rate",
             StepFailure::UndoConflict { .. } => "undo_conflict",
             StepFailure::UploadFailed => "upload_failed",
+            StepFailure::NoRight => "no_right",
+            StepFailure::ReadOnly => "read_only",
         }
     }
 
@@ -154,6 +164,8 @@ impl StepFailure {
             StepFailure::Offline => STEP_OFFLINE,
             StepFailure::Unavailable => off.map_or(STEP_PAUSED, StepsOff::text_key),
             StepFailure::UndoConflict { .. } => STEP_UNDO_CONFLICT,
+            StepFailure::NoRight => STEP_NO_RIGHT,
+            StepFailure::ReadOnly => STEP_READ_ONLY,
             StepFailure::GaveUp
             | StepFailure::Timeout
             | StepFailure::LockLost
