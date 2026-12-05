@@ -1130,11 +1130,35 @@ fn redo_after_an_extras_only_step_redoes_nothing() {
     assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after the refused Redo");
 }
 
+/// Review R2-1: WordCraft's side of an Unknown send, which does not depend on the collab fix
+/// (see the two ignored tests below). The record kept for the step has the undo count
+/// craft-live gave it, the same as a sent step of the same command gets.
+#[test]
+fn an_unknown_send_keeps_the_undo_count_in_the_step_record() {
+    let steps_of = |lose: bool| {
+        let room = Room::new(&["One", "Two"]);
+        let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        a.caret(1, 0);
+        a.le.hub().lose_answer.set(lose);
+        let r = a.le.run(&mut a.s, "para.bullets", &json!({}));
+        assert!(r.is_ok(), "{r:?}");
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        assert!(!a.le.hub().lose_answer.get(), "the step went out");
+        let record = a.le.step_history_next(false).expect("its record is on top");
+        assert!(record.body, "{record:?}");
+        record.steps
+    };
+    let (sent, unknown) = (steps_of(false), steps_of(true));
+    assert!(sent > 0, "a body step has an undo count");
+    assert_eq!(unknown, sent, "StepRecord.steps == undo_steps after an Unknown send");
+}
+
 /// Review I-2 (1), R3 n-1: a step whose send failed after the bytes went out (outcome unknown)
 /// is recorded with the undo count craft-live gave it; the room orders it, and a later Undo
 /// takes back exactly that step and not the typing before it.
 #[test]
-#[ignore = "collab-craft: an Unknown send the room ordered is taken back on the holder (notice 'Another editor took doc/step before your change was shared'); the holder's replica loses its own ordered step. Collab follow-up, see REPORT-WM.md"]
+#[ignore = "collab-craft 3112748: the counter of a send the hub failed after delivery is lost, so the holder never sees its step ordered; see REPORT-WM.md, Collab defects"]
 fn a_step_whose_send_is_unknown_is_ordered_and_undone_exactly() {
     let room = Room::new(&["One", "Two"]);
     let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
@@ -1169,7 +1193,7 @@ fn a_step_whose_send_is_unknown_is_ordered_and_undone_exactly() {
 /// step; at the rejoin craft-live rebuilds the replica as the room has it (with the step), so
 /// the step stays, once, everywhere, and no failure is reported for it.
 #[test]
-#[ignore = "collab-craft: an Unknown send the room ordered is taken back on the holder (notice 'Another editor took doc/step before your change was shared'); the holder's replica loses its own ordered step. Collab follow-up, see REPORT-WM.md"]
+#[ignore = "collab-craft 3112748: the counter of a send the hub failed after delivery is lost, so the holder never sees its step ordered; see REPORT-WM.md, Collab defects"]
 fn a_step_whose_send_is_unknown_is_settled_on_the_rejoin() {
     let room = Room::new(&["One", "Two"]);
     let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
