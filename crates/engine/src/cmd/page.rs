@@ -468,10 +468,10 @@ fn page_setup_section(s: &mut Session, v: &Value) -> CmdResult {
     });
     // The closure cannot return an error; the first one it met is reported (the
     // section it failed on was left as it was).
-    return match bad.into_inner() {
+    match bad.into_inner() {
         Some(e) => Err(e),
         None => result,
-    };
+    }
 }
 
 /// Checks a whole section handed to `layout.pageSetup` by the rules of Size, Margins, Columns,
