@@ -64,14 +64,16 @@ USAGE:
                                               running): addEditCitation, addEditBibliography,
                                               addNote, refresh, removeCodes, setDocPrefs
                                               (--cmd runs first, e.g. --cmd caret.docEnd)
-  wordcraft-cli live-worker --listen HOST:PORT --relay URL --nextcloud URL [--insecure-dev]
+  wordcraft-cli live-worker --listen HOST:PORT --relay URL --nextcloud URL [--insecure-dev] [--exclusive-steps on|off]
                                               the live co-editing document service: joins each room the
                                               Nextcloud app grants, saves the shared document back to the
                                               file and closes the room when its editors leave. Secrets
                                               come from CRAFT_RELAY_SECRET and CRAFT_WORKER_SECRET (at
                                               least 32 bytes each); CRAFT_WORKER_MAX_ROOMS caps the
                                               rooms served at once (default 64); --insecure-dev
-                                              allows http:// URLs
+                                              allows http:// URLs; --exclusive-steps off (or
+                                              CRAFT_EXCLUSIVE_STEPS=0) stops it saving exclusive steps,
+                                              so its rooms take none (default on; the flag wins)
   wordcraft-cli [<command>] -h | --help       this help
   wordcraft-cli --version
 
@@ -366,6 +368,7 @@ const LIVE_WORKER_OPTIONS: &[OptionSpec] = &[
     OptionSpec { name: "--relay", takes_value: true },
     OptionSpec { name: "--nextcloud", takes_value: true },
     OptionSpec { name: "--insecure-dev", takes_value: false },
+    OptionSpec { name: "--exclusive-steps", takes_value: true },
 ];
 const ZOTERO_OPTIONS: &[OptionSpec] = &[
     OptionSpec { name: "--cmd", takes_value: true },
@@ -843,6 +846,13 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                 worker_secret.as_deref(),
             )
             .and_then(|cfg| cfg.with_max_rooms(std::env::var("CRAFT_WORKER_MAX_ROOMS").ok().as_deref()))
+            .and_then(|cfg| {
+                wordcraft_cli::live_worker::with_exclusive_steps_flag(
+                    cfg,
+                    arg_value(&rest, "--exclusive-steps").as_deref(),
+                    std::env::var("CRAFT_STEP_AUDIT_ROUTE").ok().as_deref(),
+                )
+            })
             .map_err(|e| format!("live-worker: {e}"))?;
             wordcraft_cli::live_worker::serve(cfg).map_err(|e| Failure::from(format!("live-worker: {e}")))
         }

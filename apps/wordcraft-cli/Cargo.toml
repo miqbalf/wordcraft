@@ -34,6 +34,7 @@ craft-live-worker = { workspace = true }
 log = { workspace = true }
 
 [dev-dependencies]
+wordcraft-live = { workspace = true, features = ["test-util"] }
 wordcraft-fonts = { workspace = true }
 wordcraft-geom = { workspace = true, features = ["image"] }
 image = { workspace = true }

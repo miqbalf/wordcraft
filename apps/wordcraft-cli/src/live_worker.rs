@@ -16,7 +16,7 @@ use craft_collab::Hub;
 pub use craft_live_worker::{
     ALONE_MS, CONFLICT_TEXT, Clock, Config, DEFAULT_MAX_ROOMS, DocumentService, EMPTY_GRACE_MS, ENDED_KIND, FileError, FileGot, Flow, Grant,
     HEARTBEAT_MS, HubTicket, LiveDocument, MAX_UNSAVED_MS, NOTICE_KIND, Nextcloud, Notified, OpenError, QUIET_MS, RoomFiles, Rooms, SAVE_GIVE_UP_MS,
-    Secret, Spawn, SystemClock, TICKET_REFRESH_SECS, TICKET_SECS, listen, router, service_ticket, worker_signature,
+    Secret, Spawn, StepSettings, SystemClock, TICKET_REFRESH_SECS, TICKET_SECS, announced_caps, listen, router, service_ticket, worker_signature,
 };
 use wordcraft_doc::{Blocks, Document};
 use wordcraft_engine::Session;
@@ -49,11 +49,19 @@ impl DocumentService for WordService {
     }
 
     /// The replica schema WordCraft's editors edit with (`wordcraft_live::extras::schema`), so
-    /// the relay never lets an older worker save a room of a newer model. It does not save steps
-    /// yet (no `step` capability, lane W3): its rooms report no saver.
+    /// the relay never lets an older worker save a room of a newer model.
     fn schema(&self) -> &str {
         static SCHEMA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         SCHEMA.get_or_init(wordcraft_live::extras::schema)
+    }
+
+    /// The worker saves exclusive steps: its file is written by [`WordDoc::save`], which takes
+    /// the room's `extras` (styles, settings, page setup...) over the file as opened and keeps
+    /// Track Changes as the file has it. Whether the `step` capability is then announced is the
+    /// kill switch's (`--exclusive-steps`, `CRAFT_EXCLUSIVE_STEPS`; craft-live-worker's
+    /// [`StepSettings`]): off, the worker names no `step` and behaves as before steps.
+    fn saves_steps(&self) -> bool {
+        true
     }
 
     fn open<H: Hub>(&self, hub: H, room: &str, file_name: &str, bytes: &[u8]) -> Result<WordDoc<H>, String> {
@@ -94,8 +102,18 @@ impl<H: Hub> LiveDocument<H> for WordDoc<H> {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y) || x == y)
     }
 
+    /// The file for a checkpoint: the file as opened with the checkpoint's own `extras` over it
+    /// (every step the checkpoint holds, none later) and its body (`document_from_state`'s
+    /// overlay, with the blob store). Track Changes stays as the file had it (a settings step
+    /// written by a paused editor carries it off) and `save_bytes` writes `as_file`.
     fn save(&self, state: &[u8], name: &str) -> Result<Vec<u8>, String> {
         self.le.saved_document(&self.session, state).map_err(|e| e.to_string()).and_then(|doc| save_bytes(name, &doc))
+    }
+
+    /// Step values naming a blob this worker has not fetched: no checkpoint is written while
+    /// any is unresolved (the file would lack it). `pump` retries them.
+    fn unresolved_blobs(&self) -> usize {
+        self.le.unresolved_blobs().len()
     }
 }
 
@@ -113,6 +131,29 @@ where
     F: Future<Output = Result<H, String>>,
 {
     craft_live_worker::serve_grant(Arc::new(WordService), relay_secret, files, clock, connect).await;
+}
+
+/// [`serve_grant`] under `steps` (the kill switch and the audit route): the capabilities the
+/// worker names are [`announced_caps`] for it.
+pub async fn serve_grant_with<H, C, F>(relay_secret: &Secret, files: RoomFiles, clock: Arc<dyn Clock>, steps: StepSettings, connect: C)
+where
+    H: Hub,
+    C: FnMut(craft_live_worker::Join) -> F,
+    F: Future<Output = Result<H, String>>,
+{
+    craft_live_worker::serve_grant_with(Arc::new(WordService), relay_secret, files, clock, steps, connect).await;
+}
+
+/// The `--exclusive-steps on|off` flag over `cfg`, whose step settings came from the environment
+/// (`CRAFT_EXCLUSIVE_STEPS`). The flag wins when given; without it `cfg` is unchanged. `audit`
+/// is `CRAFT_STEP_AUDIT_ROUTE`, kept as the environment gave it. A value that is neither `on`
+/// nor `off` is refused, so a typo in a kill switch is not read as on.
+pub fn with_exclusive_steps_flag(cfg: Config, flag: Option<&str>, audit: Option<&str>) -> Result<Config, String> {
+    match flag.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None => Ok(cfg),
+        Some(v @ ("on" | "off")) => cfg.with_steps(Some(v), audit),
+        Some(other) => Err(format!("--exclusive-steps must be on or off, got `{other}`")),
+    }
 }
 
 /// Run the worker until it fails to listen.
