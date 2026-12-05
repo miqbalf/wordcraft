@@ -876,3 +876,164 @@ fn a_frozen_page_on_the_real_machine_pauses_again_with_no_double_replay_or_stale
     assert!(!has_label(&h, FAILED));
     assert!(!h.state().live_paused());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Review R-1: a gesture kept in the window's pause queue keeps to what it was aimed at.
+
+fn tables_of(d: &wordcraft_doc::Document) -> Vec<wordcraft_doc::Table> {
+    d.body.iter().filter_map(|b| b.as_table()).cloned().collect()
+}
+
+/// The page points of a drag on the first column border of the first table, from Alice's layout.
+fn column_drag(h: &mut Harness<'static, WordApp>) -> serde_json::Value {
+    use wordcraft_engine::layout::Placed;
+    let layout = h.state_mut().session.layout();
+    let c = layout.pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { rect, row: 0, cell: 0, covered: false, .. } => Some(*rect),
+            _ => None,
+        })
+        .expect("the first cell is on page 0");
+    let y = c.y + c.h / 2.0;
+    json!({"page": 0, "x": c.right() + 1.0, "y": y, "toX": c.right() + 31.0, "toY": y})
+}
+
+/// Alice's drag on a column border is made while Bob's step holds the lock (her window is
+/// paused and keeps it); Bob's step moves the page; when her drag is replayed it must still
+/// change the column she aimed at: the table ends up as when the drag is made after his step.
+#[test]
+fn a_drag_kept_in_the_pause_hits_the_table_it_was_aimed_at() {
+    let margins = json!({"top": 136, "bottom": 72, "left": 120, "right": 72});
+    let go = |kept: bool| {
+        let (mut h, relay, now) = alice_on_steps();
+        let mut bob = Peer::join(&relay, "bob", &[craft_collab::CAP_STEPS]);
+        let mut saver = Peer::join(&relay, wordcraft_live::SERVICE_UID, &[craft_collab::CAP_STEP]);
+        settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+        caret(&mut h, 0, 0);
+        assert!(h.state_mut().run("insert.table", json!({"rows": 3, "cols": 3})).is_ok());
+        settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+        let t = h.state().session.doc.body.iter().position(|b| b.as_table().is_some()).expect("the table");
+        let cell = Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![t as u32, 0, 0, 0]), 0);
+        h.state_mut().session.sel = Selection { anchor: cell.clone(), focus: cell };
+        let first_x = column_drag(&mut h)["x"].as_f64().unwrap();
+        assert!(bob.le.run(&mut bob.s, "layout.margins", &margins).is_ok());
+        if kept {
+            // Only Alice runs until she pauses for Bob's step; her drag is kept.
+            for _ in 0..200 {
+                h.step();
+                now.set(now.get() + 10.0);
+                if h.state().live_paused() {
+                    break;
+                }
+            }
+            assert!(h.state().live_paused(), "Alice paused for Bob's step");
+            let params = column_drag(&mut h);
+            let r = h.state_mut().run("table.resizeDrag", params).unwrap();
+            assert!(is_queued(&r), "the drag is kept: {r}");
+            settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+        } else {
+            settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+            h.state_mut().session.sel = Selection {
+                anchor: Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![t as u32, 0, 0, 0]), 0),
+                focus: Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![t as u32, 0, 0, 0]), 0),
+            };
+            let params = column_drag(&mut h);
+            assert!(h.state_mut().run("table.resizeDrag", params).is_ok());
+            settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+        }
+        assert!(!has_label(&h, FAILED), "no failure shown");
+        assert!((column_drag(&mut h)["x"].as_f64().unwrap() - first_x).abs() > 1.0, "the page moved");
+        (tables_of(&h.state().session.doc), tables_of(&bob.s.doc), tables_of(&saver.s.doc))
+    };
+    let (kept, kept_bob, kept_saver) = go(true);
+    let (direct, _, _) = go(false);
+    assert_eq!(kept, direct, "the kept drag changed the column it was aimed at");
+    assert_eq!(kept_bob, kept, "Bob shows the same table");
+    assert_eq!(kept_saver, kept, "so does the saver, which writes the file");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review R-2: a held arrow key nudges a floating picture once, not once per key repeat.
+
+const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+fn arrow(h: &mut Harness<'static, WordApp>, pressed: bool, repeat: bool) {
+    h.input_mut().events.push(egui::Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed, repeat, modifiers: egui::Modifiers::NONE });
+}
+
+fn objects_of(d: &wordcraft_doc::Document) -> Vec<wordcraft_doc::InlineObject> {
+    d.body.iter().filter_map(|b| b.as_para()).flat_map(|p| p.objects.clone()).collect()
+}
+
+fn step_ops(relay: &MemRelay) -> usize {
+    relay.ops().iter().filter(|m| matches!(m, craft_collab::ServerMsg::Op { step: Some(_), .. })).count()
+}
+
+/// Alice with a floating picture selected, Bob and the saver in the room.
+fn alice_with_floating_picture() -> (Harness<'static, WordApp>, MemRelay, Rc<Cell<f64>>, Peer, Peer) {
+    let (mut h, relay, now) = alice_on_steps();
+    let mut bob = Peer::join(&relay, "bob", &[craft_collab::CAP_STEPS]);
+    let mut saver = Peer::join(&relay, wordcraft_live::SERVICE_UID, &[craft_collab::CAP_STEP]);
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    let len = h.state().session.doc.body[0].as_para().unwrap().text.len();
+    caret(&mut h, 0, len);
+    assert!(h.state_mut().run("insert.picture", json!({"data": PIXEL})).is_ok());
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    let at = h.state().session.doc.body[0].as_para().unwrap().text.find('\u{FFFC}').expect("the picture");
+    h.state_mut().session.sel = Selection { anchor: Pos::body(0, at), focus: Pos::body(0, at + '\u{FFFC}'.len_utf8()) };
+    assert!(h.state_mut().run("arrange.wrap", json!({"wrap": "square"})).is_ok());
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    h.state_mut().session.sel = Selection { anchor: Pos::body(0, at), focus: Pos::body(0, at + '\u{FFFC}'.len_utf8()) };
+    h.step();
+    (h, relay, now, bob, saver)
+}
+
+/// Twenty key repeats and the release: at most two steps, and the picture is where twenty
+/// single nudges put it, for Alice, Bob and the saver.
+#[test]
+fn twenty_rapid_nudges_are_at_most_two_steps_and_land_where_twenty_single_ones_do() {
+    let (mut h, relay, now, mut bob, mut saver) = alice_with_floating_picture();
+    let mut single = wordcraft_engine::Session::new(h.state().session.doc.clone());
+    single.sel = h.state().session.sel.clone();
+    for _ in 0..20 {
+        // The step of one arrow key (objects.rs NUDGE).
+        single.run("arrange.nudge", &json!({"dx": 6.0, "dy": 0.0})).unwrap();
+    }
+    let before = objects_of(&h.state().session.doc);
+    assert_ne!(objects_of(&single.doc), before, "twenty nudges move the picture");
+    let ops = step_ops(&relay);
+    for i in 0..20 {
+        arrow(&mut h, true, i > 0);
+        h.step();
+    }
+    assert_eq!(objects_of(&h.state().session.doc), before, "nothing is sent while the key is held");
+    arrow(&mut h, false, false);
+    h.step();
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    let sent = step_ops(&relay) - ops;
+    assert!((1..=2).contains(&sent), "{sent} step ops for twenty nudges");
+    let want = objects_of(&single.doc);
+    assert_eq!(objects_of(&h.state().session.doc), want, "Alice");
+    assert_eq!(objects_of(&bob.s.doc), want, "Bob");
+    assert_eq!(objects_of(&saver.s.doc), want, "the saver, which writes the file");
+    assert!(!has_label(&h, FAILED));
+}
+
+/// A key still held is sent about 150 ms after its last repeat.
+#[test]
+fn a_held_arrow_key_sends_its_nudge_after_the_pause_in_the_repeats() {
+    let (mut h, relay, now, mut bob, mut saver) = alice_with_floating_picture();
+    let before = objects_of(&h.state().session.doc);
+    for i in 0..5 {
+        arrow(&mut h, true, i > 0);
+        h.step();
+    }
+    assert_eq!(objects_of(&h.state().session.doc), before, "kept while the repeats come");
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    h.step();
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    assert_ne!(objects_of(&h.state().session.doc), before, "sent after the pause");
+    assert_eq!(objects_of(&bob.s.doc), objects_of(&h.state().session.doc));
+}

@@ -994,7 +994,52 @@ pub fn key(app: &mut WordApp, key: egui::Key, m: egui::Modifiers) -> bool {
         _ => return false,
     };
     // Inline objects move with the text: arrows move the caret as usual.
+    if matches!(app.live, Some(crate::live::LiveMode::Linked(_))) {
+        // While live every nudge is a step with the room's lock, and a held arrow key repeats
+        // about 30 times a second: the repeats are summed and go as one (review R-2).
+        if app.session.why_disabled("arrange.nudge").is_some() {
+            return false;
+        }
+        let at = crate::clock::now_ms();
+        let n = app.canvas.nudge.get_or_insert(PendingNudge { dx: 0.0, dy: 0.0, at });
+        n.dx += dx;
+        n.dy += dy;
+        n.at = at;
+        return true;
+    }
     app.run("arrange.nudge", json!({"dx": dx, "dy": dy})).is_ok()
+}
+
+/// Arrow-key repeats of a nudge, summed, waiting to be sent as one `arrange.nudge` while live.
+#[derive(Clone, Copy, Debug)]
+pub struct PendingNudge {
+    dx: f32,
+    dy: f32,
+    /// When the last repeat came (milliseconds, [`crate::clock::now_ms`]).
+    at: f64,
+}
+
+/// How long after the last repeat the summed nudge is sent when the key is still down.
+pub const NUDGE_DEBOUNCE_MS: f64 = 150.0;
+
+/// Send the nudge the arrow keys summed up, if any: one command with the summed offset.
+pub fn flush_nudge(app: &mut WordApp) {
+    if let Some(n) = app.canvas.nudge.take() {
+        let _ = app.run("arrange.nudge", json!({"dx": n.dx, "dy": n.dy}));
+    }
+}
+
+/// Every frame: the summed nudge goes when no arrow key is down any more (the key was released)
+/// or [`NUDGE_DEBOUNCE_MS`] after the last repeat, whichever comes first.
+pub fn tick_nudge(app: &mut WordApp, ctx: &egui::Context) {
+    let Some(n) = app.canvas.nudge else { return };
+    let down = ctx.input(|i| [egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::ArrowUp, egui::Key::ArrowDown].iter().any(|k| i.key_down(*k)));
+    let waited = crate::clock::now_ms() - n.at;
+    if !down || waited >= NUDGE_DEBOUNCE_MS {
+        flush_nudge(app);
+    } else {
+        ctx.request_repaint_after(std::time::Duration::from_millis((NUDGE_DEBOUNCE_MS - waited).ceil() as u64 + 1));
+    }
 }
 
 /// With a text box selected, put the caret at the end of its text (typing goes there).
