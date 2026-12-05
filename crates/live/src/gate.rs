@@ -43,6 +43,10 @@ impl Class {
 pub const STEP: &[&str] = &[
     // W1: the first commands the exclusive-steps design names (page numbers, headers and
     // footers, page setup, lists, tables, styles), tested in `tests/it/step.rs`.
+    // insert.pageNumber with position "current" only inserts a PAGE field in the body, but it stays
+    // a step (W4a M-9, integration lane): a field is an inline object that phase 1 does not share
+    // (see SHAREABLE: "inline objects other than ... body pictures"), so the shareable checks do
+    // not accept it, and insert.pageField, the same field by another command, is a step in W4d.
     "insert.pageNumber",
     "insert.header",
     "insert.footer",
