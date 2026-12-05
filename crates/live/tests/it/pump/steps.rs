@@ -16,6 +16,9 @@ use wordcraft_live::{BlobNotice, Class, OwnPhase, StepFailure, StepOutcome, Step
 
 use super::*;
 
+#[path = "steps_w4d.rs"]
+mod w4d;
+
 /// An editor of a room with steps.
 type Ed = super::Ed<Lossy>;
 
