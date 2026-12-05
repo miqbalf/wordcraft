@@ -120,6 +120,10 @@ pub enum StepFailure {
     NoRight,
     /// `step_read_only`, or a read ticket: the file is read-only for this editor.
     ReadOnly,
+    /// A mouse gesture (a table drag, a pen stroke, a picture drag) was kept to the table,
+    /// paragraph or picture it hit; by the time the step ran, that target was gone (another
+    /// editor deleted it). Nothing was done.
+    TargetGone,
 }
 
 impl StepFailure {
@@ -153,6 +157,7 @@ impl StepFailure {
             StepFailure::UploadFailed => "upload_failed",
             StepFailure::NoRight => "no_right",
             StepFailure::ReadOnly => "read_only",
+            StepFailure::TargetGone => "target_gone",
         }
     }
 
@@ -174,6 +179,7 @@ impl StepFailure {
             | StepFailure::Retry
             | StepFailure::NotShared
             | StepFailure::Rate
+            | StepFailure::TargetGone
             | StepFailure::UploadFailed => STEP_FAILED,
         }
     }

@@ -95,6 +95,7 @@ mod diff;
 pub mod extras;
 pub mod failure;
 pub mod gate;
+pub mod gesture;
 mod local;
 pub mod map;
 mod ops;

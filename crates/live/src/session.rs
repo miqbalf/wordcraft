@@ -1084,7 +1084,8 @@ impl<H: Hub> LiveEditing<H> {
             return Err(CmdError::Disabled(why));
         }
         if class.is_step() {
-            return self.start_step(session, id, params, class);
+            let params = self.anchor_gesture(session, id, params);
+            return self.start_step(session, id, &params, class);
         }
         self.refused = false;
         let result = session.run(id, params);
@@ -1468,6 +1469,21 @@ impl<H: Hub> LiveEditing<H> {
         }
     }
 
+    /// `params` of a mouse gesture kept to the table, paragraph or picture it hit
+    /// ([`crate::gesture`]), so a wait for the step lock cannot move what it hits. The window
+    /// calls it when it keeps a gesture for later; [`LiveEditing::run`] does for the rest.
+    pub fn anchor_gesture(&mut self, session: &mut Session, id: &str, params: &Value) -> Value {
+        if !crate::gesture::is_gesture(id) || params.get(crate::gesture::KEY).is_some() {
+            return params.clone();
+        }
+        // The map names tables by the shared copy: share what was typed first (nothing else is
+        // running, or the step's own flush does it at its turn).
+        if self.step.is_none() && self.queued.is_empty() {
+            self.flush(session);
+        }
+        crate::gesture::attach(session, &self.map, id, params)
+    }
+
     /// Record how a step command ended without running, for the host (the window shows and
     /// translates it, lane W2): the only report, no notice of its own (review G-7).
     fn report(&mut self, command: &str, params: &Value, why: StepFailure) -> CmdError {
@@ -1659,6 +1675,12 @@ impl<H: Hub> LiveEditing<H> {
         } else {
             self.side.resynced = false;
             self.refused = false;
+            // A gesture runs where its target is now; one whose target is gone does nothing.
+            let Ok(params) = crate::gesture::resolve(session, &self.map, &params) else {
+                self.release_step();
+                self.end_step(Some(StepFailure::TargetGone));
+                return Err(CmdError::Disabled(StepFailure::TargetGone.code().to_owned()));
+            };
             lock_probe(&self.side.probe).armed = true;
             let r = session.run(&id, &params);
             // The values (and their uploads) before the send, so craft-live's fence check sees
