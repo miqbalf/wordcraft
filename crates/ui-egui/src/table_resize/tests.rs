@@ -68,6 +68,9 @@ pub(crate) fn steps(h: &mut H, n: usize) {
 /// Held by a test while its harness renders through wgpu: two devices drawing at once crash
 /// Windows' software rasterizer (WARP, `d3d10warp.dll`), which is what a machine without a GPU
 /// or a remote session gets, so those tests take turns.
+/// On Linux the Vulkan loader (`libvulkan.so`) crashes with SIGSEGV when two threads create or
+/// use devices at once (the 2026-12-05 SIGSEGV hunt): every test that calls `.wgpu()` or
+/// `render()` must hold this for its whole run.
 pub(crate) fn gpu_turn() -> std::sync::MutexGuard<'static, ()> {
     static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
     GPU.lock().unwrap_or_else(std::sync::PoisonError::into_inner)

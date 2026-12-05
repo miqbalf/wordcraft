@@ -1047,6 +1047,8 @@ mod tests {
         // egui's dark default added about a fifth more ink than FreeType gives the same text in
         // Firefox on Linux (semi-bold); plain coverage, Firefox's weight, looked soft on the dark
         // tab row. The light boost chosen side by side adds about 7 %.
+        // Renders through wgpu: one device at a time (see `gpu_turn`).
+        let _gpu = crate::table_resize::tests::gpu_turn();
         let (light, dark) = (interface_text_ink(super::Appearance::Light), interface_text_ink(super::Appearance::Dark));
         assert!(light > 0);
         let ratio = dark as f64 / light as f64;
