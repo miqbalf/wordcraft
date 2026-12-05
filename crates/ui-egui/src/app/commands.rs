@@ -354,7 +354,11 @@ impl WordApp {
         // Arrow-key nudges still summed up go before any other edit or selection move.
         if self.canvas.nudge.is_some()
             && id != "arrange.nudge"
-            && (id.starts_with("caret.") || id.starts_with("select.") || self.session.registry.get(id).is_some_and(|c| c.mutates))
+            && (id.starts_with("caret.")
+                || id.starts_with("select.")
+                // Saving, closing or opening: what the keys moved goes first (W4c N-2).
+                || id.starts_with("file.")
+                || self.session.registry.get(id).is_some_and(|c| c.mutates))
         {
             crate::objects::flush_nudge(self);
         }

@@ -1373,6 +1373,11 @@ fn handle_primary_pointer(
             })
         })
     });
+    // Arrow-key nudges still summed up go before a mouse press changes the selection: they are
+    // for the object that was selected when the keys were pressed (W4c N-2).
+    if press.is_some() && app.canvas.nudge.is_some() {
+        crate::objects::flush_nudge(app);
+    }
     if app.canvas.table_tool.is_none() && press.is_some_and(|p| app.controls.on_button(p)) {
         return;
     }
@@ -1402,6 +1407,10 @@ fn paint_white_space_seams(painter: &egui::Painter, rects: &[Rect], geo: &Geomet
 }
 
 fn handle_secondary_selection(app: &mut WordApp, resp: &egui::Response, rects: &[Rect], layout: &DocLayout, geo: &Geometry, secondary_clicked: bool) {
+    // As for a primary press: a pending nudge goes before a right-click moves the selection.
+    if secondary_clicked && app.canvas.nudge.is_some() {
+        crate::objects::flush_nudge(app);
+    }
     // Selected table cells: a right-click off them drops them, even between the selection's ends
     // (beside a selected column), so the menu acts on the cell clicked.
     if secondary_clicked

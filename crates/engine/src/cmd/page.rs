@@ -42,67 +42,30 @@ pub fn specs() -> Vec<CommandSpec> {
             .pure(),
         CommandSpec::new("layout.fitOnePage", "Fit One Page", "Layout › Page Setup", fit_page::fit_one_page)
             .params(r#"{"maxDeltaPt"?: pt (default: 2.0), "stepPt"?: pt (default: the built-in discrete candidate table; when given, up to 20 fine steps), "adjustSpacing"?: bool (default: true)}"#),
-        // API and agent callers that pass `section` must also pass `base`, the section they
-        // read it from. Without it the whole section replaces what is there when the command
-        // runs, and under live editing that can undo another editor's step that landed between
-        // the caller's read and the run. (`LiveEditing::run` adds `base` itself from the section
-        // at call time, which is only right when the caller read the section just before; the
-        // Page Setup dialog does not pass `section`, it sends the changed fields as `base`/`section`
-        // in one call.)
+        // API and agent callers that pass `section` must also pass `base`, the section they read
+        // it from: only the fields that differ from `base` are applied. Without `base` the whole
+        // section replaces what is there when the command runs, and under live editing that can
+        // undo another editor's step that landed between the caller's read and the run.
+        // `LiveEditing::run` fills `base` in from the section at call time when it is missing,
+        // which is only right for a caller that read the section just before. The Page Setup
+        // dialog passes both, and `mirror` and `differentOddEven`, so its OK is one command.
         CommandSpec::new("layout.pageSetup", "Page Setup", "Layout › Page Setup", |s, v| {
-            if let Some(props) = v.get("section") {
-                let mut new: SectionProps = serde_json::from_value(props.clone()).map_err(|e| CmdError::Params(e.to_string()))?;
-                // Whether the sides or the flag are among what the caller changes: only then
-                // does the orientation follow the sides (R1-2); a section whose flag disagrees
-                // with its sides keeps the flag through an unrelated change such as a margin.
-                let now = sect(s);
-                let sides_changed = new.page_w != now.page_w || new.page_h != now.page_h || new.landscape != now.landscape;
-                validate_section(&mut new, sides_changed)?;
-                // With `base` (the section the caller started from) only the fields that differ
-                // from it are applied, onto the section as it stands now: a step that waited for
-                // its lock must not put back what another editor changed meanwhile (a header or
-                // footer reference, a margin).
-                let Some(base) = v.get("base") else { return with_sect(s, |x| *x = new.clone()) };
-                let orientation_keys = ["pageW", "pageH", "landscape"];
-                serde_json::from_value::<SectionProps>(base.clone()).map_err(|e| CmdError::Params(format!("base: {e}")))?;
-                let (Some(want), Some(was)) = (props.as_object(), base.as_object()) else {
-                    return Err(CmdError::Params("section and base must be objects".into()));
-                };
-                let bad = std::cell::RefCell::new(None);
-                let result = with_sect(s, |x| {
-                    let Ok(Value::Object(mut now)) = serde_json::to_value(&*x) else { return };
-                    let mut derive = false;
-                    for (k, val) in want {
-                        if was.get(k) != Some(val) {
-                            now.insert(k.clone(), val.clone());
-                            derive |= orientation_keys.contains(&k.as_str());
-                        }
-                    }
-                    for k in was.keys() {
-                        if !want.contains_key(k) {
-                            now.remove(k);
-                            derive |= orientation_keys.contains(&k.as_str());
-                        }
-                    }
-                    match serde_json::from_value::<SectionProps>(Value::Object(now)) {
-                        Ok(mut merged) => match validate_section(&mut merged, derive) {
-                            Ok(()) => *x = merged,
-                            Err(e) => *bad.borrow_mut() = Some(e),
-                        },
-                        Err(e) => *bad.borrow_mut() = Some(CmdError::Params(e.to_string())),
-                    }
-                });
-                // The closure cannot return an error; the first one it met is reported (the
-                // section it failed on was left as it was).
-                return match bad.into_inner() {
-                    Some(e) => Err(e),
-                    None => result,
-                };
+            if v.get("section").is_some() {
+                let section = page_setup_section(s, v)?;
+                // The two document settings the Page Setup dialog also sets, so that its OK is
+                // one command: one step and one undo under live editing.
+                if let Some(on) = p::bool(v, "mirror") {
+                    s.doc.settings.mirror_margins = on;
+                }
+                if let Some(on) = p::bool(v, "differentOddEven") {
+                    s.doc.settings.even_odd_headers = on;
+                }
+                return Ok(section);
             }
             s.push_ui_request(json!({"open": "pageSetup"}));
             Ok(serde_json::to_value(sect(s)).unwrap_or(Value::Null))
         })
-        .params(r#"{"section"?: SectionProps, "base"?: SectionProps (the section `section` was made from: only fields that differ from it are applied to the current section; live editing adds it)} (replaces the whole section, headers and footers included; checked like Size, Margins, Columns, Line Numbers, Footnotes and Page Borders: non-finite numbers and margins that leave no room for text are refused; page sides 7.2–1584 pt, 1–12 columns with 0–300 pt gaps, header/footer/gutter 0–1584 pt, page border width 0.25–6 pt and distance 0–31 pt, note start 1–32767, line numbers start 1–32767, countBy 1–100, distance 0–1584 pt are clamped)"#),
+        .params(r#"{"section"?: SectionProps, "base"?: SectionProps (the section `section` was made from: only fields that differ from it are applied to the current section; live editing adds it), "mirror"?: bool and "differentOddEven"?: bool (the two document settings Page Setup also sets; with `section` only)} (replaces the whole section, headers and footers included; checked like Size, Margins, Columns, Line Numbers, Footnotes and Page Borders: non-finite numbers and margins that leave no room for text are refused; page sides 7.2–1584 pt, 1–12 columns with 0–300 pt gaps, header/footer/gutter 0–1584 pt, page border width 0.25–6 pt and distance 0–31 pt, note start 1–32767, line numbers start 1–32767, countBy 1–100, distance 0–1584 pt are clamped)"#),
         CommandSpec::new("layout.verticalAlign", "Vertical Alignment", "Layout › Page Setup › Layout", |s, v| {
             let va = wordcraft_doc::section::PageVAlign::parse(p::str(v, "value").unwrap_or_default());
             with_sect(s, |x| x.valign = va)
@@ -457,6 +420,58 @@ pub fn columns_preset_at(s: &Session) -> Option<&'static str> {
         (3, _) if equal => Some("three"),
         _ => None,
     }
+}
+
+/// `layout.pageSetup` with a `section`: replace the section, or with a `base` merge what differs.
+fn page_setup_section(s: &mut Session, v: &Value) -> CmdResult {
+    let Some(props) = v.get("section") else { return Err(CmdError::Params("section is missing".into())) };
+    let mut new: SectionProps = serde_json::from_value(props.clone()).map_err(|e| CmdError::Params(e.to_string()))?;
+    // Whether the sides or the flag are among what the caller changes: only then
+    // does the orientation follow the sides (R1-2); a section whose flag disagrees
+    // with its sides keeps the flag through an unrelated change such as a margin.
+    let now = sect(s);
+    let sides_changed = new.page_w != now.page_w || new.page_h != now.page_h || new.landscape != now.landscape;
+    validate_section(&mut new, sides_changed)?;
+    // With `base` (the section the caller started from) only the fields that differ
+    // from it are applied, onto the section as it stands now: a step that waited for
+    // its lock must not put back what another editor changed meanwhile (a header or
+    // footer reference, a margin).
+    let Some(base) = v.get("base") else { return with_sect(s, |x| *x = new.clone()) };
+    let orientation_keys = ["pageW", "pageH", "landscape"];
+    serde_json::from_value::<SectionProps>(base.clone()).map_err(|e| CmdError::Params(format!("base: {e}")))?;
+    let (Some(want), Some(was)) = (props.as_object(), base.as_object()) else {
+        return Err(CmdError::Params("section and base must be objects".into()));
+    };
+    let bad = std::cell::RefCell::new(None);
+    let result = with_sect(s, |x| {
+        let Ok(Value::Object(mut now)) = serde_json::to_value(&*x) else { return };
+        let mut derive = false;
+        for (k, val) in want {
+            if was.get(k) != Some(val) {
+                now.insert(k.clone(), val.clone());
+                derive |= orientation_keys.contains(&k.as_str());
+            }
+        }
+        for k in was.keys() {
+            if !want.contains_key(k) {
+                now.remove(k);
+                derive |= orientation_keys.contains(&k.as_str());
+            }
+        }
+        match serde_json::from_value::<SectionProps>(Value::Object(now)) {
+            Ok(mut merged) => match validate_section(&mut merged, derive) {
+                Ok(()) => *x = merged,
+                Err(e) => *bad.borrow_mut() = Some(e),
+            },
+            Err(e) => *bad.borrow_mut() = Some(CmdError::Params(e.to_string())),
+        }
+    });
+    // The closure cannot return an error; the first one it met is reported (the
+    // section it failed on was left as it was).
+    return match bad.into_inner() {
+        Some(e) => Err(e),
+        None => result,
+    };
 }
 
 /// Checks a whole section handed to `layout.pageSetup` by the rules of Size, Margins, Columns,

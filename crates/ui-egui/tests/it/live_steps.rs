@@ -1037,3 +1037,256 @@ fn a_held_arrow_key_sends_its_nudge_after_the_pause_in_the_repeats() {
     assert_ne!(objects_of(&h.state().session.doc), before, "sent after the pause");
     assert_eq!(objects_of(&bob.s.doc), objects_of(&h.state().session.doc));
 }
+
+// ---------------------------------------------------------------------------------------------
+// W4 integration begin
+
+/// W4a R1-4: the Page Setup dialog's OK with margins, orientation and size changed is ONE step
+/// under live editing (it was one per command), and one Undo puts all three back, on Alice, Bob
+/// and in the file the saver writes.
+#[test]
+fn page_setup_ok_is_one_step_and_one_undo_under_live_editing() {
+    use wordcraft_engine::cmd::page::sect;
+    use wordcraft_ui_egui::dialogs::Dialog;
+    let ppu = wordcraft_ui_egui::options::unit().pt_per_unit();
+    let (mut h, relay, now) = alice_on_steps();
+    let mut bob = Peer::join(&relay, "bob", &[craft_collab::CAP_STEPS]);
+    let mut saver = Peer::join(&relay, wordcraft_live::SERVICE_UID, &[craft_collab::CAP_STEP]);
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    let shape = |s: &wordcraft_engine::Session| {
+        let x = sect(s);
+        (x.page_w.round(), x.page_h.round(), x.landscape, x.margin_top.round(), x.margin_left.round())
+    };
+    let saved = |saver: &mut Peer| {
+        let state = saver.le.checkpoint().unwrap();
+        let doc = saver.le.saved_document(&saver.s, &state).unwrap();
+        let x = &doc.last_section;
+        (x.page_w.round(), x.page_h.round(), x.landscape, x.margin_top.round(), x.margin_left.round())
+    };
+    let original = shape(&h.state().session);
+    assert!(!original.2, "a portrait page to begin with");
+
+    h.state_mut().run("ui.dialog", json!({"name": "pageSetup"})).unwrap();
+    h.run_steps(3);
+    let Some(Dialog::PageSetup { paper, landscape, top, left, .. }) = h.state_mut().dialog.as_mut() else { panic!("no page setup dialog") };
+    // A new size (700 x 500 pt, so wide: landscape), new margins.
+    *paper = (700.0 / ppu, 500.0 / ppu);
+    *landscape = true;
+    *top = 60.0 / ppu;
+    *left = 80.0 / ppu;
+    h.run_steps(2);
+    let ops = step_ops(&relay);
+    h.get_by_label("OK").click();
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    assert!(h.state().dialog.is_none(), "the dialog closed");
+    assert!(!has_label(&h, FAILED));
+    let changed = (700.0, 500.0, true, 60.0, 80.0);
+    assert_eq!(step_ops(&relay) - ops, 1, "OK is one step op");
+    assert_eq!(shape(&h.state().session), changed, "Alice");
+    assert_eq!(shape(&bob.s), changed, "Bob");
+    assert_eq!(saved(&mut saver), changed, "the saver's file");
+
+    let ops = step_ops(&relay);
+    assert!(h.state_mut().run("edit.undo", json!({})).is_ok());
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    assert!(!has_label(&h, FAILED));
+    assert_eq!(step_ops(&relay) - ops, 1, "one Undo is one step op");
+    assert_eq!(shape(&h.state().session), original, "one Undo put size, orientation and margins back: Alice");
+    assert_eq!(shape(&bob.s), original, "Bob");
+    assert_eq!(saved(&mut saver), original, "the saver's file");
+}
+
+/// A pointer press and release at `at`, through the window's input.
+fn click(h: &mut Harness<'static, WordApp>, at: egui::Pos2) {
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.input_mut().events.push(button(true));
+    h.step();
+    h.input_mut().events.push(button(false));
+    h.step();
+}
+
+/// The text of the first paragraph, where the picture is anchored.
+fn picture_at(h: &Harness<'static, WordApp>) -> usize {
+    h.state().session.doc.body[0].as_para().unwrap().text.find('\u{FFFC}').expect("the picture")
+}
+
+/// W4c N-2: a click made while an arrow key is still held (or within the debounce) must not take
+/// the summed nudge away from the picture it was made for: it goes to that picture first.
+/// Clicks on text (which set the selection directly, never through a command) and on another
+/// picture are both covered.
+#[test]
+fn a_click_while_an_arrow_is_held_sends_the_nudge_to_the_first_picture() {
+    for on_picture in [false, true] {
+        let (mut h, relay, now, mut bob, mut saver) = alice_with_floating_picture();
+        if on_picture {
+            // A second floating picture, put well to the right of the first.
+            let first = picture_at(&h);
+            let len = h.state().session.doc.body[0].as_para().unwrap().text.len();
+            caret(&mut h, 0, len);
+            assert!(h.state_mut().run("insert.picture", json!({"data": PIXEL})).is_ok());
+            settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+            let second = h.state().session.doc.body[0].as_para().unwrap().text.rfind('\u{FFFC}').expect("the second picture");
+            assert_ne!(first, second);
+            h.state_mut().session.sel = Selection { anchor: Pos::body(0, second), focus: Pos::body(0, second + '\u{FFFC}'.len_utf8()) };
+            assert!(h.state_mut().run("arrange.wrap", json!({"wrap": "square"})).is_ok());
+            assert!(h.state_mut().run("arrange.nudge", json!({"dx": 250.0, "dy": 0.0})).is_ok());
+            settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+            h.state_mut().session.sel = Selection { anchor: Pos::body(0, first), focus: Pos::body(0, first + '\u{FFFC}'.len_utf8()) };
+            h.step();
+        }
+        let first = picture_at(&h);
+        // What three nudges of the first picture make.
+        let mut single = wordcraft_engine::Session::new(h.state().session.doc.clone());
+        single.sel = Selection { anchor: Pos::body(0, first), focus: Pos::body(0, first + '\u{FFFC}'.len_utf8()) };
+        for _ in 0..3 {
+            single.run("arrange.nudge", &json!({"dx": 6.0, "dy": 0.0})).unwrap();
+        }
+        let want = objects_of(&single.doc);
+        let before = objects_of(&h.state().session.doc);
+        assert_ne!(want, before);
+        for i in 0..3 {
+            arrow(&mut h, true, i > 0);
+            h.step();
+        }
+        assert_eq!(objects_of(&h.state().session.doc), before, "the nudge is still waiting");
+        // The click: on the other picture, or on text far from the pictures.
+        let target = if on_picture {
+            let layout = h.state_mut().session.layout();
+            let second = h.state().session.doc.body[0].as_para().unwrap().text.rfind('\u{FFFC}').unwrap();
+            let rect = layout.pages[0]
+                .items
+                .iter()
+                .find_map(|it| match it {
+                    wordcraft_engine::layout::Placed::Image { rect, off, .. } if *off == second => Some(*rect),
+                    _ => None,
+                })
+                .expect("the second picture is on page 0");
+            wordcraft_ui_egui::canvas::page_to_screen(h.state_mut(), 0, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0).unwrap()
+        } else {
+            wordcraft_ui_egui::canvas::page_to_screen(h.state_mut(), 0, 300.0, 600.0).unwrap()
+        };
+        click(&mut h, target);
+        settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+        assert!(!has_label(&h, FAILED));
+        let moved = objects_of(&h.state().session.doc);
+        // The second picture is where the test put it; the first has moved by the three nudges.
+        assert_eq!(moved, want, "on_picture={on_picture}: the nudge landed on the first picture");
+        assert_eq!(objects_of(&bob.s.doc), want, "Bob");
+        assert_eq!(objects_of(&saver.s.doc), want, "the saver");
+    }
+}
+
+/// W4c N-1: while an arrow key is held under live editing the nudge is sent at most every 300 ms,
+/// so the picture visibly moves during a long hold; a one second hold is no more than five step
+/// ops and the final position is where the same number of single nudges put it.
+#[test]
+fn a_one_second_hold_moves_the_picture_during_the_hold_in_at_most_five_steps() {
+    let (mut h, relay, now, mut bob, mut saver) = alice_with_floating_picture();
+    let first = picture_at(&h);
+    let mut single = wordcraft_engine::Session::new(h.state().session.doc.clone());
+    single.sel = h.state().session.sel.clone();
+    let before = objects_of(&h.state().session.doc);
+    let ops = step_ops(&relay);
+    let start = std::time::Instant::now();
+    let mut repeats = 0;
+    let mut moved_before_release = false;
+    while start.elapsed() < std::time::Duration::from_millis(1000) {
+        arrow(&mut h, true, repeats > 0);
+        repeats += 1;
+        h.step();
+        for p in [&mut bob, &mut saver] {
+            p.le.pump(&mut p.s);
+        }
+        now.set(now.get() + 33.0);
+        moved_before_release |= objects_of(&h.state().session.doc) != before;
+        std::thread::sleep(std::time::Duration::from_millis(33));
+    }
+    assert!(moved_before_release, "the picture moved while the key was still held ({repeats} repeats)");
+    arrow(&mut h, false, false);
+    h.step();
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    let sent = step_ops(&relay) - ops;
+    assert!((2..=5).contains(&sent), "{sent} step ops for a one second hold");
+    for _ in 0..repeats {
+        single.run("arrange.nudge", &json!({"dx": 6.0, "dy": 0.0})).unwrap();
+    }
+    let _ = first;
+    let want = objects_of(&single.doc);
+    assert_eq!(objects_of(&h.state().session.doc), want, "Alice: every repeat counted");
+    assert_eq!(objects_of(&bob.s.doc), want, "Bob");
+    assert_eq!(objects_of(&saver.s.doc), want, "the saver");
+    assert!(!has_label(&h, FAILED));
+}
+
+/// W4c M-5: a column resize made with the real mouse (press on the border, moves, release)
+/// through the window's input path, under live editing: one step op, the same table on every
+/// editor and in the saver's file, and one Undo puts it back.
+#[test]
+fn a_column_border_drag_with_the_mouse_is_one_step_under_live_editing() {
+    let (mut h, relay, now) = alice_on_steps();
+    let mut bob = Peer::join(&relay, "bob", &[craft_collab::CAP_STEPS]);
+    let mut saver = Peer::join(&relay, wordcraft_live::SERVICE_UID, &[craft_collab::CAP_STEP]);
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    caret(&mut h, 0, 0);
+    assert!(h.state_mut().run("insert.table", json!({"rows": 2, "cols": 3})).is_ok());
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    let t = h.state().session.doc.body.iter().position(|b| b.as_table().is_some()).expect("the table");
+    let cell = Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![t as u32, 0, 0, 0]), 0);
+    h.state_mut().session.sel = Selection { anchor: cell.clone(), focus: cell };
+    h.step();
+    let original = tables_of(&h.state().session.doc);
+    let rect = {
+        use wordcraft_engine::layout::Placed;
+        let layout = h.state_mut().session.layout();
+        layout.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Cell { rect, row: 0, cell: 0, covered: false, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("the first cell is on page 0")
+    };
+    let y = rect.y + rect.h / 2.0;
+    let start = wordcraft_ui_egui::canvas::page_to_screen(h.state_mut(), 0, rect.right(), y).unwrap();
+    let end = wordcraft_ui_egui::canvas::page_to_screen(h.state_mut(), 0, rect.right() + 30.0, y).unwrap();
+    let button = |at: egui::Pos2, pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let ops = step_ops(&relay);
+    h.input_mut().events.push(egui::Event::PointerMoved(start));
+    h.step();
+    h.step();
+    h.input_mut().events.push(button(start, true));
+    h.step();
+    for k in 1..=5 {
+        h.input_mut().events.push(egui::Event::PointerMoved(start + (end - start) * (k as f32 / 5.0)));
+        h.step();
+    }
+    assert_eq!(tables_of(&h.state().session.doc), original, "the table waits for the release");
+    assert_eq!(step_ops(&relay), ops, "nothing is sent while dragging");
+    h.input_mut().events.push(button(end, false));
+    h.step();
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    assert!(!has_label(&h, FAILED), "no failure shown");
+    assert_eq!(step_ops(&relay) - ops, 1, "the drag is one step op");
+    let resized = tables_of(&h.state().session.doc);
+    assert_ne!(resized, original, "the column changed");
+    assert_eq!(tables_of(&bob.s.doc), resized, "Bob shows the same table");
+    assert_eq!(tables_of(&saver.s.doc), resized, "so does the saver, which writes the file");
+    let state = saver.le.checkpoint().unwrap();
+    let saved = saver.le.saved_document(&saver.s, &state).unwrap();
+    assert_eq!(tables_of(&saved), resized, "and the file it saved");
+    let ops = step_ops(&relay);
+    assert!(h.state_mut().run("edit.undo", json!({})).is_ok());
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    assert_eq!(step_ops(&relay) - ops, 1, "one Undo");
+    assert_eq!(tables_of(&h.state().session.doc), original, "the Undo put the table back");
+    assert_eq!(tables_of(&bob.s.doc), original, "on Bob too");
+}
+// W4 integration end.

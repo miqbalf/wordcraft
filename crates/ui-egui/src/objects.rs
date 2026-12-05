@@ -1001,10 +1001,15 @@ pub fn key(app: &mut WordApp, key: egui::Key, m: egui::Modifiers) -> bool {
             return false;
         }
         let at = crate::clock::now_ms();
-        let n = app.canvas.nudge.get_or_insert(PendingNudge { dx: 0.0, dy: 0.0, at });
+        let n = app.canvas.nudge.get_or_insert(PendingNudge { dx: 0.0, dy: 0.0, at, since: at });
         n.dx += dx;
         n.dy += dy;
         n.at = at;
+        // A key held for a long time: send what has been summed so far, so the picture moves
+        // while the key is down (W4c N-1).
+        if at - n.since >= NUDGE_MAX_HOLD_MS {
+            flush_nudge(app);
+        }
         return true;
     }
     app.run("arrange.nudge", json!({"dx": dx, "dy": dy})).is_ok()
@@ -1017,10 +1022,17 @@ pub struct PendingNudge {
     dy: f32,
     /// When the last repeat came (milliseconds, [`crate::clock::now_ms`]).
     at: f64,
+    /// When the first repeat since the last send came.
+    since: f64,
 }
 
 /// How long after the last repeat the summed nudge is sent when the key is still down.
 pub const NUDGE_DEBOUNCE_MS: f64 = 150.0;
+
+/// The longest a held key's nudge waits before it is sent, so the picture visibly moves during a
+/// long hold (one step about every 300 ms; the debounce alone never fires while repeats keep
+/// coming).
+pub const NUDGE_MAX_HOLD_MS: f64 = 300.0;
 
 /// Send the nudge the arrow keys summed up, if any: one command with the summed offset.
 pub fn flush_nudge(app: &mut WordApp) {
@@ -1034,11 +1046,13 @@ pub fn flush_nudge(app: &mut WordApp) {
 pub fn tick_nudge(app: &mut WordApp, ctx: &egui::Context) {
     let Some(n) = app.canvas.nudge else { return };
     let down = ctx.input(|i| [egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::ArrowUp, egui::Key::ArrowDown].iter().any(|k| i.key_down(*k)));
-    let waited = crate::clock::now_ms() - n.at;
-    if !down || waited >= NUDGE_DEBOUNCE_MS {
+    let now = crate::clock::now_ms();
+    let waited = now - n.at;
+    if !down || waited >= NUDGE_DEBOUNCE_MS || now - n.since >= NUDGE_MAX_HOLD_MS {
         flush_nudge(app);
     } else {
-        ctx.request_repaint_after(std::time::Duration::from_millis((NUDGE_DEBOUNCE_MS - waited).ceil() as u64 + 1));
+        let until_max = NUDGE_MAX_HOLD_MS - (now - n.since);
+        ctx.request_repaint_after(std::time::Duration::from_millis((NUDGE_DEBOUNCE_MS - waited).min(until_max).ceil() as u64 + 1));
     }
 }
 

@@ -76,6 +76,37 @@ pub(super) fn run_as_one_step(app: &mut WordApp, commands: Vec<(&str, Value)>) -
     Ok(())
 }
 
+/// Page Setup's OK. Without live editing the commands run as one undo step
+/// ([`run_as_one_step`]). Under live editing each would be a step of its own (a lock and an undo
+/// each), so the commands run on a scratch copy of the document and what they changed goes out
+/// as ONE `layout.pageSetup`: the new section, the section it was made from as `base` (so only
+/// the changed fields are applied when the step runs), and the two settings Page Setup also
+/// sets. A refused command applies nothing, as before.
+pub(super) fn run_page_setup(app: &mut WordApp, commands: Vec<(&str, Value)>) -> Result<(), String> {
+    use wordcraft_engine::cmd::page::sect;
+    if app.live_link().is_none() || commands.is_empty() {
+        return run_as_one_step(app, commands);
+    }
+    let mut scratch = wordcraft_engine::Session::new(app.session.doc.clone());
+    scratch.sel = app.session.sel.clone();
+    for (id, params) in commands {
+        scratch.run(id, &params).map_err(|e| e.to_string())?;
+    }
+    let (was, now) = (sect(&app.session), sect(&scratch));
+    let (settings, new_settings) = (&app.session.doc.settings, &scratch.doc.settings);
+    let mut params = json!({"section": now, "base": was});
+    if settings.mirror_margins != new_settings.mirror_margins {
+        params["mirror"] = json!(new_settings.mirror_margins);
+    }
+    if settings.even_odd_headers != new_settings.even_odd_headers {
+        params["differentOddEven"] = json!(new_settings.even_odd_headers);
+    }
+    if now == was && params.get("mirror").is_none() && params.get("differentOddEven").is_none() {
+        return Ok(());
+    }
+    app.run("layout.pageSetup", params).map(|_| ())
+}
+
 /// Page Setup's Paper group (#1433): a Paper size list (the named sizes and Custom size) and
 /// the width and height. The fields follow the orientation (the wide side is the width in
 /// landscape), and a typed size that is wider than tall turns the orientation to landscape.

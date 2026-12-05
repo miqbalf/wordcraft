@@ -4,7 +4,7 @@ use super::find::{FindTab, SEARCH_SUGGESTIONS, command_matches, find_in_navigati
 use super::font::{apply_font, font_box, font_sample_box, font_sample_props, sample_paper};
 use super::forms::{cell_margins_dialog, custom_properties, table_properties};
 use super::mailings::{ADDRESS_PARTS, recipient_list, rule_params};
-use super::page_setup::{page_layout_commands, page_paper_group, page_valign_combo, page_valign_value, run_as_one_step};
+use super::page_setup::{page_layout_commands, page_paper_group, page_valign_combo, page_valign_value, run_page_setup};
 use super::paragraph::{ParaNumber, apply_paragraph, para_check, para_number, para_special};
 use super::styles::manage_styles;
 use super::{Dialog, MeasureExt, Tokens, Ui, Value, WordApp, json, semibold, vec2};
@@ -721,7 +721,7 @@ fn page_setup_dialog(app: &mut WordApp, ui: &mut Ui, d: &mut Dialog) -> bool {
                 if *first_page != wordcraft_engine::cmd::page::sect(&app.session).title_page {
                     commands.push(("layout.differentFirstPage", json!({"value": *first_page})));
                 }
-                run_as_one_step(app, commands)
+                run_page_setup(app, commands)
             });
         if let Err(e) = result {
             *message = e;

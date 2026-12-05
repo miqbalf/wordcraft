@@ -1153,6 +1153,8 @@ impl WordApp {
     }
 
     fn end_pause_for_page(&mut self, closing: bool) {
+        // Arrow-key nudges still summed up go first: the page may not get another frame.
+        crate::objects::flush_nudge(self);
         let Some(LiveMode::Linked(link)) = &mut self.live else { return };
         if closing {
             link.step_link_mut().closing();
@@ -1194,7 +1196,9 @@ impl WordApp {
         // A selection changed outside a command since the last kept one (a drag in the same
         // frame) goes first, or is put back when there is no room.
         keep_drift(ui, &self.session.doc, &mut self.session.sel);
-        if !(mutates || (moves_selection(id) && !ui.queue.is_empty())) {
+        // A selection move waits behind what waits, and behind the window's own step that waits
+        // for the lock: that step runs on the selection it was made with (W4c N-2).
+        if !(mutates || (moves_selection(id) && (!ui.queue.is_empty() || ui.waiting_own.is_some()))) {
             return None;
         }
         if ui.queue.len() >= QUEUE_CAP {
