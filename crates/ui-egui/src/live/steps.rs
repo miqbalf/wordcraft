@@ -1089,6 +1089,8 @@ struct Outcome {
     notices: Vec<String>,
     /// Own step commands that ran after waiting: their follow-up comes before the replay.
     ran: Vec<(String, Value, Result<Value, String>)>,
+    /// Where in `notices` the last failure's text is, for an `UndoReset` that words it instead.
+    failure_notice: Option<usize>,
 }
 
 /// Put the selection back to the one the queue left when it changed outside a command since:
@@ -1539,11 +1541,14 @@ fn take_event(ui: &mut StepUi, event: StepEvent, now: f64, off: Option<StepsOff>
         }
         StepEvent::Failed { why, .. } if ui.told_failure.is_some_and(|(told, at)| told == why && now - at < ANNOUNCE_GAP_MS) => {
             log::debug!("live: step failure {} reported again; shown once", why.code());
+            // Its notice is another command's: an `UndoReset` after this one keeps it.
+            out.failure_notice = None;
         }
         StepEvent::UndoReset { .. } => {
-            // In place of the failure's own text, shown in this same batch.
-            if ui.told_failure.is_some_and(|(_, at)| at == now) {
-                out.notices.pop();
+            // In place of the failure's own text, shown in this same batch (review m-7): that
+            // notice goes, whatever came after it, and the announcement is replaced, not added to.
+            if let Some(i) = out.failure_notice.take() {
+                out.notices.remove(i);
             }
             let text = tl!(UNDO_RESET).to_string();
             ui.announcer.always(text.clone(), now);
@@ -1556,6 +1561,7 @@ fn take_event(ui: &mut StepUi, event: StepEvent, now: f64, off: Option<StepsOff>
             ui.mark(StepMark { ms: span(asked, at_ms), paused_ms: None, outcome: why.code() });
             let text = failure_text(why, off);
             ui.announcer.always(text.clone(), now);
+            out.failure_notice = Some(out.notices.len());
             out.notices.push(text);
         }
         _ => {}

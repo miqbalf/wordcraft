@@ -3,7 +3,7 @@ use wordcraft_doc::{Block, Document, Pos};
 
 use super::{
     ANNOUNCE_GAP_MS, ANNOUNCE_HOLD_MS, Announcer, CHANGING, FAILED, LEFT_OUT, MAKING, MAKING_SLOW, NO_SERVICE, OFFLINE, OLD_CLIENT, PAUSED,
-    QUEUE_FULL, RESUMED, STILL_WAITING, StepFailure, StepsOff, TOO_LARGE, UNDO_CONFLICT, UPDATED, WAITING_FOR, WHAT_CONTEXT, anchors_of,
+    QUEUE_FULL, RESUMED, STILL_WAITING, StepFailure, StepsOff, TOO_LARGE, UNDO_CONFLICT, UNDO_RESET, UPDATED, WAITING_FOR, WHAT_CONTEXT, anchors_of,
     failure_text, placed, what_key,
 };
 use crate::i18n::{Lang, set_current};
@@ -380,6 +380,31 @@ fn a_step_failure_is_shown_once() {
     assert!(super::is_step_failure_notice(FAILED));
     assert!(super::is_step_failure_notice("This Undo would change the styles, which someone else has changed since. It wasn't undone."));
     assert!(!super::is_step_failure_notice("Reconnecting…"));
+}
+
+/// An `UndoReset` words its own failure instead: that failure's notice goes and the reset is
+/// announced in its place. A failure shown once for an earlier command keeps its notice
+/// (review m-7).
+#[test]
+fn an_undo_reset_replaces_its_own_failure_notice_only() {
+    let reset = || super::StepEvent::UndoReset { at_ms: 10.0 };
+    let mut ui = super::StepUi::default();
+    let mut out = super::Outcome::default();
+    super::take_event(&mut ui, super::StepEvent::Failed { at_ms: 10.0, why: StepFailure::TooLarge }, 10.0, None, &mut out);
+    super::take_event(&mut ui, super::StepEvent::Failed { at_ms: 10.0, why: StepFailure::LockLost }, 10.0, None, &mut out);
+    super::take_event(&mut ui, reset(), 10.0, None, &mut out);
+    assert_eq!(out.notices, vec![TOO_LARGE.to_string(), UNDO_RESET.to_string()], "the taken-back step's text is replaced");
+    assert_eq!(ui.announcer.text, UNDO_RESET, "announced once, in its place");
+
+    // A second LockLost inside the gap is not shown again: the reset after it leaves the first
+    // command's notice alone.
+    let mut ui = super::StepUi::default();
+    let mut out = super::Outcome::default();
+    let failed = || super::StepEvent::Failed { at_ms: 10.0, why: StepFailure::LockLost };
+    super::take_event(&mut ui, failed(), 10.0, None, &mut out);
+    super::take_event(&mut ui, failed(), 10.0, None, &mut out);
+    super::take_event(&mut ui, reset(), 10.0, None, &mut out);
+    assert_eq!(out.notices, vec![FAILED.to_string(), UNDO_RESET.to_string()]);
 }
 
 /// Enter in a cell moves positions past it to the cell's next paragraph, and the cell's later
