@@ -16,6 +16,9 @@ use wordcraft_live::{BlobNotice, Class, OwnPhase, StepFailure, StepOutcome, Step
 
 use super::*;
 
+// W4a: page setup and page numbers.
+mod layout;
+
 /// An editor of a room with steps.
 type Ed = super::Ed<Lossy>;
 
@@ -918,7 +921,37 @@ const SEQUENCE: &[(&str, &str)] = &[
     ("references.footnote", r#"{"text": "A note"}"#),
     ("insert.bookmark", r#"{"name": "seq"}"#),
     ("layout.break", r#"{"kind": "page"}"#),
+    // W4a: page setup and page numbers.
+    ("layout.pageNumberFormat", r#"{"format": "upperRoman", "start": 3}"#),
+    ("layout.size", r#"{"name": "A4"}"#),
+    ("layout.lineNumbers", r#"{"value": "continuous"}"#),
+    ("layout.hyphenation", r#"{"value": true}"#),
+    ("layout.verticalAlign", r#"{"value": "center"}"#),
+    ("layout.sectionRtl", r#"{"value": true}"#),
+    ("layout.textDirection", r#"{"value": "down"}"#),
+    ("layout.differentFirstPage", r#"{"value": true}"#),
+    ("layout.differentOddEven", r#"{"value": true}"#),
+    ("layout.documentGrid", r#"{"type": "lines", "linesPerPage": 30}"#),
+    ("insert.pageNumber", r#"{"position": "top", "align": "right", "format": "x of y"}"#),
+    ("insert.pageNumber", r#"{"position": "current"}"#),
 ];
+
+/// Where the W4a rows start in [`SEQUENCE`]: the sweep fails on an error from one of these and
+/// needs each of them to have run at least once (W4a fix round 1, M-4).
+const W4A_FROM: usize = 15;
+
+/// Count one W4a row's step that ran; an error is a failure of the sweep.
+fn tally(ran: &mut [usize], seed: u64, command: &str, params: &Value, result: &Result<Value, CmdError>) {
+    let Some(i) = SEQUENCE.iter().skip(W4A_FROM).position(|(id, p)| *id == command && serde_json::from_str::<Value>(p).ok().as_ref() == Some(params))
+    else {
+        return;
+    };
+    match result {
+        Ok(v) if is_pending(v) => {}
+        Ok(_) => ran[i] += 1,
+        Err(e) => panic!("seed {seed}: {command} {params} failed: {e:?}"),
+    }
+}
 
 /// W1-7, merge plan step 13 (the sweep under craft-live's relay): sequences of steps by two
 /// holders, with two other editors typing between and during them, then a late joiner: every
@@ -928,6 +961,7 @@ const SEQUENCE: &[(&str, &str)] = &[
 fn step_sequences_with_typing_converge() {
     let seeds: u64 = std::env::var("WORDCRAFT_STEP_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(12);
     let from: u64 = std::env::var("WORDCRAFT_STEP_SEED_FROM").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mut ran = vec![0usize; SEQUENCE.len() - W4A_FROM];
     for seed in from..seeds {
         let room = Room::new(&["Alpha beta", "Gamma", "Delta epsilon", ""]);
         let mut eds: Vec<Ed> = ["alice", "bob", "carol", "dan", SERVICE_UID].iter().map(|u| room.open(u)).collect();
@@ -947,7 +981,9 @@ fn step_sequences_with_typing_converge() {
                     if e.s.doc.body[para].as_para().is_some() {
                         e.caret(para, 0);
                     }
-                    let _ = e.le.run(&mut e.s, id, &serde_json::from_str(params).unwrap());
+                    let params: Value = serde_json::from_str(params).unwrap();
+                    let r = e.le.run(&mut e.s, id, &params);
+                    tally(&mut ran, seed, id, &params, &r);
                     steps += 1;
                 }
                 1 | 2 => {
@@ -967,12 +1003,33 @@ fn step_sequences_with_typing_converge() {
             e.caret(0, 0);
             let _ = e.le.run(&mut e.s, SEQUENCE[0].0, &serde_json::from_str(SEQUENCE[0].1).unwrap());
         }
+        // One W4a row for every seed, in turn, so a sweep over as many seeds as there are rows
+        // runs each of them.
+        {
+            let (id, params) = SEQUENCE[W4A_FROM + seed as usize % (SEQUENCE.len() - W4A_FROM)];
+            let params: Value = serde_json::from_str(params).unwrap();
+            let e = &mut eds[0];
+            e.caret(0, 0);
+            let r = e.le.run(&mut e.s, id, &params);
+            tally(&mut ran, seed, id, &params, &r);
+        }
         let mut late = room.open("late");
         let mut refs: Vec<&mut Ed> = eds.iter_mut().collect();
         refs.push(&mut late);
         settle(&room, &mut refs);
         assert!(room.step_ops() > 0, "seed {seed}: steps ran");
+        // Steps that ran at a later pump: counted, and an error in one of them fails the sweep.
+        for e in refs.iter_mut().take(2) {
+            for r in e.le.take_step_ran() {
+                tally(&mut ran, seed, &r.command, &r.params, &r.result);
+            }
+        }
         assert_all_same(&mut refs, 4, &format!("seed {seed}"));
+    }
+    if seeds.saturating_sub(from) as usize >= SEQUENCE.len() - W4A_FROM {
+        for (i, n) in ran.iter().enumerate() {
+            assert!(*n > 0, "the sweep never ran {:?}", SEQUENCE[W4A_FROM + i]);
+        }
     }
 }
 

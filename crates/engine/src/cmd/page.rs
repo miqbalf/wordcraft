@@ -46,12 +46,47 @@ pub fn specs() -> Vec<CommandSpec> {
             if let Some(props) = v.get("section") {
                 let mut new: SectionProps = serde_json::from_value(props.clone()).map_err(|e| CmdError::Params(e.to_string()))?;
                 validate_section(&mut new)?;
-                return with_sect(s, |x| *x = new.clone());
+                // With `base` (the section the caller started from) only the fields that differ
+                // from it are applied, onto the section as it stands now: a step that waited for
+                // its lock must not put back what another editor changed meanwhile (a header or
+                // footer reference, a margin).
+                let Some(base) = v.get("base") else { return with_sect(s, |x| *x = new.clone()) };
+                serde_json::from_value::<SectionProps>(base.clone()).map_err(|e| CmdError::Params(format!("base: {e}")))?;
+                let (Some(want), Some(was)) = (props.as_object(), base.as_object()) else {
+                    return Err(CmdError::Params("section and base must be objects".into()));
+                };
+                let bad = std::cell::RefCell::new(None);
+                let result = with_sect(s, |x| {
+                    let Ok(Value::Object(mut now)) = serde_json::to_value(&*x) else { return };
+                    for (k, val) in want {
+                        if was.get(k) != Some(val) {
+                            now.insert(k.clone(), val.clone());
+                        }
+                    }
+                    for k in was.keys() {
+                        if !want.contains_key(k) {
+                            now.remove(k);
+                        }
+                    }
+                    match serde_json::from_value::<SectionProps>(Value::Object(now)) {
+                        Ok(mut merged) => match validate_section(&mut merged) {
+                            Ok(()) => *x = merged,
+                            Err(e) => *bad.borrow_mut() = Some(e),
+                        },
+                        Err(e) => *bad.borrow_mut() = Some(CmdError::Params(e.to_string())),
+                    }
+                });
+                // The closure cannot return an error; the first one it met is reported (the
+                // section it failed on was left as it was).
+                return match bad.into_inner() {
+                    Some(e) => Err(e),
+                    None => result,
+                };
             }
             s.push_ui_request(json!({"open": "pageSetup"}));
             Ok(serde_json::to_value(sect(s)).unwrap_or(Value::Null))
         })
-        .params(r#"{"section"?: SectionProps} (replaces the whole section, headers and footers included; checked like Size, Margins, Columns, Line Numbers, Footnotes and Page Borders: non-finite numbers and margins that leave no room for text are refused; page sides 7.2–1584 pt, 1–12 columns with 0–300 pt gaps, header/footer/gutter 0–1584 pt, page border width 0.25–6 pt and distance 0–31 pt, note start 1–32767, line numbers start 1–32767, countBy 1–100, distance 0–1584 pt are clamped)"#),
+        .params(r#"{"section"?: SectionProps, "base"?: SectionProps (the section `section` was made from: only fields that differ from it are applied to the current section; live editing adds it)} (replaces the whole section, headers and footers included; checked like Size, Margins, Columns, Line Numbers, Footnotes and Page Borders: non-finite numbers and margins that leave no room for text are refused; page sides 7.2–1584 pt, 1–12 columns with 0–300 pt gaps, header/footer/gutter 0–1584 pt, page border width 0.25–6 pt and distance 0–31 pt, note start 1–32767, line numbers start 1–32767, countBy 1–100, distance 0–1584 pt are clamped)"#),
         CommandSpec::new("layout.verticalAlign", "Vertical Alignment", "Layout › Page Setup › Layout", |s, v| {
             let va = wordcraft_doc::section::PageVAlign::parse(p::str(v, "value").unwrap_or_default());
             with_sect(s, |x| x.valign = va)
