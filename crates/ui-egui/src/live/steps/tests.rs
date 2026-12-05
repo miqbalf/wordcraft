@@ -184,6 +184,9 @@ fn step_texts_are_translated_into_indonesian() {
         LEFT_OUT,
         CHANGING,
         super::ANOTHER_EDITOR,
+        // W4c: a gesture whose target someone else changed, and Reset Picture without the original.
+        wordcraft_live::failure::STEP_TARGET_GONE,
+        wordcraft_engine::cmd::objects::RESET_NO_ORIGINAL,
     ];
     let kinds = ["layout", "headers", "styles", "lists", "table", "picture", "refs", "review", "sheet", "design", "anything"];
     if !crate::i18n::catalogs_embedded() {
