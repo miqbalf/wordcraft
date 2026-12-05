@@ -753,7 +753,8 @@ pub struct LiveEditing<H: Hub> {
     /// Step commands waiting behind the one that runs, oldest first (review M-2).
     queued: std::collections::VecDeque<(String, Value, Class)>,
     /// How this editor's step commands ended, oldest first ([`LiveEditing::take_step_outcomes`]).
-    outcomes: Vec<StepOutcome>,
+    /// Each with the step clock when it happened (review m-10).
+    outcomes: Vec<(f64, StepOutcome)>,
     /// Values waiting for their blob: since when, and whether the host was told it is stuck.
     blob_wait: Option<(f64, bool)>,
     blob_notices: Vec<BlobNotice>,
@@ -1211,7 +1212,7 @@ impl<H: Hub> LiveEditing<H> {
     #[cfg(any(test, feature = "test-util"))]
     pub fn take_step_ran(&mut self) -> Vec<StepRan> {
         let mut out = Vec::new();
-        self.outcomes.retain_mut(|o| match o {
+        self.outcomes.retain_mut(|(_, o)| match o {
             StepOutcome::Ran(r) => {
                 out.push(StepRan {
                     command: std::mem::take(&mut r.command),
@@ -1233,7 +1234,19 @@ impl<H: Hub> LiveEditing<H> {
     /// (P-2). The window's one consumer of the outcomes (P-3); the filtered views below are for
     /// tests only.
     pub fn take_step_outcomes(&mut self) -> Vec<StepOutcome> {
+        std::mem::take(&mut self.outcomes).into_iter().map(|(_, o)| o).collect()
+    }
+
+    /// [`LiveEditing::take_step_outcomes`] with the step clock when each happened
+    /// ([`LiveEditing::step_now`]), for the window's latency marks (review m-10).
+    pub fn take_step_outcomes_timed(&mut self) -> Vec<(f64, StepOutcome)> {
         std::mem::take(&mut self.outcomes)
+    }
+
+    /// Record how a step command ended, now.
+    fn outcome(&mut self, o: StepOutcome) {
+        let at = self.step_clock();
+        self.outcomes.push((at, o));
     }
 
     /// Commands values waiting for their blob, for the host ([`BlobNotice`], review M-11).
@@ -1279,7 +1292,7 @@ impl<H: Hub> LiveEditing<H> {
     #[cfg(any(test, feature = "test-util"))]
     pub fn take_step_failures(&mut self) -> Vec<StepFailure> {
         let mut out = Vec::new();
-        self.outcomes.retain(|o| match o {
+        self.outcomes.retain(|(_, o)| match o {
             StepOutcome::Failed { why, .. } => {
                 out.push(*why);
                 false
@@ -1293,7 +1306,7 @@ impl<H: Hub> LiveEditing<H> {
     #[cfg(any(test, feature = "test-util"))]
     pub fn take_step_taken_back(&mut self) -> Vec<(String, StepFailure)> {
         let mut out = Vec::new();
-        self.outcomes.retain(|o| match o {
+        self.outcomes.retain(|(_, o)| match o {
             StepOutcome::TakenBack { command, why, .. } => {
                 out.push((command.clone(), *why));
                 false
@@ -1389,7 +1402,7 @@ impl<H: Hub> LiveEditing<H> {
     /// translates it, lane W2): the only report, no notice of its own (review G-7).
     fn report(&mut self, command: &str, params: &Value, why: StepFailure) -> CmdError {
         log::info!("live: {command} did not happen as a step: {}", why.code());
-        self.outcomes.push(StepOutcome::Failed { command: command.to_owned(), params: params.clone(), why });
+        self.outcome(StepOutcome::Failed { command: command.to_owned(), params: params.clone(), why });
         CmdError::Disabled(why.code().to_owned())
     }
 
@@ -1420,8 +1433,10 @@ impl<H: Hub> LiveEditing<H> {
         if let Some(d) = self.step.as_mut() {
             d.sync = false;
         }
-        let reported =
-            self.outcomes.get(outcomes..).is_some_and(|new| new.iter().any(|o| matches!(o, StepOutcome::Failed { command, .. } if command == id)));
+        let reported = self
+            .outcomes
+            .get(outcomes..)
+            .is_some_and(|new| new.iter().any(|(_, o)| matches!(o, StepOutcome::Failed { command, .. } if command == id)));
         match ran {
             Some(Err(_)) if reported => Ok(crate::failure::reported_outcome()),
             Some(result) => result,
@@ -1485,7 +1500,7 @@ impl<H: Hub> LiveEditing<H> {
                     if sync {
                         ran = Some(result);
                     } else if self.outcomes.len() == before {
-                        self.outcomes.push(StepOutcome::Ran(StepRan { command: id, params, result }));
+                        self.outcome(StepOutcome::Ran(StepRan { command: id, params, result }));
                     } else if let Err(e) = result {
                         // A failure it recorded is that command's event, not a result too
                         // (review P-5: counted, not matched by command id).
@@ -1504,9 +1519,9 @@ impl<H: Hub> LiveEditing<H> {
                     // no answer at all, gave the replica up for a resync from the room).
                     if let Some(d) = self.step.take() {
                         log::warn!("live: the room did not take {} after it ran: {}", d.id, why.code());
-                        self.outcomes.push(StepOutcome::TakenBack { command: d.id, params: d.params, why: failure_of(why) });
+                        self.outcome(StepOutcome::TakenBack { command: d.id, params: d.params, why: failure_of(why) });
                         if why != machine::StepFailure::Unsettled {
-                            self.outcomes.push(StepOutcome::UndoReset { text_key: crate::failure::STEP_UNDO_RESET });
+                            self.outcome(StepOutcome::UndoReset { text_key: crate::failure::STEP_UNDO_RESET });
                         }
                     }
                 }
@@ -1531,7 +1546,7 @@ impl<H: Hub> LiveEditing<H> {
         if !class.is_step() {
             // Not a step any more: it runs as `run` runs it, and its result is its one event.
             let result = self.run(session, &id, &params);
-            self.outcomes.push(StepOutcome::Ran(StepRan { command: id, params, result }));
+            self.outcome(StepOutcome::Ran(StepRan { command: id, params, result }));
         } else if self.allows(&id) {
             self.begin(&id, &params, class, false);
         } else {
@@ -1609,7 +1624,7 @@ impl<H: Hub> LiveEditing<H> {
             Err((why, reset)) => {
                 self.end_step(Some(why));
                 if reset {
-                    self.outcomes.push(StepOutcome::UndoReset { text_key: crate::failure::STEP_UNDO_RESET });
+                    self.outcome(StepOutcome::UndoReset { text_key: crate::failure::STEP_UNDO_RESET });
                 }
                 Err(CmdError::Disabled(why.code().to_owned()))
             }

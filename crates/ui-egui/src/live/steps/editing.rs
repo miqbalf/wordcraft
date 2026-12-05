@@ -20,8 +20,7 @@ impl<H: Hub> StepLink for LiveEditing<H> {
     /// failed upload) and say once whether the step was taken back.
     fn take_events(&mut self) -> Vec<StepEvent> {
         let mut out: Vec<StepEvent> = self.take_step_events().into_iter().filter_map(of_machine).collect();
-        let at_ms = self.step_now();
-        for o in self.take_step_outcomes() {
+        for (at_ms, o) in self.take_step_outcomes_timed() {
             out.push(match o {
                 StepOutcome::Ran(r) => StepEvent::StepRan { at_ms, id: r.command, params: r.params, result: r.result.map_err(|e| e.to_string()) },
                 StepOutcome::Failed { why, .. } | StepOutcome::TakenBack { why, .. } => StepEvent::Failed { at_ms, why },
