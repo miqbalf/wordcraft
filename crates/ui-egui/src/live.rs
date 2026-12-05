@@ -156,6 +156,9 @@ pub struct LiveLink {
     steps: Option<Box<dyn steps::StepLink>>,
     /// What the window shows and keeps for steps.
     step_ui: steps::StepUi,
+    /// The window's minimised state as last told to the step machine (desktop windows; a page
+    /// reports its own visibility through the host).
+    minimized: bool,
 }
 
 impl LiveLink {
@@ -242,6 +245,7 @@ impl WordApp {
             woken: false,
             steps: None,
             step_ui: steps::StepUi::default(),
+            minimized: false,
         })));
         Ok(())
     }
@@ -474,6 +478,13 @@ impl WordApp {
     /// One frame of the link: pump it, show its notices, send the caret, tell the host.
     pub(crate) fn live_tick(&mut self, ctx: &egui::Context) {
         let Some(LiveMode::Linked(link)) = &mut self.live else { return };
+        // A minimised desktop window draws no frames: it stands by, so no holder waits for it.
+        if let Some(minimized) = ctx.input(|i| i.viewport().minimized)
+            && minimized != link.minimized
+        {
+            link.minimized = minimized;
+            link.step_link_mut().set_standby(minimized);
+        }
         if self.session.document_id() != link.document {
             // Another document is shown: this one is no longer edited live.
             if let Some(LiveMode::Linked(old)) = self.live.take() {

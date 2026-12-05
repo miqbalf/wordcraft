@@ -1160,7 +1160,10 @@ impl WordApp {
         // Everything goes now, also what waited behind the own step.
         link.step_ui.waiting_own = None;
         let replay = end_pause(&mut link.step_ui, now, "closing");
-        // The machine's own resume for it is already counted.
+        // For a closing page the machine's own resume is already counted (dropped here). The
+        // frozen path leaves the machine's pause to end by its own events (release, rejoin, the
+        // watchdog): the window ignores a `Resumed` it is not paused for (checked on the real
+        // machine by `a_frozen_page_on_the_real_machine_pauses_again_...`).
         if closing {
             let _ = link.step_link_mut().take_events();
         }

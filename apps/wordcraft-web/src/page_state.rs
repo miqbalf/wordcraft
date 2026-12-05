@@ -66,6 +66,13 @@ impl PageReports {
         s.queue.push(PageReport::Hidden(hidden));
     }
 
+    /// The page's visibility read once the listeners are in (`document.hidden()`): what it
+    /// changed to while the runner started, before there was a listener, is reported. The same
+    /// as [`visibility`](Self::visibility), named for where it is called.
+    pub fn sync(&self, document_hidden: bool) {
+        self.visibility(document_hidden);
+    }
+
     /// `pagehide`; `persisted` when the browser keeps the page for the back-forward cache. A
     /// closing page is reported once and nothing after it; a persisted one goes on standby and
     /// is live again at [`restored`](Self::restored).
@@ -191,17 +198,22 @@ mod tests {
         );
     }
 
-    /// A visibility change during the page's slow start is caught by the sync after the
-    /// listeners are in, so a tab shown again is taken off standby.
+    /// The page was shown when the store was made, hidden while the runner started: the sync
+    /// after the listeners are in is what reports it (the old code had no such call), and later
+    /// changes follow.
     #[test]
-    fn a_visibility_change_during_start_up_is_synced_then_followed() {
+    fn a_page_hidden_during_start_up_is_reported_by_the_sync_and_then_followed() {
         let reports = PageReports::new(false);
         let mut link = Link::default();
-        // Hidden while the runner started; the sync at registration reads `document.hidden()`.
-        reports.visibility(true);
+        reports.sync(true);
+        reports.deliver(&mut link);
+        assert_eq!(link.0, [PageReport::Hidden(true)]);
         reports.visibility(false);
         reports.deliver(&mut link);
         assert_eq!(link.0, [PageReport::Hidden(true), PageReport::Hidden(false)]);
+        let same = PageReports::new(true);
+        same.sync(true);
+        assert_eq!(same.deliver(&mut Link::default()), 0, "nothing changed, nothing reported");
     }
 
     #[test]

@@ -521,7 +521,7 @@ fn listen_page_state(runner: &eframe::WebRunner, page: &crate::page_state::PageR
     window.add_event_listener_with_callback("pageshow", on_show.as_ref().unchecked_ref()).map_err(|e| format!("{e:?}"))?;
     // The page may have been hidden or shown while the runner started, before these listeners
     // were in: take what it is now, through the same path as every later change.
-    page.visibility(document.hidden());
+    page.sync(document.hidden());
     hand_over();
     // The listeners live as long as the page.
     on_visibility.forget();

@@ -327,12 +327,12 @@ fn on_a_relay_without_step_rules_the_worker_behaves_as_before() {
 #[test]
 fn off_differs_from_on_and_from_a_worker_that_names_nothing() {
     let on = announced_caps(&WordService, &StepSettings::default());
-    let off = announced_caps(&WordService, &off());
-    assert_ne!(on, off);
+    let off_caps = announced_caps(&WordService, &off());
+    assert_ne!(on, off_caps);
     assert_eq!(on, ["step"]);
-    assert!(off.is_empty());
+    assert!(off_caps.is_empty());
     assert_eq!(WordService.schema(), wordcraft_live::extras::schema(), "the schema stays when off");
-    for (settings, available) in [(StepSettings::default(), true), (off_settings(), false)] {
+    for (settings, available) in [(StepSettings::default(), true), (off(), false)] {
         let room = Room::new(file(&["One"], false), true);
         let mut worker = room.worker(&settings);
         let mut a = room.editor("alice", &[CAP_STEPS]);
@@ -340,10 +340,6 @@ fn off_differs_from_on_and_from_a_worker_that_names_nothing() {
         assert_eq!(a.le.steps_available(), available);
         assert_eq!(a.le.steps_off(), if available { None } else { Some(StepsOff::NoSaver) });
     }
-}
-
-fn off_settings() -> StepSettings {
-    off()
 }
 
 /// A worker restart with step content in the room: the new worker joins, the relay replays the

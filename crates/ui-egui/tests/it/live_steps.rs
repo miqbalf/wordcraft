@@ -827,3 +827,52 @@ fn a_real_link_runs_a_step_and_its_undo() {
     assert!(!bob.s.doc.last_section.landscape, "the Undo reached Bob");
     assert!(!has_label(&h, FAILED));
 }
+
+/// Review R2-1: the frozen path on the real machine. Bob's step pauses Alice; her page is frozen
+/// for the back-forward cache (the typing kept is sent, the machine is not told it is closing),
+/// Bob's step lands, the page is restored, and Bob's next step pauses her again. Her typing is in
+/// the room once (no double replay), the stale pause of the first step leaks no event into the
+/// second, and nothing is reported as failed.
+#[test]
+fn a_frozen_page_on_the_real_machine_pauses_again_with_no_double_replay_or_stale_resume() {
+    let (mut h, relay, now) = alice_on_steps();
+    let mut bob = Peer::join(&relay, "bob", &[craft_collab::CAP_STEPS]);
+    let mut saver = Peer::join(&relay, wordcraft_live::SERVICE_UID, &[craft_collab::CAP_STEP]);
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    let text_of = |p: &Peer| p.s.doc.body.iter().filter_map(|b| b.as_para()).map(|q| q.text.clone()).collect::<Vec<_>>().join("\n");
+    let paused_by_bob = |h: &mut Harness<'static, WordApp>, bob: &mut Peer, now: &Cell<f64>, value: &str| {
+        assert!(bob.le.run(&mut bob.s, "layout.orientation", &json!({"value": value})).is_ok());
+        for _ in 0..200 {
+            // Only Alice runs: Bob has asked, and has not heard the grant yet, so his step
+            // waits while hers shows the pause.
+            h.step();
+            now.set(now.get() + 10.0);
+            if h.state().live_paused() {
+                return;
+            }
+        }
+        panic!("Alice never paused for Bob's step");
+    };
+    caret(&mut h, 0, 0);
+    paused_by_bob(&mut h, &mut bob, &now, "landscape");
+    type_text(&mut h, "Q");
+    assert!(!first_para(&mut h).starts_with('Q'), "kept while paused");
+    h.state_mut().live_page_frozen();
+    assert!(first_para(&mut h).starts_with('Q'), "the kept typing went in at once");
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    assert!(bob.s.doc.last_section.landscape, "Bob's step landed");
+    assert_eq!(text_of(&bob).matches('Q').count(), 1, "Q reached the room once: {}", text_of(&bob));
+    assert!(!h.state().live_paused(), "the first pause is over");
+    // Restored and shown.
+    h.state_mut().live_page_hidden(false);
+    paused_by_bob(&mut h, &mut bob, &now, "portrait");
+    type_text(&mut h, "R");
+    assert!(!first_para(&mut h).contains('R'), "the page pauses again for the next step");
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    assert!(!bob.s.doc.last_section.landscape, "Bob's second step landed");
+    for (who, t) in [("Alice", alice_text(&mut h)), ("Bob", text_of(&bob))] {
+        assert_eq!((t.matches('Q').count(), t.matches('R').count()), (1, 1), "{who}: each typed once: {t}");
+    }
+    assert!(!has_label(&h, FAILED));
+    assert!(!h.state().live_paused());
+}
