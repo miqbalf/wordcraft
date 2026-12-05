@@ -191,7 +191,8 @@ fn layout_steps_undo_and_redo() {
         }
     }
     eprintln!("Redo ran for {redone} of the page-setup commands");
-    assert!(redone > 0, "Redo is covered for at least one command");
+    let expected = LAYOUT.iter().filter(|(_, _, change)| *change).count();
+    assert_eq!(redone, expected, "Redo ran for every row that changes the file");
 }
 
 /// Every position and alignment of Insert Page Number: one step, the number in the right part
@@ -423,4 +424,334 @@ fn layout_readers_are_views() {
     }
     settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
     assert_eq!(room.step_ops(), 0);
+}
+
+// Fix round 1 (review of W4a).
+
+/// Header and footer parts that no section refers to.
+fn orphans(d: &Document) -> Vec<u32> {
+    let mut refs = std::collections::BTreeSet::new();
+    for (_, s) in d.sections() {
+        for h in [s.headers, s.footers] {
+            refs.extend([h.default, h.first, h.even].into_iter().flatten());
+        }
+    }
+    d.parts
+        .iter()
+        .filter(|(_, p)| matches!(p.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer))
+        .map(|(id, _)| *id)
+        .filter(|id| !refs.contains(id))
+        .collect()
+}
+
+/// A file of four paragraphs with a section break after the second one.
+fn two_section_bytes() -> Vec<u8> {
+    let mut s = Session::new(plain(&["One", "Two", "Three", "Four"]));
+    s.sel = Selection::caret(Pos::body(1, 1));
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    save_bytes("plan.docx", &s.doc).unwrap()
+}
+
+/// What the saver writes, as a save does it: checkpoint, wait for the room's answer, announce
+/// the file, and open the bytes again.
+fn save(room: &Room, saver: &mut Ed) -> Document {
+    for _ in 0..5 {
+        saver.pump();
+        room.clock.add(10.0);
+        let _ = saver.le.take_save_events();
+    }
+    let state = saver.le.checkpoint().unwrap();
+    let mut seq = None;
+    for _ in 0..40 {
+        saver.pump();
+        room.clock.add(10.0);
+        for ev in saver.le.take_save_events() {
+            if let wordcraft_live::SaveEvent::Checkpointed { seq: s } = ev {
+                seq = Some(s);
+            }
+        }
+        if seq.is_some() {
+            break;
+        }
+    }
+    saver.le.announce_saved(seq.expect("the checkpoint was acknowledged"), "etag-w4a").unwrap();
+    let doc = saver.le.document_from_checkpoint(&state).unwrap();
+    roundtrip(&doc)
+}
+
+/// I-1: Layout > Page Setup with a whole section runs after another editor's step that ran
+/// first. It applies what its section changed and keeps what the other step wrote (the footer
+/// reference), on every editor and in the saved file; no part is left without a section.
+#[test]
+fn page_setup_made_before_another_step_keeps_that_steps_footer() {
+    let (room, mut a, mut b, mut c, mut saver) = four(None);
+    a.caret(0, 1);
+    b.caret(1, 0);
+    let mut section = serde_json::to_value(&a.s.doc.last_section).unwrap();
+    section["marginTop"] = json!(50.0);
+    section["landscape"] = json!(true);
+    (section["pageW"], section["pageH"]) = (section["pageH"].clone(), section["pageW"].clone());
+    // Bob's step is first in line. Alice's waits for it, with the section she made before.
+    assert!(b.le.run(&mut b.s, "insert.pageNumber", &json!({"position": "bottom", "align": "center"})).is_ok());
+    assert!(a.le.run(&mut a.s, "layout.pageSetup", &json!({ "section": section })).is_ok());
+    typing(&mut c, 2, " c1");
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty() && b.le.take_step_failures().is_empty());
+    assert_eq!(room.step_ops(), 2, "two steps");
+    let check = |d: &Document, who: &str| {
+        let x = &d.last_section;
+        assert!(x.footers.default.is_some(), "{who}: the footer reference survives");
+        assert_eq!((x.margin_top, x.landscape), (50.0, true), "{who}: the page setup is applied");
+        assert_eq!(counts(d), (0, 1, 0), "{who}: the page number is there");
+        assert_eq!(orphans(d), Vec::<u32>::new(), "{who}: no part without a section");
+    };
+    for (k, e) in [&a, &b, &c].into_iter().enumerate() {
+        check(&e.s.doc, &format!("editor {k}"));
+    }
+    assert_all_same(&mut [&mut a, &mut b, &mut c, &mut saver], 3, "page setup after a page number");
+    check(&reopened(&room, &mut saver), "the saved file");
+}
+
+/// The other page-setup commands carry values, not a section: steps from several editors that
+/// change different fields of one section in one pump all land, none puts another's field back.
+#[test]
+fn concurrent_field_steps_on_one_section_keep_each_other() {
+    let (room, mut a, mut b, mut c, mut saver) = four(None);
+    for e in [&mut a, &mut b, &mut c] {
+        e.caret(0, 0);
+    }
+    assert!(a.le.run(&mut a.s, "layout.margins", &json!({"top": 36, "bottom": 36, "left": 36, "right": 36})).is_ok());
+    assert!(b.le.run(&mut b.s, "layout.orientation", &json!({"value": "landscape"})).is_ok());
+    assert!(c.le.run(&mut c.s, "layout.pageNumberFormat", &json!({"format": "upperRoman", "start": 3})).is_ok());
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+    for e in [&mut a, &mut b, &mut c] {
+        assert!(e.le.take_step_failures().is_empty());
+    }
+    assert_eq!(room.step_ops(), 3);
+    for (k, e) in [&a, &b, &c].into_iter().enumerate() {
+        let x = &e.s.doc.last_section;
+        assert!(x.landscape && x.margin_top == 36.0 && x.page_num_format == NumFormat::UpperRoman && x.page_num_start == Some(3), "editor {k}");
+    }
+    assert_all_same(&mut [&mut a, &mut b, &mut c, &mut saver], 3, "three field steps");
+    let back = reopened(&room, &mut saver);
+    assert!(back.last_section.landscape && back.last_section.page_num_start == Some(3));
+}
+
+/// I-2, design 3 rows 15-17: Undo of a step in a section that is not the last. Its values live in
+/// the section break's paragraph (here the second block), so the step is body-only. A peer types
+/// in the section's other paragraph, and in the break's own paragraph: the Undo goes through
+/// (the section property is one paragraph property, merged beside their text) and turns the
+/// section back on every editor with every typed character kept. The branch that would refuse
+/// (`refused`) is kept in the loop so a change of rule shows as a test failure here.
+#[test]
+fn undo_of_a_first_section_step_after_a_peer_typed_in_that_section() {
+    let first = |d: &Document| d.sections()[0].1.landscape;
+    for (typed, refused) in [(0, false), (1, false)] {
+        let (room, mut a, mut b, mut c, mut saver) = four(Some(two_section_bytes()));
+        a.caret(0, 1);
+        assert!(a.run("layout.orientation", json!({"value": "landscape"})));
+        settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+        assert!(first(&b.s.doc) && !b.s.doc.last_section.landscape, "only the first section turned");
+        typing(&mut b, typed, " bob");
+        settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+        let _ = a.le.take_notices();
+        let _ = a.run("edit.undo", json!({}));
+        settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+        let failed = a.le.take_step_failures();
+        assert_eq!(failed.is_empty(), !refused, "typed in block {typed}: {failed:?}");
+        assert!(failed.iter().all(|f| matches!(f, StepFailure::UndoConflict { .. })), "{failed:?}");
+        for (k, e) in [&a, &b, &c].into_iter().enumerate() {
+            assert_eq!(first(&e.s.doc), refused, "editor {k}: refused keeps the section turned, done turns it back");
+            assert!(!e.s.doc.last_section.landscape, "editor {k}: the last section is untouched");
+            assert!(texts(&e.s.doc)[typed].ends_with(" bob"), "editor {k}: Bob's text stays");
+        }
+        assert_all_same(&mut [&mut a, &mut b, &mut c, &mut saver], 3, "after the Undo");
+        let back = reopened(&room, &mut saver);
+        assert_eq!(back.sections()[0].1.landscape, refused);
+    }
+}
+
+/// The same Undo and Redo with nobody typing in that paragraph, and a peer typing in the last
+/// section only: either the Undo is refused, or it converges with every keystroke kept; never a
+/// lost line. Undo and Redo with no typing at all go through and put the section back.
+#[test]
+fn undo_and_redo_of_a_first_section_step() {
+    let first = |d: &Document| d.sections()[0].1.landscape;
+    // Nobody types: Undo and Redo work.
+    let (room, mut a, mut b, mut c, mut saver) = four(Some(two_section_bytes()));
+    let file = a.s.doc.clone();
+    a.caret(0, 1);
+    assert!(a.run("layout.orientation", json!({"value": "landscape"})));
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+    let turned = a.s.doc.clone();
+    assert!(a.run("edit.undo", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty());
+    assert_unchanged(&b, &file, "Undo of the first section's step");
+    assert_all_same(&mut [&mut a, &mut b, &mut c, &mut saver], 3, "after the Undo");
+    assert!(a.run("edit.redo", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty());
+    assert_unchanged(&b, &turned, "Redo of the first section's step");
+    assert!(first(&c.s.doc));
+    assert_all_same(&mut [&mut a, &mut b, &mut c, &mut saver], 3, "after the Redo");
+    // A peer types in the last section, then Undo.
+    let (room, mut a, mut b, mut c, mut saver) = four(Some(two_section_bytes()));
+    a.caret(0, 1);
+    assert!(a.run("layout.orientation", json!({"value": "landscape"})));
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+    let last = b.s.doc.body.len() - 1;
+    typing(&mut b, last, " bob");
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+    let _ = a.run("edit.undo", json!({}));
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+    let failed = a.le.take_step_failures();
+    assert!(failed.iter().all(|f| matches!(f, StepFailure::UndoConflict { .. })), "{failed:?}");
+    for (k, e) in [&a, &b, &c].into_iter().enumerate() {
+        assert_eq!(texts(&e.s.doc).last().map(String::as_str), Some("Four bob"), "editor {k}: Bob's text stays");
+        assert_eq!(first(&e.s.doc), !failed.is_empty(), "editor {k}: refused keeps it turned, done turns it back");
+    }
+    assert_all_same(&mut [&mut a, &mut b, &mut c, &mut saver], 3, "typing in the last section");
+}
+
+/// I-3, design 3 row 15 on the `sect` key: another editor's step on the last section (any field,
+/// `sect` is one key) refuses the holder's Undo of each page-setup step; the page keeps both
+/// changes on every editor and in the saved file.
+#[test]
+fn undo_is_refused_after_a_peers_step_on_the_same_section() {
+    let rows = [
+        ("layout.margins", r#"{"top": 36, "bottom": 36, "left": 36, "right": 36}"#),
+        ("layout.orientation", r#"{"value": "landscape"}"#),
+        ("layout.size", r#"{"name": "A4"}"#),
+        ("layout.columns", r#"{"count": 2}"#),
+        ("layout.lineNumbers", r#"{"value": "restartPage", "countBy": 5}"#),
+        ("layout.pageSetup", "{}"),
+        ("layout.verticalAlign", r#"{"value": "center"}"#),
+        ("layout.sectionRtl", r#"{"value": true}"#),
+        ("layout.textDirection", r#"{"value": "down"}"#),
+        ("layout.differentFirstPage", r#"{"value": true}"#),
+        ("layout.documentGrid", r#"{"type": "lines", "linesPerPage": 30}"#),
+        ("layout.pageNumberFormat", r#"{"format": "upperRoman", "start": 3}"#),
+    ];
+    for (id, text) in rows {
+        let (room, mut a, mut b, mut c, mut saver) = four(None);
+        a.caret(0, 1);
+        b.caret(1, 0);
+        let params = params_for(id, text, &a.s.doc);
+        assert!(a.le.run(&mut a.s, id, &params).is_ok(), "{id}");
+        settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+        assert!(b.le.run(&mut b.s, "layout.pageNumberFormat", &json!({"format": "lowerRoman", "start": 7})).is_ok());
+        settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+        let both = a.s.doc.clone();
+        let _ = a.le.take_notices();
+        let _ = a.run("edit.undo", json!({}));
+        settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+        let failed = a.le.take_step_failures();
+        assert_eq!(failed, vec![StepFailure::UndoConflict { kind: "layout" }], "{id}");
+        assert_eq!(a.le.take_notices(), Vec::<String>::new(), "{id}: the failure is the one report");
+        assert_unchanged(&a, &both, &format!("{id}: the holder"));
+        assert_unchanged(&c, &both, &format!("{id}: a third editor"));
+        assert_eq!(c.s.doc.last_section.page_num_start, Some(7), "{id}: Bob's change stays");
+        assert_all_same(&mut [&mut a, &mut b, &mut c, &mut saver], 3, &format!("{id}: after the refused Undo"));
+        assert!(reopened(&room, &mut saver).same_content(&roundtrip(&both)), "{id}: the saved file keeps both");
+    }
+}
+
+/// M-6: Fit One Page on a file longer than one page changes it, takes the long lease (it still
+/// lands when the holder is 12 s late), converges and is undone.
+#[test]
+fn fit_one_page_on_a_longer_file_is_a_slow_step_that_changes_the_layout() {
+    let words = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon";
+    let make =
+        |n: usize| plain(&(0..n).map(|i| format!("Paragraph {i}: {words}")).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>());
+    // The shortest file the command can still fit on one page.
+    let n = (30..200)
+        .find(|n| {
+            let mut s = Session::new(make(*n));
+            let before = s.doc.clone();
+            s.run("layout.fitOnePage", &json!({})).is_ok() && !s.doc.same_content(&before)
+        })
+        .expect("a file that Fit One Page changes");
+    let (room, mut a, mut b, mut c, mut saver) = four(Some(save_bytes("plan.docx", &make(n)).unwrap()));
+    assert_eq!(a.le.class("layout.fitOnePage"), Class::StepSlow);
+    let file = a.s.doc.clone();
+    a.caret(0, 0);
+    granted_then_late(&room, &mut a, &mut [&mut b, &mut c, &mut saver], "layout.fitOnePage", json!({}));
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty(), "sent on the long lease");
+    assert_eq!(room.step_ops(), 1, "one op");
+    assert!(!a.s.doc.same_content(&file), "the layout changed");
+    assert!(b.s.doc.same_content(&a.s.doc));
+    assert_all_same(&mut [&mut a, &mut b, &mut c, &mut saver], 3, "Fit One Page");
+    assert!(a.run("edit.undo", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty());
+    assert_unchanged(&b, &file, "Undo of Fit One Page");
+    assert_all_same(&mut [&mut a, &mut b, &mut c, &mut saver], 3, "after the Undo");
+}
+
+/// M-10, design 7.3: a joiner after the save. The saver writes the file, announces it, and an
+/// editor joins afterwards: it matches the others and the saved file; a step after the joiner
+/// reaches it too.
+#[test]
+fn a_joiner_after_the_save_matches() {
+    let mut cases: Vec<(&str, Value)> =
+        LAYOUT.iter().filter(|(_, _, change)| *change).map(|(id, text, _)| (*id, serde_json::from_str(text).unwrap())).collect();
+    cases.push(("insert.pageNumber", json!({"position": "top", "align": "left"})));
+    cases.push(("insert.pageNumber", json!({"position": "bottom", "align": "right", "format": "x of y"})));
+    for (id, params) in cases {
+        let (room, mut a, mut b, mut c, mut saver) = four(None);
+        a.caret(0, 1);
+        let params = params_for(id, &params.to_string(), &a.s.doc);
+        assert!(a.le.run(&mut a.s, id, &params).is_ok(), "{id}");
+        typing(&mut b, 2, " more");
+        settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+        let saved = save(&room, &mut saver);
+        assert!(saved.same_content(&roundtrip(&a.s.doc)), "{id}: the saved file");
+        let mut late = room.open("late");
+        settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver, &mut late]);
+        assert_same(&a, &late, &format!("{id}: a joiner after the save"));
+        assert_eq!(a.s.doc.changed_outside_body(&late.s.doc), None, "{id}: outside the body");
+        assert!(roundtrip(&late.s.doc).same_content(&saved), "{id}: the joiner has what was saved");
+        // A step after the joiner reaches it too.
+        b.caret(0, 0);
+        assert!(b.run("layout.pageNumberFormat", json!({"format": "lowerLetter"})), "{id}");
+        settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver, &mut late]);
+        assert_eq!(late.s.doc.sections()[0].1.page_num_format, NumFormat::LowerLetter, "{id}");
+        assert_all_same(&mut [&mut a, &mut b, &mut c, &mut late, &mut saver], 4, &format!("{id}: after a joiner and a later step"));
+    }
+}
+
+/// layout.linkToPrevious (design 6.2, kind `headers`): a step that clears a section's header
+/// reference. It converges under typing, is saved, and its Undo brings the reference back.
+#[test]
+fn link_to_previous_converges_and_undoes() {
+    let (room, mut a, mut b, mut c, mut saver) = four(None);
+    assert_eq!(a.le.class("layout.linkToPrevious"), Class::Step);
+    assert_eq!(wordcraft_live::gate::kind_of("layout.linkToPrevious"), "headers");
+    a.caret(0, 0);
+    assert!(a.run("insert.pageNumber", json!({"position": "top", "align": "right"})));
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+    assert!(b.s.doc.last_section.headers.default.is_some());
+    let numbered = b.s.doc.clone();
+    typing(&mut c, 2, " c1");
+    b.caret(1, 0);
+    assert!(b.le.run(&mut b.s, "layout.linkToPrevious", &json!({})).is_ok());
+    typing(&mut c, 2, " c2");
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+    assert!(b.le.take_step_failures().is_empty());
+    for (k, e) in [&a, &b, &c].into_iter().enumerate() {
+        assert_eq!(e.s.doc.last_section.headers.default, None, "editor {k}: linked to the previous header");
+    }
+    assert_all_same(&mut [&mut a, &mut b, &mut c, &mut saver], 3, "link to previous");
+    assert!(reopened(&room, &mut saver).same_content(&roundtrip(&a.s.doc)));
+    // Bob's Undo gives the reference back; Carol's text stays.
+    assert!(b.run("edit.undo", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+    assert!(b.le.take_step_failures().is_empty());
+    for (k, e) in [&a, &b, &c].into_iter().enumerate() {
+        assert_eq!(e.s.doc.last_section.headers, numbered.last_section.headers, "editor {k}: the header is back");
+        assert!(texts(&e.s.doc).join("|").contains("c2"), "editor {k}: Carol's text stays");
+    }
+    assert_all_same(&mut [&mut a, &mut b, &mut c, &mut saver], 3, "after the Undo");
 }

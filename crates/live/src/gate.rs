@@ -70,6 +70,8 @@ pub const STEP: &[&str] = &[
     "layout.differentFirstPage",
     "layout.differentOddEven",
     "layout.documentGrid",
+    // Clears a section's header or footer reference (kind `headers`, design 6.2 wave 1c).
+    "layout.linkToPrevious",
     // W4b: lists.
     // W4c: tables and pictures.
     // W4d: styles, links, fields, header and footer presets.
@@ -133,6 +135,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("insert.removeFooter", "headers"),
     ("insert.removeEmptyHeaders", "headers"),
     ("insert.pageNumber", "layout"),
+    ("layout.linkToPrevious", "headers"),
     ("insert.pageBreak", "layout"),
     ("insert.blankPage", "layout"),
     ("insert.coverPage", "layout"),

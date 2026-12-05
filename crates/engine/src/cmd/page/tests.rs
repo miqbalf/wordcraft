@@ -10,6 +10,32 @@ fn with_section(f: impl Fn(&mut Value)) -> Value {
     json!({"section": v})
 }
 
+/// With `base`, `layout.pageSetup` applies only the fields that differ from it, onto the section
+/// as it stands: what changed in between (a footer reference, a margin) is kept.
+#[test]
+fn page_setup_with_a_base_applies_only_what_changed() {
+    let mut s = doc();
+    let base = serde_json::to_value(sect(&s)).unwrap();
+    let mut section = base.clone();
+    section["marginTop"] = json!(50.0);
+    section["landscape"] = json!(true);
+    // Meanwhile another editor changed the left margin and added a footer reference.
+    s.run("layout.margins", &json!({"left": 20})).unwrap();
+    s.run("insert.pageNumber", &json!({"position": "bottom", "align": "center"})).unwrap();
+    let meanwhile = sect(&s);
+    assert!(meanwhile.footers.default.is_some());
+    s.run("layout.pageSetup", &json!({"section": section, "base": base})).unwrap();
+    let x = sect(&s);
+    assert_eq!((x.margin_top, x.landscape), (50.0, true), "what the caller changed");
+    assert_eq!(x.margin_left, 20.0, "the margin changed meanwhile stays");
+    assert_eq!(x.footers, meanwhile.footers, "the footer reference stays");
+    // Without a base the section replaces the whole one, as before.
+    let mut whole = serde_json::to_value(SectionProps::default()).unwrap();
+    whole["marginTop"] = json!(33.0);
+    s.run("layout.pageSetup", &json!({"section": whole})).unwrap();
+    assert!(sect(&s).footers.default.is_none());
+}
+
 /// `layout.pageSetup {section}` checks the values like the dedicated commands do.
 #[test]
 fn page_setup_section_is_validated() {

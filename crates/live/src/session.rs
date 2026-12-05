@@ -1084,6 +1084,14 @@ impl<H: Hub> LiveEditing<H> {
             return Err(CmdError::Disabled(why));
         }
         if class.is_step() {
+            // A whole section replaces what is there when the step runs, which may be after
+            // another editor's step: name the section it was made from, so only what differs
+            // from it is applied (W4a fix I-1).
+            if id == "layout.pageSetup" && params.get("section").is_some() && params.get("base").is_none() {
+                let mut with_base = params.clone();
+                with_base["base"] = serde_json::to_value(wordcraft_engine::cmd::page::sect(session)).unwrap_or_default();
+                return self.start_step(session, id, &with_base, class);
+            }
             return self.start_step(session, id, params, class);
         }
         self.refused = false;
