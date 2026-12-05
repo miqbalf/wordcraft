@@ -143,7 +143,6 @@ const PICTURE_CASES: &[Case] = &[
     case("arrange.align", r#"{"value": "right"}"#, Setup::Picture, Sel::Picture),
     case("arrange.bringForward", "{}", Setup::Picture, Sel::Picture),
     case("arrange.sendBackward", "{}", Setup::Picture, Sel::Picture),
-    case("arrange.nudge", r#"{"dx": 12.0, "dy": 6.0}"#, Setup::PictureFloating, Sel::Picture),
     Case { redraws: true, ..case("picture.style", r#"{"style": "rounded"}"#, Setup::Picture, Sel::Picture) },
     Case { redraws: true, ..case("picture.effects", r#"{"effect": "blur"}"#, Setup::Picture, Sel::Picture) },
     case("picture.reset", "{}", Setup::PictureEdited, Sel::Picture),
@@ -317,6 +316,13 @@ fn same_all(c: &Case, a: &mut Ed, b: &mut Ed, cc: &mut Ed, late: &mut Ed, saver:
     }
 }
 
+/// The document the saver's file holds, read back.
+fn saved_doc(saver: &mut Ed) -> Document {
+    let state = saver.le.checkpoint().unwrap();
+    let doc = saver.le.document_from_checkpoint(&state).unwrap();
+    wordcraft_engine::io::open_bytes("plan.docx", &save_bytes("plan.docx", &doc).unwrap()).unwrap()
+}
+
 fn run_case(c: &Case) {
     let id = c.id;
     let room = Room::new(c.paras);
@@ -359,10 +365,20 @@ fn run_case(c: &Case) {
     settle(&room, &mut [&mut a, &mut b, &mut cc, &mut saver, &mut late]);
     assert!(a.le.take_step_failures().is_empty(), "{id}: the Undo happened");
     assert_eq!(shape(&a.s.doc), shape(&before), "{id}: the body parts are back");
+
     // The redrawn bitmap stays in the media table after its Undo, unreferenced.
     let outside = a.s.doc.changed_outside_body(&before).filter(|k| !(c.redraws && *k == "media"));
     assert_eq!(outside, None, "{id}: the style sheet and settings are back");
     same_all(c, &mut a, &mut b, &mut cc, &mut late, &mut saver, &format!("{id}: after Undo"));
+    settle(&room, &mut [&mut a, &mut b, &mut cc, &mut saver, &mut late]);
+    // A bitmap an Undo left unreferenced is not written to the file.
+    let saved = saved_doc(&mut saver);
+    let shown_keys: std::collections::BTreeSet<String> = shown(&saved).into_iter().map(|(k, _)| k).collect();
+    assert_eq!(
+        saved.media.keys().cloned().collect::<std::collections::BTreeSet<_>>(),
+        shown_keys,
+        "{id}: the file holds the pictures the body shows, no orphan"
+    );
     if a.le.step_history_can(true) {
         assert!(a.run("edit.redo", json!({})), "{id}: redo");
         settle(&room, &mut [&mut a, &mut b, &mut cc, &mut saver, &mut late]);
@@ -398,22 +414,25 @@ fn picture_steps_converge_while_two_peers_type() {
 
 /// Commands of the family that stay generic steps (covered by the sweep only), with the reason.
 const LEFT_GENERIC: &[(&str, &str)] = &[
-    // They rewrite the picture's pixels: the step brings new media bytes (a new `media/<key>`
-    // entry), which over the 4 MiB step cap fail as too large, there being no blob store in the
-    // hosts yet. Not in the §6.2 row; the sweep covers them.
-    ("picture.corrections", "new pixels"),
-    ("picture.color", "new pixels"),
-    ("picture.compress", "new pixels"),
-    ("picture.iconColor", "new pixels"),
-    ("picture.removeBackground", "new pixels"),
-    ("picture.transparency", "new pixels"),
-    ("picture.change", "a new picture"),
+    // They draw the bitmap again, as `picture.border` does (a new `media/<key>` in the step:
+    // the same 4 MiB limit, the same Reset note), and are not in the §6.2 row. They run as
+    // generic steps, covered by the command sweep of the whole registry only.
+    ("picture.corrections", "redraws the bitmap, not in the 6.2 row"),
+    ("picture.color", "redraws the bitmap, not in the 6.2 row"),
+    ("picture.compress", "redraws the bitmap, not in the 6.2 row"),
+    ("picture.iconColor", "redraws the bitmap, not in the 6.2 row"),
+    ("picture.removeBackground", "redraws the bitmap, not in the 6.2 row"),
+    ("picture.transparency", "redraws the bitmap, not in the 6.2 row"),
+    ("picture.change", "brings a new picture, not in the 6.2 row"),
     // Groups and copies of drawing objects: phase 3 (shapes and canvases), each family needs
     // its own check.
-    ("arrange.group", "drawing objects"),
-    ("arrange.ungroup", "drawing objects"),
-    ("arrange.copyTo", "copies an object, with its media"),
-    ("arrange.selectionPane", "drawing objects"),
+    ("arrange.group", "drawing objects, phase 3"),
+    ("arrange.ungroup", "drawing objects, phase 3"),
+    ("arrange.copyTo", "copies an object with its media, not in the 6.2 row"),
+    ("arrange.selectionPane", "drawing objects, phase 3"),
+    // The window runs it once for every key repeat of an arrow key (objects.rs), so a held key
+    // would be about 30 steps a second. A step only once the window coalesces the repeats.
+    ("arrange.nudge", "fires once per key repeat, not once per gesture"),
 ];
 
 /// Every registered table, picture and arrange command is in exactly one place: a step with its
@@ -445,81 +464,119 @@ fn every_table_and_picture_command_is_accounted_for() {
 }
 
 /// Commands run in sequence by two holders with two other editors typing between and during
-/// them; then a late joiner. Seeds from `WORDCRAFT_W4C_SEEDS` (a count), 24 by default.
+/// them; then a late joiner. Each seed runs every command of the sweep once, in its own order,
+/// putting the table or the picture back when an earlier command removed it. Every command must
+/// have run (and been taken by the room) at least once over the seeds, and no step may fail.
+/// Seeds from `WORDCRAFT_W4C_SEEDS` (a count), 24 by default.
 #[test]
 fn table_and_picture_sequences_converge() {
     let seeds: u64 = std::env::var("WORDCRAFT_W4C_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(24);
     let from: u64 = std::env::var("WORDCRAFT_W4C_SEED_FROM").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     let pool: Vec<&Case> =
         TABLE_CASES.iter().filter(|c| matches!(c.setup, Setup::Table | Setup::TableStyle | Setup::TableUneven)).chain(PICTURE_CASES).collect();
-    let mut ran = 0;
-    for seed in from..seeds {
-        let room = Room::new(&["Alpha beta", "Gamma", "Delta epsilon", ""]);
-        let mut eds: Vec<Ed> = ["alice", "bob", "carol", "dan", SERVICE_UID].iter().map(|u| room.open(u)).collect();
-        {
-            let mut refs: Vec<&mut Ed> = eds.iter_mut().collect();
-            settle(&room, &mut refs);
-            prepare(&room, &mut refs, Setup::Table);
-            prepare(&room, &mut refs, Setup::Picture);
-        }
-        let ops0 = room.step_ops();
-        let mut rng = Rng(seed);
-        let mut steps = 0;
-        for _ in 0..60 {
-            let k = rng.below(4);
-            match rng.below(4) {
-                0 if k < 2 => {
-                    let c = pool[rng.below(pool.len())];
-                    // A command queued behind another runs at its turn with whatever is selected
-                    // then: this sweep issues one when the holder's last step is over.
-                    for _ in 0..40 {
-                        if eds[k].le.holding().is_none() && eds[k].le.step_waiting().is_none() {
-                            break;
+    let mut ran: std::collections::BTreeMap<&str, usize> = pool.iter().map(|c| (c.id, 0)).collect();
+    let mut unexpected: Vec<String> = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
+    // What each editor's steps came to: successes counted per command, anything else kept.
+    let mut tally = |eds: &mut [Ed], ran: &mut std::collections::BTreeMap<&str, usize>, count: bool| {
+        for e in eds.iter_mut() {
+            for o in e.le.take_step_outcomes() {
+                match o {
+                    StepOutcome::Ran(r) => match r.result {
+                        Ok(_) if count => {
+                            if let Some(n) = ran.get_mut(r.command.as_str()) {
+                                *n += 1;
+                            }
                         }
-                        for e in eds.iter_mut() {
-                            e.pump();
-                        }
-                        room.clock.add(15.0);
+                        Ok(_) => {}
+                        Err(err) => refused.push(format!("{}: {err}", r.command)),
+                    },
+                    // A gesture whose cell another holder removed while it waited does nothing.
+                    StepOutcome::Failed { command, why: StepFailure::TargetGone, .. } => refused.push(format!("{command}: target gone")),
+                    StepOutcome::Failed { command, why, .. } | StepOutcome::TakenBack { command, why, .. } => {
+                        unexpected.push(format!("{command}: {}", why.code()))
                     }
-                    let e = &mut eds[k];
-                    let dims = table_at(&e.s.doc)
-                        .and_then(|ti| e.s.doc.body[ti].as_table().map(|t| (t.rows.len(), t.rows.first().map_or(0, |r| r.cells.len()))));
-                    let has_picture = e.s.doc.body.iter().filter_map(|b| b.as_para()).any(|p| p.text.contains('\u{FFFC}'));
-                    let sel = match (c.sel, dims) {
-                        (Sel::Picture, _) if !has_picture => continue,
-                        (Sel::Cell(..) | Sel::Range(..), None) => continue,
-                        (Sel::Cell(..), Some((rows, cols))) if rows > 0 && cols > 0 => Sel::Cell(rng.below(rows), rng.below(cols)),
-                        (Sel::Range(..), Some((rows, cols))) if rows > 0 && cols > 0 => {
-                            Sel::Range((rng.below(rows), rng.below(cols)), (rng.below(rows), rng.below(cols)))
-                        }
-                        (s, _) => s,
-                    };
-                    select(e, sel);
-                    if matches!(c.params, Params::Json(_)) || dims.is_some() {
-                        let params = gesture(e, c.params);
-                        let _ = e.le.run(&mut e.s, c.id, &params);
-                        steps += 1;
-                    }
-                }
-                1 | 2 => {
-                    let e = &mut eds[k];
-                    let paras: Vec<usize> = e.s.doc.body.iter().enumerate().filter(|(_, b)| matches!(***b, Block::Para(_))).map(|(i, _)| i).collect();
-                    let para = paras[rng.below(paras.len())];
-                    e.end_of(para);
-                    let _ = e.le.run(&mut e.s, "text.insert", &json!({"text": "t"}));
-                }
-                _ => {
-                    eds[k].pump();
-                    room.clock.add(15.0);
+                    StepOutcome::UndoReset { .. } => unexpected.push("undo reset".into()),
                 }
             }
         }
-        let _ = steps;
+    };
+    for seed in from..seeds {
+        let room = Room::new(&["Alpha beta", "Gamma", "Delta epsilon", ""]);
+        let mut eds: Vec<Ed> = ["alice", "bob", "carol", "dan", SERVICE_UID].iter().map(|u| room.open(u)).collect();
+        let prepare_all = |eds: &mut Vec<Ed>, setup: Setup| {
+            let mut refs: Vec<&mut Ed> = eds.iter_mut().collect();
+            settle(&room, &mut refs);
+            prepare(&room, &mut refs, setup);
+        };
+        prepare_all(&mut eds, Setup::TableStyle);
+        prepare_all(&mut eds, Setup::Picture);
+        tally(&mut eds, &mut ran, false);
+        let mut rng = Rng(seed);
+        let mut order: Vec<usize> = (0..pool.len()).collect();
+        for i in (1..order.len()).rev() {
+            order.swap(i, rng.below(i + 1));
+        }
+        for ci in order {
+            let c = pool[ci];
+            let k = rng.below(2);
+            // A command queued behind another runs at its turn with whatever is selected then:
+            // this sweep issues one when the holder's last step is over.
+            for _ in 0..40 {
+                if eds[k].le.holding().is_none() && eds[k].le.step_waiting().is_none() {
+                    break;
+                }
+                for e in eds.iter_mut() {
+                    e.pump();
+                }
+                room.clock.add(15.0);
+            }
+            // The state the command needs: a table (or a picture) an earlier command removed.
+            let has_table = table_at(&eds[k].s.doc).is_some();
+            let has_picture = eds[k].s.doc.body.iter().filter_map(|b| b.as_para()).any(|p| p.text.contains('\u{FFFC}'));
+            if matches!(c.sel, Sel::Cell(..) | Sel::Range(..)) && !has_table {
+                prepare_all(&mut eds, Setup::Table);
+                tally(&mut eds, &mut ran, false);
+            }
+            if matches!(c.sel, Sel::Picture) && !has_picture {
+                prepare_all(&mut eds, Setup::Picture);
+                tally(&mut eds, &mut ran, false);
+            }
+            // Someone else types, before and during.
+            for (who, start) in [(2, "Alpha"), (3, "Delta")] {
+                if rng.below(2) == 0 {
+                    type_in(&mut eds[who], start, "t");
+                }
+            }
+            let e = &mut eds[k];
+            let dims =
+                table_at(&e.s.doc).and_then(|ti| e.s.doc.body[ti].as_table().map(|t| (t.rows.len(), t.rows.first().map_or(0, |r| r.cells.len()))));
+            let sel = match (c.sel, dims) {
+                (Sel::Cell(..), Some((rows, cols))) if rows > 0 && cols > 0 => Sel::Cell(rng.below(rows), rng.below(cols)),
+                (Sel::Range(..), Some((rows, cols))) if rows > 0 && cols > 0 => {
+                    Sel::Range((rng.below(rows), rng.below(cols)), (rng.below(rows), rng.below(cols)))
+                }
+                (s, _) => s,
+            };
+            // The drag commands aim at the first cell, whatever is selected.
+            let sel = if matches!(c.params, Params::Json(_)) { sel } else { Sel::Cell(0, 0) };
+            select(e, sel);
+            let params = gesture(e, c.params);
+            let _ = e.le.run(&mut e.s, c.id, &params);
+            for _ in 0..rng.below(3) {
+                for e in eds.iter_mut() {
+                    e.pump();
+                }
+                room.clock.add(15.0);
+            }
+        }
         let mut late = room.open("late");
         let mut refs: Vec<&mut Ed> = eds.iter_mut().collect();
         refs.push(&mut late);
         settle(&room, &mut refs);
-        ran += room.step_ops() - ops0;
+        tally(&mut eds, &mut ran, true);
+        let mut refs: Vec<&mut Ed> = eds.iter_mut().collect();
+        refs.push(&mut late);
         // The joiner is held to what the body shows: it never saw the bitmaps a redrawn picture
         // replaced (see `Case::redraws`).
         let late = refs.pop().unwrap();
@@ -531,8 +588,10 @@ fn table_and_picture_sequences_converge() {
         assert_eq!(shown(&late.s.doc), shown(&first.s.doc), "seed {seed}: the joiner's pictures");
         assert_eq!(late.s.doc.changed_outside_body(&first.s.doc).filter(|k| *k != "media"), None, "seed {seed}: the joiner outside the body");
     }
-    eprintln!("W4C sweep: {} steps in {} seeds", ran, seeds - from);
-    assert!(ran >= 2 * (seeds - from) as usize, "the sweep ran its commands as steps ({ran})");
+    eprintln!("W4C sweep: ran {ran:?}; refused by the command: {}", refused.len());
+    assert!(unexpected.is_empty(), "steps that did not happen: {unexpected:?}");
+    let never: Vec<&&str> = ran.iter().filter(|(_, n)| **n == 0).map(|(id, _)| id).collect();
+    assert!(never.is_empty(), "commands the sweep never ran to the end: {never:?} (refused: {refused:?})");
 }
 
 /// The 4 MiB step cap and the missing blob store in the hosts (design 12): the geometry commands
@@ -571,3 +630,272 @@ fn geometry_steps_on_a_large_picture_from_the_file_carry_no_bytes() {
 }
 
 const PARAS_OF_FILE: [&str; 3] = ["Alpha beta", "Gamma", "Delta"];
+
+/// Review I-1: a mouse gesture is kept to what it hit. The holder's drag waits for another
+/// editor's step that moves the page (new margins); when it runs, the table is somewhere else on
+/// the page, and the drag must still change the column, cell or border it was made on: the table
+/// ends up as when the same drag is made after that step.
+#[test]
+fn a_drag_that_waits_keeps_to_the_table_it_hit() {
+    let drags = [Params::ResizeDrag, Params::MoveDrag, Params::Draw, Params::Eraser, Params::InsertAt, Params::FitColumn];
+    let id_of = |p: Params| match p {
+        Params::ResizeDrag => "table.resizeDrag",
+        Params::MoveDrag => "table.moveDrag",
+        Params::Draw => "table.draw",
+        Params::Eraser => "table.eraser",
+        Params::InsertAt => "table.insertAt",
+        Params::FitColumn => "table.fitColumn",
+        Params::Json(_) => unreachable!(),
+    };
+    let margins = json!({"top": 136, "bottom": 72, "left": 120, "right": 72});
+    let mut failed = Vec::new();
+    for kind in drags {
+        let id = id_of(kind);
+        let go = |wait: bool| {
+            let room = Room::new(PARAS);
+            let (mut a, mut b, mut cc, mut saver) = (room.open("alice"), room.open("bob"), room.open("carol"), room.open(SERVICE_UID));
+            settle(&room, &mut [&mut a, &mut b, &mut cc, &mut saver]);
+            prepare(&room, &mut [&mut a, &mut b, &mut cc, &mut saver], Setup::Table);
+            select(&mut a, Sel::Cell(0, 0));
+            let (cell_before, params) = (first_cell_x(&mut a), gesture(&mut a, kind));
+            b.caret(0, 0);
+            let r = b.le.run(&mut b.s, "layout.margins", &margins).unwrap();
+            assert!(is_pending(&r), "{r}");
+            b.pump();
+            if !wait {
+                settle(&room, &mut [&mut a, &mut b, &mut cc, &mut saver]);
+                let params = gesture(&mut a, kind);
+                select(&mut a, Sel::Cell(0, 0));
+                assert!(a.le.run(&mut a.s, id, &params).is_ok());
+            } else {
+                select(&mut a, Sel::Cell(0, 0));
+                let r = a.le.run(&mut a.s, id, &params).unwrap();
+                assert!(is_pending(&r), "the drag waits for Bob's step: {r}");
+            }
+            settle(&room, &mut [&mut a, &mut b, &mut cc, &mut saver]);
+            assert_ne!(first_cell_x(&mut a), cell_before, "{id}: the page moved");
+            assert!(a.le.take_step_failures().is_empty(), "{id}: the drag happened");
+            assert_all_same(&mut [&mut a, &mut b, &mut cc, &mut saver], 3, id);
+            tables(&a.s.doc)
+        };
+        let (waited, direct) = (go(true), go(false));
+        if waited != direct {
+            failed.push(id);
+        }
+    }
+    assert!(failed.is_empty(), "these drags hit something else after the page moved: {failed:?}");
+}
+
+fn first_cell_x(a: &mut Ed) -> f32 {
+    let layout = a.s.layout();
+    layout.pages[0].items.iter().find_map(|it| if let Placed::Cell { rect, .. } = it { Some(rect.x + rect.y) } else { None }).unwrap()
+}
+
+/// A drag whose table another editor deleted while it waited does nothing and says so.
+#[test]
+fn a_drag_whose_table_is_gone_does_nothing_and_says_so() {
+    let room = Room::new(PARAS);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    prepare(&room, &mut [&mut a, &mut b, &mut saver], Setup::Table);
+    select(&mut a, Sel::Cell(0, 0));
+    let params = gesture(&mut a, Params::ResizeDrag);
+    select(&mut b, Sel::Cell(1, 1));
+    let r = b.le.run(&mut b.s, "table.deleteTable", &json!({})).unwrap();
+    assert!(is_pending(&r), "{r}");
+    b.pump();
+    select(&mut a, Sel::Cell(0, 0));
+    let r = a.le.run(&mut a.s, "table.resizeDrag", &params).unwrap();
+    assert!(is_pending(&r), "{r}");
+    let ops = room.step_ops();
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(table_at(&a.s.doc).is_none(), "Bob's delete went through");
+    let outcomes = a.le.take_step_outcomes();
+    assert_eq!(failures(&outcomes), vec![StepFailure::TargetGone], "{outcomes:?}");
+    assert_eq!(StepFailure::TargetGone.text_key(None), wordcraft_live::failure::STEP_FAILED, "the notice the user reads");
+    assert_eq!(room.step_ops(), ops + 1, "only Bob's step was ordered");
+    assert!(!room.held(), "the lock went back");
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "a drag at a deleted table");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review I-2 and I-3: pictures that are drawn again, over the step cap and for Reset Picture.
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for b in data {
+        crc ^= u32::from(*b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+/// A `w` x `h` RGB PNG of noise, in stored (uncompressed) deflate blocks: about `3 * w * h`
+/// bytes, and still that big when an editor draws it again.
+fn noise_png(w: u32, h: u32) -> Vec<u8> {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+    for _ in 0..h {
+        raw.push(0);
+        for _ in 0..w * 3 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            raw.push((seed >> 24) as u8);
+        }
+    }
+    let mut z = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
+    for (i, b) in blocks.iter().enumerate() {
+        z.push(u8::from(i + 1 == blocks.len()));
+        z.extend_from_slice(&(b.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(b.len() as u16)).to_le_bytes());
+        z.extend_from_slice(b);
+    }
+    let (mut a, mut s2) = (1u32, 0u32);
+    for b in &raw {
+        a = (a + u32::from(*b)) % 65521;
+        s2 = (s2 + a) % 65521;
+    }
+    z.extend_from_slice(&((s2 << 16) | a).to_be_bytes());
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        png.extend_from_slice(&body);
+        png.extend_from_slice(&crc32(&body).to_be_bytes());
+    };
+    let mut ihdr = w.to_be_bytes().to_vec();
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(b"IHDR", &ihdr);
+    chunk(b"IDAT", &z);
+    chunk(b"IEND", &[]);
+    png
+}
+
+/// A room whose file holds the picture `png`, its editors with no blob store (as the hosts are
+/// today: values go inline up to the step cap).
+fn room_with_file_picture(png: &[u8]) -> (Room, Ed, Ed, Ed) {
+    let mut s = Session::new(plain(&PARAS_OF_FILE));
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 0) };
+    s.run("insert.picture", &json!({"data": wordcraft_engine::cmd::insert::base64_encode(png)})).unwrap();
+    let mut room = Room::new(&PARAS_OF_FILE);
+    room.bytes = save_bytes("plan.docx", &s.doc).unwrap();
+    let none = || -> Arc<dyn BlobStore + Send + Sync> { Arc::new(wordcraft_live::extras::NoBlobs) };
+    let (mut a, mut b, mut saver) = (room.open_with("alice", none()), room.open_with("bob", none()), room.open_with(SERVICE_UID, none()));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    (room, a, b, saver)
+}
+
+const REDRAWS: &[(&str, &str)] = &[
+    ("picture.border", r#"{"color": "FF0000", "width": 6}"#),
+    ("picture.style", r#"{"style": "rounded"}"#),
+    ("picture.effects", r#"{"effect": "invert"}"#),
+];
+
+/// I-2: with no blob store, a picture over the 4 MiB step cap cannot be drawn again: the step is
+/// put back whole (no op, the lock released, every editor as it was) and the user is told.
+#[test]
+fn a_redraw_of_a_picture_over_the_cap_is_put_back_whole() {
+    let png = noise_png(1100, 1600);
+    assert!(png.len() > 4 * 1024 * 1024);
+    for (id, params) in REDRAWS {
+        let (room, mut a, mut b, mut saver) = room_with_file_picture(&png);
+        let before = a.s.doc.clone();
+        select(&mut a, Sel::Picture);
+        let r = a.le.run(&mut a.s, id, &serde_json::from_str::<Value>(params).unwrap());
+        assert!(r.is_ok(), "{id}: {r:?}");
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        let outcomes = a.le.take_step_outcomes();
+        assert_eq!(failures(&outcomes), vec![StepFailure::TooLarge], "{id}: {outcomes:?}");
+        assert_eq!(StepFailure::TooLarge.text_key(None), wordcraft_live::failure::STEP_TOO_LARGE, "{id}: the notice the user reads");
+        assert_eq!(room.step_ops(), 0, "{id}: no op was ordered");
+        assert!(!room.held(), "{id}: the lock went back");
+        assert!(a.le.holding().is_none(), "{id}: the holder is free");
+        assert_unchanged(&a, &before, &format!("{id}: the holder"));
+        assert_unchanged(&b, &before, &format!("{id}: the other editor"));
+        assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, id);
+    }
+}
+
+/// I-2: between 256 KiB and 4 MiB the same redraw goes (inline, as the hosts have no blob store).
+#[test]
+fn a_redraw_of_a_picture_between_the_inline_limit_and_the_cap_goes() {
+    let png = noise_png(600, 600);
+    assert!(png.len() > 256 * 1024 && png.len() < 3 * 1024 * 1024, "{}", png.len());
+    for (id, params) in REDRAWS {
+        let (room, mut a, mut b, mut saver) = room_with_file_picture(&png);
+        let before = a.s.doc.clone();
+        select(&mut a, Sel::Picture);
+        let r = a.le.run(&mut a.s, id, &serde_json::from_str::<Value>(params).unwrap());
+        assert!(r.is_ok(), "{id}: {r:?}");
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        assert!(a.le.take_step_failures().is_empty(), "{id}: not refused");
+        assert_eq!(room.step_ops(), 1, "{id}: one op");
+        assert_ne!(shown(&a.s.doc), shown(&before), "{id}: the picture is drawn again");
+        assert_eq!(shown(&b.s.doc), shown(&a.s.doc), "{id}: the other editor shows it");
+        assert!(shown(&b.s.doc).iter().all(|(_, bytes)| bytes.len() > 256 * 1024), "{id}: the bitmap arrived whole");
+        assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, id);
+    }
+}
+
+/// The result of `picture.reset` that `e` ran, once the room is quiet: the command's error text.
+fn reset_error(room: &Room, e: &mut Ed, others: &mut [&mut Ed]) -> Option<String> {
+    select(e, Sel::Picture);
+    let r = e.le.run(&mut e.s, "picture.reset", &json!({}));
+    let mut all: Vec<&mut Ed> = others.iter_mut().map(|o| &mut **o).collect();
+    all.push(e);
+    settle(room, &mut all);
+    let direct = match &r {
+        Err(wordcraft_engine::CmdError::Failed(m)) => Some(m.clone()),
+        _ => None,
+    };
+    let from_outcomes = e.le.take_step_outcomes().into_iter().find_map(|o| match o {
+        StepOutcome::Ran(r) => match r.result {
+            Err(wordcraft_engine::CmdError::Failed(m)) => Some(m),
+            _ => None,
+        },
+        _ => None,
+    });
+    direct.or(from_outcomes)
+}
+
+/// I-3: Alice draws a border; Bob (who had the picture) resets it and every editor shows the
+/// original again. An editor who joined after the border has no original: its Reset says so and
+/// changes nothing, instead of resetting only the crop.
+#[test]
+fn reset_after_a_peers_redraw_restores_the_original_or_refuses() {
+    let room = Room::new(PARAS);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    prepare(&room, &mut [&mut a, &mut b, &mut saver], Setup::Picture);
+    let original = shown(&a.s.doc);
+    select(&mut a, Sel::Picture);
+    assert!(a.run("picture.border", json!({"color": "FF0000", "width": 6})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let bordered = shown(&b.s.doc);
+    assert_ne!(bordered, original, "the border drew the picture again");
+    // A joiner after the border: no original here.
+    let mut late = room.open("late");
+    settle(&room, &mut [&mut a, &mut b, &mut saver, &mut late]);
+    let ops = room.step_ops();
+    let before = late.s.doc.clone();
+    let err = reset_error(&room, &mut late, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(err.as_deref(), Some(wordcraft_engine::cmd::objects::RESET_NO_ORIGINAL), "the joiner is told");
+    assert_eq!(room.step_ops(), ops, "nothing was sent");
+    assert_eq!(shown(&late.s.doc), shown(&before), "and nothing changed");
+    assert_eq!(shown(&a.s.doc), bordered);
+    // Bob had the original: his Reset brings it back for everyone.
+    let err = reset_error(&room, &mut b, &mut [&mut a, &mut saver, &mut late]);
+    assert_eq!(err, None, "Bob can reset");
+    assert_eq!(shown(&a.s.doc), original, "Alice shows the original");
+    assert_eq!(shown(&b.s.doc), original, "Bob shows it");
+    assert_eq!(shown(&late.s.doc), original, "the joiner shows it");
+    assert_all_same(&mut [&mut a, &mut b, &mut late, &mut saver], 3, "after Bob's Reset");
+    settle(&room, &mut [&mut a, &mut b, &mut late, &mut saver]);
+    assert_eq!(shown(&saved_doc(&mut saver)), original, "and so does the saved file");
+}

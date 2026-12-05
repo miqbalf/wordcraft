@@ -16,8 +16,9 @@ use wordcraft_live::{BlobNotice, Class, OwnPhase, StepFailure, StepOutcome, Step
 
 use super::*;
 
-// W4c: table and picture steps.
+// W4c begin
 mod w4c;
+// W4c end.
 
 /// An editor of a room with steps.
 type Ed = super::Ed<Lossy>;
@@ -921,6 +922,14 @@ const SEQUENCE: &[(&str, &str)] = &[
     ("references.footnote", r#"{"text": "A note"}"#),
     ("insert.bookmark", r#"{"name": "seq"}"#),
     ("layout.break", r#"{"kind": "page"}"#),
+    // W4c begin
+    ("table.quick", r#"{"kind": "tabular"}"#),
+    ("table.fromText", r#"{"separator": "comma"}"#),
+    ("table.insertRowBelow", "{}"),
+    ("table.shading", r#"{"color": "FFCC00"}"#),
+    ("table.borders", r#"{"kind": "all", "width": 2.0}"#),
+    ("table.newStyle", r#"{"name": "Seq table"}"#),
+    // W4c end.
 ];
 
 /// W1-7, merge plan step 13 (the sweep under craft-live's relay): sequences of steps by two

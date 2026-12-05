@@ -116,7 +116,6 @@ pub const STEP: &[&str] = &[
     "arrange.align",
     "arrange.bringForward",
     "arrange.sendBackward",
-    "arrange.nudge",
     "picture.style",
     "picture.effects",
     // W4d: styles, links, fields, header and footer presets.
