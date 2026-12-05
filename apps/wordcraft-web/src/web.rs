@@ -50,6 +50,7 @@ pub fn start() {
         // its frame, and the listeners (below) hand them over at once when the runner is free.
         let page = crate::page_state::PageReports::new(document.hidden());
         let shell_page = page.clone();
+        let live_page = page.clone();
         let mut options = eframe::WebOptions::default();
         if query().contains("webgl")
             && let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup
@@ -91,7 +92,7 @@ pub fn start() {
                     let mut services = services(inbox.clone(), cc.egui_ctx.clone(), dirty.clone(), saves.clone(), messages.clone());
                     crate::clipboard::wire(&mut services, browser_paste);
                     let live_events = crate::host::LiveEvents::default();
-                    let live = crate::host::Live::default();
+                    let live = crate::host::Live::default().with_page(live_page);
                     let host_events = crate::host::HostEvents::default();
                     if let Some(bridge) = &app_bridge {
                         bridge.connect(&mut services, inbox.clone(), cc.egui_ctx.clone(), dirty.clone(), saves.clone(), host_events.clone());
@@ -501,23 +502,27 @@ fn listen_page_state(runner: &eframe::WebRunner, page: &crate::page_state::PageR
     document.add_event_listener_with_callback("visibilitychange", on_visibility.as_ref().unchecked_ref()).map_err(|e| format!("{e:?}"))?;
     let on_hide = {
         let (page, hand_over) = (page.clone(), hand_over.clone());
-        wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
-            page.closing();
+        wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::PageTransitionEvent)>::new(move |e: web_sys::PageTransitionEvent| {
+            page.closing(e.persisted());
             hand_over();
         })
     };
     window.add_event_listener_with_callback("pagehide", on_hide.as_ref().unchecked_ref()).map_err(|e| format!("{e:?}"))?;
     let on_show = {
-        let (page, document) = (page.clone(), document.clone());
-        wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
+        let (page, document, hand_over) = (page.clone(), document.clone(), hand_over.clone());
+        wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::PageTransitionEvent)>::new(move |e: web_sys::PageTransitionEvent| {
             // A page the browser kept (back-forward cache) is live again; a fresh load is not a restore.
-            if js_sys::Reflect::get(&e, &wasm_bindgen::JsValue::from_str("persisted")).ok().and_then(|v| v.as_bool()) == Some(true) {
+            if e.persisted() {
                 page.restored(document.hidden());
                 hand_over();
             }
         })
     };
     window.add_event_listener_with_callback("pageshow", on_show.as_ref().unchecked_ref()).map_err(|e| format!("{e:?}"))?;
+    // The page may have been hidden or shown while the runner started, before these listeners
+    // were in: take what it is now, through the same path as every later change.
+    page.visibility(document.hidden());
+    hand_over();
     // The listeners live as long as the page.
     on_visibility.forget();
     on_hide.forget();

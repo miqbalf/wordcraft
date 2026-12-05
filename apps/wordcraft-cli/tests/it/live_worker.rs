@@ -938,7 +938,6 @@ async fn the_worker_names_the_editors_schema() {
 #[tokio::test]
 async fn the_worker_names_the_step_cap_unless_switched_off() {
     let (_nc, base) = nextcloud(file(&["One"])).await;
-    let relay_secret = Secret::new("CRAFT_RELAY_SECRET", Some(RELAY_SECRET)).unwrap();
     let joins_for = |steps: Option<StepSettings>| {
         let (base, relay_secret) = (base.clone(), Secret::new("CRAFT_RELAY_SECRET", Some(RELAY_SECRET)).unwrap());
         async move {
@@ -958,7 +957,6 @@ async fn the_worker_names_the_step_cap_unless_switched_off() {
             std::mem::take(&mut *joins.borrow_mut())
         }
     };
-    let _ = &relay_secret;
     let schema = wordcraft_live::extras::schema();
     for (steps, name) in [(None, "default"), (Some(StepSettings::default()), "on")] {
         let joins = joins_for(steps).await;

@@ -1138,14 +1138,32 @@ impl WordApp {
     /// The host: the page is closing (`pagehide`). Any pause ends now and the kept input is
     /// replayed and sent at once, so it reaches the room if the browser lets the send out.
     pub fn live_page_closing(&mut self) {
+        self.end_pause_for_page(true);
+    }
+
+    /// The host: the page is frozen for the browser's back-forward cache (`pagehide` with
+    /// `persisted`) and may come back. The same as [`live_page_closing`](Self::live_page_closing)
+    /// (the pause ends, the kept input is replayed and sent), but the step machine is not told it
+    /// is closing: it would never pause again after a restore, and craft-live has no way to
+    /// undo that. The page goes on standby meanwhile.
+    pub fn live_page_frozen(&mut self) {
+        self.end_pause_for_page(false);
+        self.live_page_hidden(true);
+    }
+
+    fn end_pause_for_page(&mut self, closing: bool) {
         let Some(LiveMode::Linked(link)) = &mut self.live else { return };
-        link.step_link_mut().closing();
+        if closing {
+            link.step_link_mut().closing();
+        }
         let now = (link.clock)();
         // Everything goes now, also what waited behind the own step.
         link.step_ui.waiting_own = None;
         let replay = end_pause(&mut link.step_ui, now, "closing");
         // The machine's own resume for it is already counted.
-        let _ = link.step_link_mut().take_events();
+        if closing {
+            let _ = link.step_link_mut().take_events();
+        }
         self.finish_steps(Outcome { replay, ..Outcome::default() });
         if let Some(LiveMode::Linked(link)) = &mut self.live {
             link.editing.flush(&mut self.session);

@@ -436,9 +436,17 @@ pub struct Live {
     joining: Rc<RefCell<Joining>>,
     /// A fresh ticket that arrived while the file was fetched, for the hub once joined.
     pending: Option<String>,
+    /// What the page reports about itself, which a link that starts later must hear too.
+    page: crate::page_state::PageReports,
 }
 
 impl Live {
+    /// This session's reports of the page (`web`'s listeners feed the same ones).
+    pub fn with_page(mut self, page: crate::page_state::PageReports) -> Live {
+        self.page = page;
+        self
+    }
+
     /// The join state the `live` listener shares ([`Bridge::listen_live`]).
     pub fn joining(&self) -> Rc<RefCell<Joining>> {
         Rc::clone(&self.joining)
@@ -499,10 +507,9 @@ impl Live {
         match started {
             Ok(()) => {
                 app.live_woken();
-                // A tab opened in the background is not waited for in a step's drain.
-                if web_sys::window().and_then(|w| w.document()).is_some_and(|d| d.hidden()) {
-                    app.live_page_hidden(true);
-                }
+                // A tab opened in the background is not waited for in a step's drain: the page's
+                // own reports tell the new link (the shell hands them over this frame).
+                self.page.resend();
                 self.joining.borrow_mut().joined(&message.room, access);
                 if let Some(ticket) = self.pending.take() {
                     app.live_refresh_ticket(ticket);

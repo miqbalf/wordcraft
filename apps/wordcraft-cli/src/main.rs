@@ -73,7 +73,10 @@ USAGE:
                                               rooms served at once (default 64); --insecure-dev
                                               allows http:// URLs; --exclusive-steps off (or
                                               CRAFT_EXCLUSIVE_STEPS=0) stops it saving exclusive steps,
-                                              so its rooms take none (default on; the flag wins)
+                                              so its rooms take none (default on; the flag wins).
+                                              Values: on, 1, true, yes / off, 0, false, no (either
+                                              place). Any other value is logged and turns steps OFF;
+                                              it never stops the worker
   wordcraft-cli [<command>] -h | --help       this help
   wordcraft-cli --version
 
@@ -837,21 +840,26 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
             validate_options("live-worker", &rest, LIVE_WORKER_OPTIONS)?;
             let need = |name: &str| arg_value(&rest, name).ok_or_else(|| format!("live-worker: {name} is required\n\n{USAGE}"));
             let (relay_secret, worker_secret) = (std::env::var("CRAFT_RELAY_SECRET").ok(), std::env::var("CRAFT_WORKER_SECRET").ok());
-            let cfg = wordcraft_cli::live_worker::Config::new(
-                &need("--listen")?,
-                &need("--relay")?,
-                &need("--nextcloud")?,
-                rest.iter().any(|a| a == "--insecure-dev"),
-                relay_secret.as_deref(),
-                worker_secret.as_deref(),
-            )
-            .and_then(|cfg| cfg.with_max_rooms(std::env::var("CRAFT_WORKER_MAX_ROOMS").ok().as_deref()))
-            .and_then(|cfg| {
-                wordcraft_cli::live_worker::with_exclusive_steps_flag(
-                    cfg,
-                    arg_value(&rest, "--exclusive-steps").as_deref(),
-                    std::env::var("CRAFT_STEP_AUDIT_ROUTE").ok().as_deref(),
-                )
+            let (listen, relay, nextcloud) = (need("--listen")?, need("--relay")?, need("--nextcloud")?);
+            let (env_exclusive, env_audit) = (std::env::var("CRAFT_EXCLUSIVE_STEPS").ok(), std::env::var("CRAFT_STEP_AUDIT_ROUTE").ok());
+            let max_rooms = std::env::var("CRAFT_WORKER_MAX_ROOMS").ok();
+            let flag = match find_option_arg(&rest, "--exclusive-steps") {
+                OptionArg::Absent => None,
+                OptionArg::Value(v) => Some(v.to_owned()),
+                OptionArg::Duplicate => return Err("live-worker: duplicate --exclusive-steps option".into()),
+                OptionArg::MissingValue => return Err("live-worker: --exclusive-steps requires a value (on or off)".into()),
+            };
+            let cfg = wordcraft_cli::live_worker::worker_config(&wordcraft_cli::live_worker::ConfigInput {
+                listen: &listen,
+                relay: &relay,
+                nextcloud: &nextcloud,
+                insecure_dev: rest.iter().any(|a| a == "--insecure-dev"),
+                relay_secret: relay_secret.as_deref(),
+                worker_secret: worker_secret.as_deref(),
+                max_rooms: max_rooms.as_deref(),
+                exclusive_flag: flag.as_deref(),
+                env_exclusive: env_exclusive.as_deref(),
+                env_audit: env_audit.as_deref(),
             })
             .map_err(|e| format!("live-worker: {e}"))?;
             wordcraft_cli::live_worker::serve(cfg).map_err(|e| Failure::from(format!("live-worker: {e}")))

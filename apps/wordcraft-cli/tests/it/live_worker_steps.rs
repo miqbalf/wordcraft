@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use craft_collab::{CAP_STEP, CAP_STEPS};
 use craft_live_worker::{DocumentService, LiveDocument};
 use serde_json::json;
-use wordcraft_cli::live_worker::{Config, StepSettings, WordDoc, WordService, announced_caps, with_exclusive_steps_flag};
+use wordcraft_cli::live_worker::{ConfigInput, StepSettings, WordDoc, WordService, announced_caps, steps_from_values, worker_config};
 use wordcraft_doc::{Document, Paragraph, Pos, para_block};
 use wordcraft_engine::io::{open_bytes, save_bytes};
 use wordcraft_engine::{Selection, Session};
@@ -163,20 +163,72 @@ fn the_off_switch_names_no_cap_and_the_room_reports_no_saver() {
     assert_eq!(texts(&saved(&mut worker)), ["One!", "Two"]);
 }
 
+fn input<'a>(flag: Option<&'a str>, env: Option<&'a str>, audit: Option<&'a str>) -> ConfigInput<'a> {
+    ConfigInput {
+        listen: "127.0.0.1:0",
+        relay: "https://relay.example/craft",
+        nextcloud: "https://cloud.example",
+        relay_secret: Some("r-secret-for-tests-only-0123456789abcdef"),
+        worker_secret: Some("w-secret-for-tests-only-0123456789abcdef"),
+        exclusive_flag: flag,
+        env_exclusive: env,
+        env_audit: audit,
+        ..ConfigInput::default()
+    }
+}
+
+fn steps_of(flag: Option<&str>, env: Option<&str>, audit: Option<&str>) -> StepSettings {
+    worker_config(&input(flag, env, audit)).expect("the worker starts").steps
+}
+
+/// The flag wins over an environment value that is actually set, in both directions; with no
+/// flag the environment's value stands.
 #[test]
-fn the_flag_wins_over_the_environments_setting() {
-    let cfg = || {
-        Config::new("127.0.0.1:0", "https://relay.example/craft", "https://cloud.example", false, Some(&"r".repeat(40)), Some(&"w".repeat(40)))
-            .unwrap()
-    };
-    assert!(with_exclusive_steps_flag(cfg(), None, None).unwrap().steps.enabled, "no flag: the environment's, on by default");
-    assert!(!with_exclusive_steps_flag(cfg(), Some("off"), None).unwrap().steps.enabled);
-    assert!(!with_exclusive_steps_flag(cfg(), Some("OFF"), None).unwrap().steps.enabled);
-    assert!(with_exclusive_steps_flag(cfg(), Some("on"), None).unwrap().steps.enabled);
-    assert!(with_exclusive_steps_flag(cfg(), Some("of"), None).is_err(), "a typo is no switch");
-    assert!(with_exclusive_steps_flag(cfg(), Some("1"), None).is_err(), "only on or off");
-    let audit = with_exclusive_steps_flag(cfg(), Some("off"), Some("off")).unwrap();
-    assert_eq!(audit.steps.audit_route, None, "the audit route of the environment is kept");
+fn the_flag_wins_over_an_environment_value_that_is_set() {
+    assert!(!steps_of(Some("off"), Some("on"), None).enabled, "flag off over env on");
+    assert!(steps_of(Some("on"), Some("0"), None).enabled, "flag on over env 0");
+    assert!(!steps_of(None, Some("0"), None).enabled, "no flag: the environment's off");
+    assert!(steps_of(None, Some("1"), None).enabled, "no flag: the environment's on");
+    assert!(steps_of(None, None, None).enabled, "neither: on");
+    assert!(!steps_of(Some("OFF"), None, None).enabled);
+}
+
+/// I-1: a value that is not understood never stops the worker; it is logged and steps are off
+/// (today's behaviour). A bad audit route turns only the audit off.
+#[test]
+fn a_bad_switch_value_turns_steps_off_and_never_stops_the_worker() {
+    for bad in ["of", "maybe", "2", "ofv"] {
+        assert!(!steps_of(Some(bad), None, None).enabled, "flag `{bad}`");
+        assert!(!steps_of(None, Some(bad), None).enabled, "env `{bad}`");
+        assert!(announced_caps(&WordService, &steps_of(None, Some(bad), None)).is_empty());
+    }
+    assert!(steps_of(Some("on"), Some("ofv"), None).enabled, "a good flag over a bad env value is on");
+    assert!(!steps_of(Some("maybe"), Some("on"), None).enabled, "a bad flag is not rescued by the env");
+    let bad_audit = steps_of(None, None, Some("not a route"));
+    assert!(bad_audit.enabled && bad_audit.audit_route.is_none(), "{bad_audit:?}");
+    assert_eq!(steps_from_values(Some("off"), Some("off")).audit_route, None);
+    assert!(steps_from_values(None, None).audit_route.is_some(), "the audit is on by default");
+    // Other mistakes are still errors.
+    let mut bad = input(None, Some("ofv"), None);
+    bad.relay = "http://relay.example";
+    assert!(worker_config(&bad).is_err(), "a plain http relay is refused");
+}
+
+/// The config built without the environment's step values (used when `Config::new` fails on a bad
+/// one) is the same as `Config::new`'s, and refuses what it refuses.
+#[test]
+fn the_config_built_without_the_environments_steps_is_the_same() {
+    let i = input(None, None, None);
+    let new = craft_live_worker::Config::new(i.listen, i.relay, i.nextcloud, false, i.relay_secret, i.worker_secret).unwrap();
+    let built = wordcraft_cli::live_worker::config_without_env_steps(&i).unwrap();
+    assert_eq!((built.listen, &built.relay, &built.nextcloud, built.max_rooms), (new.listen, &new.relay, &new.nextcloud, new.max_rooms));
+    let tweaks: [fn(&mut ConfigInput<'_>); 3] = [|i| i.relay = "http://r.example", |i| i.listen = "nope", |i| i.worker_secret = Some("short")];
+    for tweak in tweaks {
+        let mut bad = input(None, None, None);
+        tweak(&mut bad);
+        let new = craft_live_worker::Config::new(bad.listen, bad.relay, bad.nextcloud, false, bad.relay_secret, bad.worker_secret);
+        assert_eq!(wordcraft_cli::live_worker::config_without_env_steps(&bad).err(), new.err());
+    }
 }
 
 /// A styles/settings/page-setup change made in a step reaches the file the worker writes.
@@ -268,3 +320,113 @@ fn on_a_relay_without_step_rules_the_worker_behaves_as_before() {
     assert_eq!(texts(&file), ["One!", "Two?"]);
     assert_eq!(texts(&a.s.doc), texts(&file));
 }
+
+/// Off is not the production worker and not the same as on: it still names the schema (the room
+/// pins to it), names no `step`, and its room reports `no_saver` where the on worker's reports
+/// steps.
+#[test]
+fn off_differs_from_on_and_from_a_worker_that_names_nothing() {
+    let on = announced_caps(&WordService, &StepSettings::default());
+    let off = announced_caps(&WordService, &off());
+    assert_ne!(on, off);
+    assert_eq!(on, ["step"]);
+    assert!(off.is_empty());
+    assert_eq!(WordService.schema(), wordcraft_live::extras::schema(), "the schema stays when off");
+    for (settings, available) in [(StepSettings::default(), true), (off_settings(), false)] {
+        let room = Room::new(file(&["One"], false), true);
+        let mut worker = room.worker(&settings);
+        let mut a = room.editor("alice", &[CAP_STEPS]);
+        room.settle(&mut worker, &mut [&mut a]);
+        assert_eq!(a.le.steps_available(), available);
+        assert_eq!(a.le.steps_off(), if available { None } else { Some(StepsOff::NoSaver) });
+    }
+}
+
+fn off_settings() -> StepSettings {
+    off()
+}
+
+/// A worker restart with step content in the room: the new worker joins, the relay replays the
+/// step ops, and the file it writes has the step values.
+#[test]
+fn a_restarted_worker_saves_the_steps_made_before() {
+    let room = Room::new(file(&["One", "Two"], false), true);
+    let mut worker = room.worker(&StepSettings::default());
+    let mut a = room.editor("alice", &[CAP_STEPS]);
+    room.settle(&mut worker, &mut [&mut a]);
+    a.caret(0, 0);
+    assert!(a.run("design.pageColor", json!({"color": "FFEECC"})));
+    room.settle(&mut worker, &mut [&mut a]);
+    assert!(saved(&mut worker).settings.page_color.is_some());
+    room.relay.drop_link(worker.live().hub());
+    let mut again = room.worker(&StepSettings::default());
+    room.settle(&mut again, &mut [&mut a]);
+    assert!(a.le.steps_available(), "the room has a saver again");
+    let file = saved(&mut again);
+    assert_eq!(file.settings.page_color, a.s.doc.settings.page_color);
+    assert!(file.settings.page_color.is_some(), "the restarted worker saves the step made before");
+}
+
+/// Cap on, then off, then on: a worker with the switch off replaces the first one (steps stop,
+/// typing is saved, the step values already in the room stay in the file), and a worker with it on
+/// again brings steps back.
+#[test]
+fn the_cap_off_then_on_keeps_the_steps_in_the_file_and_brings_them_back() {
+    let room = Room::new(file(&["One", "Two"], false), true);
+    let mut worker = room.worker(&StepSettings::default());
+    let mut a = room.editor("alice", &[CAP_STEPS]);
+    room.settle(&mut worker, &mut [&mut a]);
+    a.caret(0, 0);
+    assert!(a.run("design.pageColor", json!({"color": "FFEECC"})));
+    room.settle(&mut worker, &mut [&mut a]);
+    room.relay.drop_link(worker.live().hub());
+
+    let mut quiet = room.worker(&off());
+    room.settle(&mut quiet, &mut [&mut a]);
+    assert_eq!(a.le.steps_off(), Some(StepsOff::NoSaver));
+    a.caret(1, 3);
+    assert!(a.run("text.insert", json!({"text": "!"})));
+    room.settle(&mut quiet, &mut [&mut a]);
+    let file = saved(&mut quiet);
+    assert_eq!(texts(&file), ["One", "Two!"], "typing is saved");
+    assert!(file.settings.page_color.is_some(), "so are the step values that are in the room");
+    room.relay.drop_link(quiet.live().hub());
+
+    let mut back = room.worker(&StepSettings::default());
+    room.settle(&mut back, &mut [&mut a]);
+    assert!(a.le.steps_available());
+    a.caret(0, 0);
+    assert!(a.run("layout.margins", json!({"top": 9, "bottom": 9, "left": 9, "right": 9})));
+    room.settle(&mut back, &mut [&mut a]);
+    assert!(a.le.take_step_failures().is_empty());
+    let file = saved(&mut back);
+    assert!(file.settings.page_color.is_some());
+    assert!(file.last_section == a.s.doc.last_section && file.last_section != open_bytes(NAME, &room.bytes).unwrap().last_section);
+}
+
+/// `unresolved_blobs` reports the replica's unresolved references, so the worker's room holds
+/// the checkpoint back (the default is zero): a picture the editor put in a blob store this
+/// worker does not have is waited for.
+#[test]
+fn the_worker_reports_blob_references_it_cannot_read() {
+    use wordcraft_live::extras::MemBlobs;
+    let room = Room::new(file(&["One", "Two"], false), true);
+    let mut worker = room.worker(&StepSettings::default());
+    let mut a = room.editor("alice", &[CAP_STEPS]);
+    a.le.set_blob_store(Arc::new(MemBlobs::default()));
+    room.settle(&mut worker, &mut [&mut a]);
+    assert_eq!(LiveDocument::unresolved_blobs(&worker), 0);
+    a.caret(0, 3);
+    assert!(a.run("insert.picture", json!({"data": PIXEL})));
+    a.pump();
+    let at = a.s.doc.body[0].as_para().unwrap().text.find('\u{FFFC}').unwrap();
+    a.s.sel = Selection { anchor: Pos::body(0, at), focus: Pos::body(0, at + '\u{FFFC}'.len_utf8()) };
+    let mut big = wordcraft_engine::cmd::insert::base64_decode(PIXEL).unwrap();
+    big.resize(300 * 1024, 0);
+    assert!(a.run("picture.change", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&big)})));
+    room.settle(&mut worker, &mut [&mut a]);
+    assert!(a.le.take_step_failures().is_empty());
+    assert!(LiveDocument::unresolved_blobs(&worker) > 0, "the worker has no way to read that blob yet");
+}
+
+const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";

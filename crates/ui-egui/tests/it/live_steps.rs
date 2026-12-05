@@ -258,6 +258,33 @@ fn closing_the_page_sends_what_waited() {
     assert_eq!(steps.standby(), Some(true), "a hidden page goes on standby");
 }
 
+/// A page frozen for the back-forward cache sends what waited like a closing one, but the step
+/// machine is not told it is closing (craft-live cannot take that back), so after a restore the
+/// page pauses for the next step again.
+#[test]
+fn a_frozen_page_sends_what_waited_and_pauses_again_after_a_restore() {
+    let (mut h, steps, _now, relay, mut bob) = alice_paused_by(Services::default());
+    settle(&relay, &mut h, &mut bob);
+    caret(&mut h, 0, 0);
+    steps.pause(0.0, bobs_step(12, "layout", 10_000));
+    h.step();
+    type_text(&mut h, "Q");
+    assert!(!first_para(&mut h).starts_with('Q'));
+    h.state_mut().live_page_frozen();
+    assert!(!steps.closed(), "the machine was not told the page is closing");
+    assert!(first_para(&mut h).starts_with('Q'), "the kept typing is in at once");
+    assert_eq!(steps.standby(), Some(true), "and the frozen page stands by");
+    settle(&relay, &mut h, &mut bob);
+    assert!(bob.text().starts_with('Q'), "and reached Bob");
+    // Restored and shown: standby ends, and the next step pauses it again.
+    h.state_mut().live_page_hidden(false);
+    assert_eq!(steps.standby(), Some(false));
+    steps.pause(5_000.0, bobs_step(13, "layout", 10_000));
+    h.step();
+    type_text(&mut h, "R");
+    assert!(!first_para(&mut h).starts_with("RQ") && !first_para(&mut h).contains('R'), "the typing waits again: {}", first_para(&mut h));
+}
+
 /// A click into another paragraph while typing waits is replayed between the typing, and still
 /// lands in its paragraph when Bob's step put a paragraph above it.
 #[test]

@@ -301,6 +301,16 @@ enum Link {
     Closed,
 }
 
+/// The replica schema the desktop editor names in every handshake (`wordcraft/2_x<N>`), the same
+/// as the worker's and the web page's: the room pins to it, and a relay with the strict schema
+/// rule refuses a join that names none.
+pub fn join_schema() -> String {
+    crate::extras::schema()
+}
+
+/// The capabilities the desktop editor names: it takes part in exclusive steps.
+pub const JOIN_CAPS: &[&str] = &[craft_collab::CAP_STEPS];
+
 /// A [`NativeHub`] that is opened in the background, so the window never waits for the relay.
 /// Until the relay answers, it is not connected, takes nothing in and drops what is sent (as a
 /// native hub whose link is down does); an unreachable relay is tried again, with the newest
@@ -325,7 +335,8 @@ impl DesktopHub {
                     return;
                 }
                 let ticket = shared.lock().map(|t| t.clone()).unwrap_or_default();
-                match NativeHub::connect(&url, &ticket, applied).await {
+                let (schema, caps) = (join_schema(), JOIN_CAPS);
+                match NativeHub::connect_with_caps(&url, &ticket, applied, Some(&schema), caps).await {
                     Ok(hub) => {
                         // The window gave the hub up meanwhile: dropping it ends the link.
                         let _ = tx.send((hub, ticket));
@@ -426,6 +437,17 @@ pub fn connect(rt: &Handle, session: &LiveSessionFile) -> Handover<DesktopHub> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The terms every desktop join (the first link and each Handover reopen, both through
+    /// [`DesktopHub::open`]) names: the worker's schema and the steps capability.
+    #[test]
+    fn the_desktop_join_names_the_schema_and_the_steps_capability() {
+        let schema = join_schema();
+        assert_eq!(schema, crate::extras::schema(), "the schema the worker names");
+        assert!(craft_collab::is_schema_name(&schema), "the relay would refuse {schema}");
+        assert!(schema.starts_with("wordcraft/2_x"), "{schema}");
+        assert_eq!(JOIN_CAPS, [craft_collab::CAP_STEPS]);
+    }
 
     fn file(fields: &str) -> Vec<u8> {
         format!(r#"{{"v":1,"server":"https://cloud.example","fileId":7,"path":"/Docs/Plan.docx","ticket":"secret.sig","room":"oc:7","expiresAt":"2026-11-27T12:00:00Z","displayName":"Ann"{fields}}}"#).into_bytes()
