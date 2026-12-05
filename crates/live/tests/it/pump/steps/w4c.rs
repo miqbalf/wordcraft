@@ -7,7 +7,7 @@
 //! joiner after the step matches; Undo and Redo of the step go through the step history; the
 //! saved file, reopened, equals the holder's document.
 
-use wordcraft_doc::{Block, InlineObject, Table};
+use wordcraft_doc::{InlineObject, Table};
 use wordcraft_engine::layout::Placed;
 
 use super::*;
@@ -535,10 +535,13 @@ fn table_and_picture_sequences_converge() {
             let has_table = table_at(&eds[k].s.doc).is_some();
             let has_picture = eds[k].s.doc.body.iter().filter_map(|b| b.as_para()).any(|p| p.text.contains('\u{FFFC}'));
             if matches!(c.sel, Sel::Cell(..) | Sel::Range(..)) && !has_table {
+                // What ran so far counts; what the repair runs does not.
+                tally(&mut eds, &mut ran, true);
                 prepare_all(&mut eds, Setup::Table);
                 tally(&mut eds, &mut ran, false);
             }
             if matches!(c.sel, Sel::Picture) && !has_picture {
+                tally(&mut eds, &mut ran, true);
                 prepare_all(&mut eds, Setup::Picture);
                 tally(&mut eds, &mut ran, false);
             }
@@ -738,7 +741,7 @@ fn noise_png(w: u32, h: u32) -> Vec<u8> {
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for _ in 0..h {
-        raw.push(0);
+        raw.extend(std::iter::repeat_n(0u8, 1));
         for _ in 0..w * 3 {
             seed ^= seed << 13;
             seed ^= seed >> 7;

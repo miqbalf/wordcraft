@@ -1676,7 +1676,7 @@ impl<H: Hub> LiveEditing<H> {
             self.side.resynced = false;
             self.refused = false;
             // A gesture runs where its target is now; one whose target is gone does nothing.
-            let Ok(params) = crate::gesture::resolve(session, &self.map, &params) else {
+            let Some(params) = crate::gesture::resolve(session, &self.map, &params) else {
                 self.release_step();
                 self.end_step(Some(StepFailure::TargetGone));
                 return Err(CmdError::Disabled(StepFailure::TargetGone.code().to_owned()));

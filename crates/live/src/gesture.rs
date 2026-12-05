@@ -169,11 +169,11 @@ pub fn attach(session: &mut Session, map: &LiveMap, id: &str, params: &Value) ->
 }
 
 /// The params to run now: the anchored points put where their target is in the session's
-/// document now; `params` itself when it has no anchor. `Err` when the target is gone.
-pub fn resolve(session: &mut Session, map: &LiveMap, params: &Value) -> Result<Value, ()> {
-    let Some(raw) = params.get(KEY) else { return Ok(params.clone()) };
-    let anchor: Anchor = serde_json::from_value(raw.clone()).map_err(|_| ())?;
-    let (page, ox, oy) = origin(session, map, &anchor.target).ok_or(())?;
+/// document now; `params` itself when it has no anchor. `None` when the target is gone.
+pub fn resolve(session: &mut Session, map: &LiveMap, params: &Value) -> Option<Value> {
+    let Some(raw) = params.get(KEY) else { return Some(params.clone()) };
+    let anchor: Anchor = serde_json::from_value(raw.clone()).ok()?;
+    let (page, ox, oy) = origin(session, map, &anchor.target)?;
     let mut out = params.clone();
     if let Some(map) = out.as_object_mut() {
         map.remove(KEY);
@@ -183,5 +183,5 @@ pub fn resolve(session: &mut Session, map: &LiveMap, params: &Value) -> Result<V
         out[a.as_str()] = json!(ox + dx);
         out[b.as_str()] = json!(oy + dy);
     }
-    Ok(out)
+    Some(out)
 }
