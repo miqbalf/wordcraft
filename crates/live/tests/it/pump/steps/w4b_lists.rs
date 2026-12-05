@@ -505,3 +505,122 @@ fn undo_is_refused_when_the_count_is_the_same_but_a_paragraph_is_a_peers() {
     assert_refused(&room, ops, &mut [&mut a, &mut b, &mut saver], 2, "same count, other paragraph");
     assert_eq!(labels(&b.s.doc), ["1.", "2.", "-"], "both list items stay");
 }
+
+/// The paragraph of cell (0, 0) of the body table, at the start.
+fn in_first_cell(e: &mut Ed) -> Pos {
+    let t = e.s.doc.body.iter().position(|b| b.as_table().is_some()).expect("a table") as u32;
+    let pos = Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![t, 0, 0, 0]), 0);
+    e.s.sel = Selection::caret(pos.clone());
+    pos
+}
+
+/// Every paragraph's list, as `(story, path, list id)`, tables and parts included.
+fn lists_everywhere(doc: &Document) -> Vec<(wordcraft_doc::StoryRef, String, u32)> {
+    let mut stories = vec![wordcraft_doc::StoryRef::Body];
+    stories.extend(doc.parts.keys().map(|id| wordcraft_doc::StoryRef::Part(*id)));
+    let mut out = Vec::new();
+    for st in stories {
+        for path in doc.para_paths(st) {
+            if let Some(n) = doc.para(st, &path).and_then(|p| p.props.numbering).filter(|n| n.num != 0) {
+                out.push((st, format!("{path:?}"), n.num));
+            }
+        }
+    }
+    out
+}
+
+/// Round 2 (N-1): paragraphs with no shared id (a table cell's) are the holder's own when her
+/// step put them on the list. Bullets in a cell: her Undo and Redo both go through, and every
+/// editor and the saver's file agree.
+#[test]
+fn undo_and_redo_of_bullets_in_a_table_cell_succeed() {
+    for id in ["para.bullets", "para.numbering"] {
+        let room = Room::new(&["One", "Two"]);
+        let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        a.caret(1, 0);
+        assert!(a.run("insert.table", json!({"rows": 2, "cols": 2})));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        in_first_cell(&mut a);
+        let before = a.s.doc.clone();
+        assert!(a.run(id, json!({})), "{id}");
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        assert!(a.le.take_step_failures().is_empty(), "{id}");
+        assert_eq!(lists_everywhere(&b.s.doc).len(), 1, "{id}: the cell paragraph is in a list on Bob too");
+        let after = a.s.doc.clone();
+        assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, &format!("{id} in a cell"));
+        let ops = room.step_ops();
+        assert!(a.run("edit.undo", json!({})), "{id}: undo");
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        assert_eq!(a.le.take_step_failures(), vec![], "{id}: the Undo is not refused");
+        assert_eq!(room.step_ops(), ops + 1, "{id}: the Undo went out");
+        assert_unchanged(&b, &before, &format!("{id}: undone on Bob"));
+        assert!(lists_everywhere(&b.s.doc).is_empty());
+        assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, &format!("{id}: after the Undo"));
+        assert!(a.run("edit.redo", json!({})), "{id}: redo");
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        assert_eq!(a.le.take_step_failures(), vec![], "{id}: the Redo is not refused");
+        assert_eq!(lists_everywhere(&b.s.doc), lists_everywhere(&after), "{id}: Redo brings the cell's list back");
+        assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, &format!("{id}: after the Redo"));
+    }
+}
+
+/// The same in a header: its paragraphs are in a part, with no shared id either. If the room
+/// refuses a list command there, that is not this check's doing, and the test says so.
+#[test]
+fn undo_and_redo_of_bullets_in_a_header_succeed() {
+    let mut s = Session::new(Document::from_text("Body text"));
+    s.sel = Selection::caret(Pos::body(0, 0));
+    s.run("insert.header", &json!({"text": "Head alpha"})).unwrap();
+    let mut room = Room::new(&["x"]);
+    room.bytes = save_bytes("plan.docx", &s.doc).unwrap();
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let id = *a.s.doc.parts.keys().next().expect("a header");
+    let path = a.s.doc.para_paths(wordcraft_doc::StoryRef::Part(id)).into_iter().next().unwrap();
+    a.s.sel = Selection::caret(Pos::new(wordcraft_doc::StoryRef::Part(id), path, 0));
+    let before = a.s.doc.clone();
+    assert!(a.run("para.bullets", json!({})), "the list command runs in a header");
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty());
+    assert_eq!(lists_everywhere(&b.s.doc).len(), 1, "the header paragraph is in a list on Bob too");
+    assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, "bullets in a header");
+    assert!(a.run("edit.undo", json!({})), "undo");
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(a.le.take_step_failures(), vec![], "the Undo is not refused");
+    assert_unchanged(&b, &before, "undone on Bob");
+    assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, "after the Undo");
+    assert!(a.run("edit.redo", json!({})), "redo");
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(a.le.take_step_failures(), vec![], "the Redo is not refused");
+    assert_eq!(lists_everywhere(&b.s.doc).len(), 1);
+    assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, "after the Redo");
+}
+
+/// Round 2 (N-1): a peer adds a paragraph (no shared id) to the holder's list in a cell, with
+/// Enter. The holder's Undo is refused, and everything converges.
+#[test]
+fn undo_is_refused_when_a_peer_adds_a_paragraph_to_the_list_in_a_cell() {
+    let room = Room::new(&["One", "Two"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    a.caret(1, 0);
+    assert!(a.run("insert.table", json!({"rows": 2, "cols": 2})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    in_first_cell(&mut a);
+    // Text first: Enter on an empty item ends a list instead of adding to it.
+    assert!(a.run("text.insert", json!({"text": "item"})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.run("para.bullets", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let cell = in_first_cell(&mut b);
+    b.s.sel = Selection::caret(Pos::new(cell.story, cell.path.clone(), 4));
+    assert!(b.run("text.newParagraph", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(lists_everywhere(&b.s.doc).len(), 2, "Bob's Enter made a second paragraph on the list");
+    let ops = room.step_ops();
+    let _ = a.run("edit.undo", json!({}));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_refused(&room, ops, &mut [&mut a, &mut b, &mut saver], 2, "a peer's paragraph in the cell");
+    assert_eq!(lists_everywhere(&b.s.doc).len(), 2, "both paragraphs keep the list");
+}
