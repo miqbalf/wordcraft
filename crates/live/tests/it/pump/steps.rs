@@ -929,6 +929,11 @@ const SEQUENCE: &[(&str, &str)] = &[
 // W4b begin
 /// The list rows of [`SEQUENCE`]: each must run at least once over the seeds of the sweep.
 const W4B_ROWS: &[&str] = &["para.multilevel", "para.restartNumbering", "para.setNumberingValue", "list.multilevelPreset"];
+
+/// The first body paragraph this editor shows in a list.
+fn first_listed(e: &Ed) -> Option<usize> {
+    e.s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.props.numbering.is_some_and(|n| n.num != 0)))
+}
 // W4b end.
 
 /// W1-7, merge plan step 13 (the sweep under craft-live's relay): sequences of steps by two
@@ -953,25 +958,46 @@ fn step_sequences_with_typing_converge() {
         let mut steps = 0;
         // W4b begin
         let mut w4b_run: Vec<&str> = Vec::new();
+        let mut w4b_after: Option<(usize, &str, &str)> = None;
         // W4b end.
         for _ in 0..40 {
+            // W4b begin
+            if let Some((k, id, params)) = w4b_after.take() {
+                let mut refs: Vec<&mut Ed> = eds.iter_mut().collect();
+                settle(&room, &mut refs);
+                let e = &mut eds[k];
+                if let Some(i) = first_listed(e) {
+                    e.caret(i, 0);
+                    let r = e.le.run(&mut e.s, id, &serde_json::from_str(params).unwrap());
+                    let v = r.as_ref().unwrap_or_else(|err| panic!("seed {seed}: {id} failed to run: {err:?}"));
+                    if !is_pending(v) {
+                        w4b_run.push(id);
+                    }
+                    steps += 1;
+                }
+                let mut refs: Vec<&mut Ed> = eds.iter_mut().collect();
+                settle(&room, &mut refs);
+            }
+            // W4b end.
             let k = rng.below(4);
             let e = &mut eds[k];
             match rng.below(5) {
                 0 if k < 2 => {
-                    let (mut id, mut params) = SEQUENCE[rng.below(SEQUENCE.len())];
+                    let (id, params) = SEQUENCE[rng.below(SEQUENCE.len())];
                     let para = rng.below(e.s.doc.body.len());
                     if e.s.doc.body[para].as_para().is_some() {
                         e.caret(para, 0);
                     }
                     // W4b begin
                     if matches!(id, "para.restartNumbering" | "para.setNumberingValue") {
-                        // These need the caret in a list paragraph: go to one, or number this one.
-                        let listed = e.s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.props.numbering.is_some_and(|n| n.num != 0)));
-                        match listed {
-                            Some(i) => e.caret(i, 0),
-                            None => (id, params) = ("para.numbering", "{}"),
+                        // These need the caret in a list paragraph. Number this one first when
+                        // the editor has no list; either way the row runs after every editor
+                        // has settled, so no later typing moves its caret off the list.
+                        if first_listed(e).is_none() {
+                            let _ = e.le.run(&mut e.s, "para.numbering", &json!({}));
                         }
+                        w4b_after = Some((k, id, params));
+                        continue;
                     }
                     // W4b end.
                     let r = e.le.run(&mut e.s, id, &serde_json::from_str(params).unwrap());

@@ -452,3 +452,24 @@ fn toggling_a_list_off_shows_no_number_everywhere() {
     assert_eq!(labels(&b.s.doc), ["-", "-", "-"]);
     assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, "toggled off");
 }
+
+/// Review M-3: when the key someone else wrote since is a style (the preset links Heading 1-9),
+/// the refusal names the styles, not "the list formatting".
+#[test]
+fn a_refused_undo_names_the_style_another_peer_changed() {
+    let room = Room::new(&["One", "Two"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    a.caret(0, 0);
+    assert!(a.run("list.multilevelPreset", json!({"preset": "headings"})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    b.caret(1, 0);
+    assert!(b.run("styles.modify", json!({"style": "Heading1", "chr": {"italic": true}})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let ops = room.step_ops();
+    let _ = a.run("edit.undo", json!({}));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(room.step_ops(), ops, "nothing was sent");
+    assert_eq!(a.le.take_step_failures(), vec![StepFailure::UndoConflict { kind: "styles" }]);
+    assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, "after the refusal");
+}
