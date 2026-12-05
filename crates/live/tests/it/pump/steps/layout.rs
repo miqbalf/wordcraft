@@ -647,7 +647,9 @@ fn undo_is_refused_after_a_peers_step_on_the_same_section() {
         let _ = a.run("edit.undo", json!({}));
         settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
         let failed = a.le.take_step_failures();
-        assert_eq!(failed, vec![StepFailure::UndoConflict { kind: "layout" }], "{id}");
+        // Design row 1c: the header options are kind headers.
+        let kind = if id == "layout.differentFirstPage" { "headers" } else { "layout" };
+        assert_eq!(failed, vec![StepFailure::UndoConflict { kind }], "{id}");
         assert_eq!(a.le.take_notices(), Vec::<String>::new(), "{id}: the failure is the one report");
         assert_unchanged(&a, &both, &format!("{id}: the holder"));
         assert_unchanged(&c, &both, &format!("{id}: a third editor"));

@@ -934,15 +934,24 @@ const SEQUENCE: &[(&str, &str)] = &[
     ("layout.documentGrid", r#"{"type": "lines", "linesPerPage": 30}"#),
     ("insert.pageNumber", r#"{"position": "top", "align": "right", "format": "x of y"}"#),
     ("insert.pageNumber", r#"{"position": "current"}"#),
+    // W4b begin
+    ("para.multilevel", "{}"),
+    ("para.restartNumbering", "{}"),
+    ("para.setNumberingValue", r#"{"value": 7}"#),
+    ("list.multilevelPreset", r#"{"preset": "headings"}"#),
+    // W4b end.
 ];
 
 /// Where the W4a rows start in [`SEQUENCE`]: the sweep fails on an error from one of these and
 /// needs each of them to have run at least once (W4a fix round 1, M-4).
 const W4A_FROM: usize = 15;
 
+/// How many W4a rows there are; the W4b rows follow them in [`SEQUENCE`].
+const W4A_LEN: usize = 12;
+
 /// Count one W4a row's step that ran; an error is a failure of the sweep.
 fn tally(ran: &mut [usize], seed: u64, command: &str, params: &Value, result: &Result<Value, CmdError>) {
-    let Some(i) = SEQUENCE.iter().skip(W4A_FROM).position(|(id, p)| *id == command && serde_json::from_str::<Value>(p).ok().as_ref() == Some(params))
+    let Some(i) = SEQUENCE.iter().skip(W4A_FROM).take(W4A_LEN).position(|(id, p)| *id == command && serde_json::from_str::<Value>(p).ok().as_ref() == Some(params))
     else {
         return;
     };
@@ -953,6 +962,16 @@ fn tally(ran: &mut [usize], seed: u64, command: &str, params: &Value, result: &R
     }
 }
 
+// W4b begin
+/// The list rows of [`SEQUENCE`]: each must run at least once over the seeds of the sweep.
+const W4B_ROWS: &[&str] = &["para.multilevel", "para.restartNumbering", "para.setNumberingValue", "list.multilevelPreset"];
+
+/// The first body paragraph this editor shows in a list.
+fn first_listed(e: &Ed) -> Option<usize> {
+    e.s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.props.numbering.is_some_and(|n| n.num != 0)))
+}
+// W4b end.
+
 /// W1-7, merge plan step 13 (the sweep under craft-live's relay): sequences of steps by two
 /// holders, with two other editors typing between and during them, then a late joiner: every
 /// editor and the saver's file end up the same. Seeds from `WORDCRAFT_STEP_SEEDS` (a count), 12
@@ -961,7 +980,10 @@ fn tally(ran: &mut [usize], seed: u64, command: &str, params: &Value, result: &R
 fn step_sequences_with_typing_converge() {
     let seeds: u64 = std::env::var("WORDCRAFT_STEP_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(12);
     let from: u64 = std::env::var("WORDCRAFT_STEP_SEED_FROM").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let mut ran = vec![0usize; SEQUENCE.len() - W4A_FROM];
+    let mut ran = vec![0usize; W4A_LEN];
+    // W4b begin
+    let mut w4b_count: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    // W4b end.
     for seed in from..seeds {
         let room = Room::new(&["Alpha beta", "Gamma", "Delta epsilon", ""]);
         let mut eds: Vec<Ed> = ["alice", "bob", "carol", "dan", SERVICE_UID].iter().map(|u| room.open(u)).collect();
@@ -971,7 +993,29 @@ fn step_sequences_with_typing_converge() {
         }
         let mut rng = Rng(seed);
         let mut steps = 0;
+        // W4b begin
+        let mut w4b_run: Vec<&str> = Vec::new();
+        let mut w4b_after: Option<(usize, &str, &str)> = None;
+        // W4b end.
         for _ in 0..40 {
+            // W4b begin
+            if let Some((k, id, params)) = w4b_after.take() {
+                let mut refs: Vec<&mut Ed> = eds.iter_mut().collect();
+                settle(&room, &mut refs);
+                let e = &mut eds[k];
+                if let Some(i) = first_listed(e) {
+                    e.caret(i, 0);
+                    let r = e.le.run(&mut e.s, id, &serde_json::from_str(params).unwrap());
+                    let v = r.as_ref().unwrap_or_else(|err| panic!("seed {seed}: {id} failed to run: {err:?}"));
+                    if !is_pending(v) {
+                        w4b_run.push(id);
+                    }
+                    steps += 1;
+                }
+                let mut refs: Vec<&mut Ed> = eds.iter_mut().collect();
+                settle(&room, &mut refs);
+            }
+            // W4b end.
             let k = rng.below(4);
             let e = &mut eds[k];
             match rng.below(5) {
@@ -981,9 +1025,29 @@ fn step_sequences_with_typing_converge() {
                     if e.s.doc.body[para].as_para().is_some() {
                         e.caret(para, 0);
                     }
+                    // W4b begin
+                    if matches!(id, "para.restartNumbering" | "para.setNumberingValue") {
+                        // These need the caret in a list paragraph. Number this one first when
+                        // the editor has no list; either way the row runs after every editor
+                        // has settled, so no later typing moves its caret off the list.
+                        if first_listed(e).is_none() {
+                            let _ = e.le.run(&mut e.s, "para.numbering", &json!({}));
+                        }
+                        w4b_after = Some((k, id, params));
+                        continue;
+                    }
+                    // W4b end.
                     let params: Value = serde_json::from_str(params).unwrap();
                     let r = e.le.run(&mut e.s, id, &params);
                     tally(&mut ran, seed, id, &params, &r);
+                    // W4b begin
+                    if W4B_ROWS.contains(&id) {
+                        let v = r.as_ref().unwrap_or_else(|err| panic!("seed {seed}: {id} failed to run: {err:?}"));
+                        if !is_pending(v) {
+                            w4b_run.push(id);
+                        }
+                    }
+                    // W4b end.
                     steps += 1;
                 }
                 1 | 2 => {
@@ -1006,7 +1070,7 @@ fn step_sequences_with_typing_converge() {
         // One W4a row for every seed, in turn, so a sweep over as many seeds as there are rows
         // runs each of them.
         {
-            let (id, params) = SEQUENCE[W4A_FROM + seed as usize % (SEQUENCE.len() - W4A_FROM)];
+            let (id, params) = SEQUENCE[W4A_FROM + seed as usize % W4A_LEN];
             let params: Value = serde_json::from_str(params).unwrap();
             let e = &mut eds[0];
             e.caret(0, 0);
@@ -1019,18 +1083,42 @@ fn step_sequences_with_typing_converge() {
         settle(&room, &mut refs);
         assert!(room.step_ops() > 0, "seed {seed}: steps ran");
         // Steps that ran at a later pump: counted, and an error in one of them fails the sweep.
-        for e in refs.iter_mut().take(2) {
+        assert_all_same(&mut refs, 4, &format!("seed {seed}"));
+        // W4b begin
+        for (i, e) in refs.iter_mut().enumerate() {
             for r in e.le.take_step_ran() {
-                tally(&mut ran, seed, &r.command, &r.params, &r.result);
+                if i < 2 {
+                    tally(&mut ran, seed, &r.command, &r.params, &r.result);
+                }
+                if let Some(id) = W4B_ROWS.iter().find(|row| **row == r.command) {
+                    assert!(r.result.is_ok(), "seed {seed}: {id} failed when it ran: {:?}", r.result);
+                    w4b_run.push(id);
+                }
+            }
+            let n = &e.s.doc.numbering;
+            for p in e.s.doc.body.iter().filter_map(|b| b.as_para()) {
+                if let Some(r) = p.props.numbering.filter(|r| r.num != 0) {
+                    assert!(n.num(r.num).is_some(), "seed {seed}: a paragraph names list {} that nobody defined", r.num);
+                }
             }
         }
-        assert_all_same(&mut refs, 4, &format!("seed {seed}"));
+        for id in w4b_run {
+            *w4b_count.entry(id).or_insert(0usize) += 1;
+        }
+        // W4b end.
     }
-    if seeds.saturating_sub(from) as usize >= SEQUENCE.len() - W4A_FROM {
+    if seeds.saturating_sub(from) as usize >= W4A_LEN {
         for (i, n) in ran.iter().enumerate() {
             assert!(*n > 0, "the sweep never ran {:?}", SEQUENCE[W4A_FROM + i]);
         }
     }
+    // W4b begin
+    if seeds.saturating_sub(from) >= 40 {
+        for id in W4B_ROWS {
+            assert!(w4b_count.get(id).copied().unwrap_or(0) > 0, "no seed ran {id}: {w4b_count:?}");
+        }
+    }
+    // W4b end.
 }
 
 /// W2 addition: a table's stable id is the same on every editor and stays with the table when
@@ -1501,3 +1589,7 @@ fn a_settings_step_keeps_track_changes_in_a_tracked_file() {
     assert!(saver.le.document_from_checkpoint(&state).unwrap().settings.track_changes, "so does the checkpoint's");
     assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after a settings step");
 }
+
+// W4b begin
+mod w4b_lists;
+// W4b end.

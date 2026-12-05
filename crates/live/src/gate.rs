@@ -72,7 +72,13 @@ pub const STEP: &[&str] = &[
     "layout.documentGrid",
     // Clears a section's header or footer reference (kind `headers`, design 6.2 wave 1c).
     "layout.linkToPrevious",
-    // W4b: lists.
+    // W4b: lists (para.bullets and para.numbering are in the W1 block above). Their numbering
+    // definitions travel as the num/a/ID, num/n/ID and num/_order extras values.
+    "para.multilevel",
+    "para.restartNumbering",
+    "para.setNumberingValue",
+    "list.multilevelPreset",
+    // W4b end.
     // W4c: tables and pictures.
     // W4d: styles, links, fields, header and footer presets.
 ];
@@ -135,6 +141,9 @@ pub const KINDS: &[(&str, &str)] = &[
     ("insert.removeFooter", "headers"),
     ("insert.removeEmptyHeaders", "headers"),
     ("insert.pageNumber", "layout"),
+    // Design row 1c: the header and footer options are kind headers, not layout.
+    ("layout.differentFirstPage", "headers"),
+    ("layout.differentOddEven", "headers"),
     ("layout.linkToPrevious", "headers"),
     ("insert.pageBreak", "layout"),
     ("insert.blankPage", "layout"),

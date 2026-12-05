@@ -201,7 +201,7 @@ pub fn document_with_extras(base: &Document, live: &LiveDoc, blobs: &dyn BlobSto
 /// undo as well).
 pub fn write_step(live: &mut LiveDoc, kind: &'static str, writes: &[Write], body: bool) -> Result<(Vec<u8>, StepRecord), LiveError> {
     let prior = |k: &str| live.extra(k).and_then(|t| serde_json::from_str(&t).ok());
-    let record = StepRecord { kind, body, steps: 0, keys: writes.iter().map(|(k, v)| (k.clone(), prior(k), v.clone())).collect() };
+    let record = StepRecord { kind, body, steps: 0, keys: writes.iter().map(|(k, v)| (k.clone(), prior(k), v.clone())).collect(), refs: Vec::new() };
     let update = if writes.is_empty() { Vec::new() } else { set_extras(live, writes)? };
     Ok((update, record))
 }
@@ -226,6 +226,14 @@ pub struct StepRecord {
     pub steps: usize,
     /// `(key, value before the step (None: not in extras), value the step wrote)`.
     pub keys: Vec<(String, Option<Value>, Value)>,
+    // W4b begin
+    /// For each list (`num` id) the step defined: the paragraphs (by shared id) that showed it
+    /// right after the step (the ones it created or set), and how many more showed it without
+    /// an id (table cells, headers, notes, text boxes have none). An Undo that would remove a
+    /// list is refused when a paragraph with an id not among them shows it now, or more
+    /// paragraphs without an id show it than did.
+    pub refs: Vec<(u32, Vec<u64>, usize)>,
+    // W4b end.
 }
 
 impl StepRecord {
@@ -238,8 +246,8 @@ impl StepRecord {
     /// file would win over it only until the next step wrote the key.
     pub fn undo(&self, now: &LiveDoc, file: &Document, opts: Opts<'_>) -> Result<Vec<Write>, &'static str> {
         let current = |k: &str| now.extra(k).and_then(|t| serde_json::from_str::<Value>(&t).ok());
-        if self.keys.iter().any(|(k, _, wrote)| current(k).as_ref() != Some(wrote)) {
-            return Err(self.kind);
+        if let Some((k, _, _)) = self.keys.iter().find(|(k, _, wrote)| current(k).as_ref() != Some(wrote)) {
+            return Err(self.conflict_kind(k));
         }
         let mut out = Vec::with_capacity(self.keys.len());
         for (k, was, _) in &self.keys {
@@ -342,6 +350,7 @@ impl StepRecord {
             kind: self.kind,
             body: self.body,
             steps: self.steps,
+            refs: self.refs,
             keys: self
                 .keys
                 .into_iter()
@@ -350,6 +359,89 @@ impl StepRecord {
         }
     }
 }
+
+// W4b begin
+impl StepRecord {
+    /// What a refused Undo says it would change, given the `key` someone else wrote: a list step
+    /// also writes styles (the heading levels), so a key outside `num/` is named by its own kind.
+    fn conflict_kind(&self, key: &str) -> &'static str {
+        match (self.kind, key) {
+            ("lists", k) if k.starts_with("num/") => self.kind,
+            ("lists", k) if k.starts_with("style/") => "styles",
+            ("lists", _) => "document",
+            _ => self.kind,
+        }
+    }
+
+    /// Whether taking the step back with `writes` would leave a paragraph of `now` (the room's
+    /// document) showing a list the Undo removes: someone joined the list, or pressed Enter in
+    /// it, without writing a `num` key. Paragraphs are compared by their shared id against the
+    /// ones the step itself created or set; paragraphs without an id can only be counted.
+    pub fn leaves_dangling_list(&self, writes: &[Write], now: &dyn Fn() -> Document) -> bool {
+        let removed: Vec<u32> = writes
+            .iter()
+            .filter(|(k, v)| v.is_null() && k.starts_with(extras::NUM))
+            .filter_map(|(k, _)| k[extras::NUM.len()..].parse().ok())
+            .collect();
+        if removed.is_empty() {
+            return false;
+        }
+        let shown = list_refs(&now(), &[]);
+        removed.iter().any(|id| {
+            let (own, own_plain) = self.refs.iter().find(|(i, _, _)| i == id).map_or((&[][..], 0), |(_, p, n)| (p.as_slice(), *n));
+            shown.get(id).is_some_and(|pids| {
+                let plain = pids.iter().filter(|pid| **pid == 0).count();
+                plain > own_plain || pids.iter().any(|pid| *pid != 0 && !own.contains(pid))
+            })
+        })
+    }
+}
+
+/// The shared ids of the paragraphs (every story, tables included) that show each list of `doc`.
+/// `new_ids` are `(body index, id)` pairs not written into `doc` yet ([`crate::LocalEdit::pids`]).
+pub fn list_refs(doc: &Document, new_ids: &[(usize, u64)]) -> HashMap<u32, Vec<u64>> {
+    fn walk(blocks: &[std::sync::Arc<wordcraft_doc::Block>], new_ids: &[(usize, u64)], top: bool, out: &mut HashMap<u32, Vec<u64>>) {
+        for (i, b) in blocks.iter().enumerate() {
+            match &**b {
+                wordcraft_doc::Block::Para(p) => {
+                    if let Some(n) = p.props.numbering.filter(|n| n.num != 0) {
+                        let pid = if p.pid != 0 || !top { p.pid } else { new_ids.iter().find(|(at, _)| *at == i).map_or(0, |(_, id)| *id) };
+                        out.entry(n.num).or_default().push(pid);
+                    }
+                }
+                wordcraft_doc::Block::Table(t) => {
+                    for cell in t.rows.iter().flat_map(|r| &r.cells) {
+                        walk(&cell.blocks, new_ids, false, out);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    walk(&doc.body, new_ids, true, &mut out);
+    for part in doc.parts.values() {
+        walk(&part.blocks, new_ids, false, &mut out);
+    }
+    out
+}
+
+/// The step's own lists with the paragraphs of `after` that show each: for [`StepRecord::refs`].
+/// `new_ids` are the ids the step's body edit gives new paragraphs.
+pub fn step_list_refs(writes: &[Write], after: &Document, new_ids: &[(usize, u64)]) -> Vec<(u32, Vec<u64>, usize)> {
+    let mut shown = list_refs(after, new_ids);
+    writes
+        .iter()
+        .filter(|(k, v)| !v.is_null() && k.starts_with(extras::NUM))
+        .filter_map(|(k, _)| k[extras::NUM.len()..].parse::<u32>().ok())
+        .map(|id| {
+            let mut pids = shown.remove(&id).unwrap_or_default();
+            let plain = pids.iter().filter(|pid| **pid == 0).count();
+            pids.retain(|pid| *pid != 0);
+            (id, pids, plain)
+        })
+        .collect()
+}
+// W4b end.
 
 /// The keys of `writes`, for a log line or a check.
 pub fn keys_of(writes: &[Write]) -> HashSet<&str> {
