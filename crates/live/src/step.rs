@@ -228,9 +228,11 @@ pub struct StepRecord {
     pub keys: Vec<(String, Option<Value>, Value)>,
     // W4b begin
     /// For each list (`num` id) the step defined: the paragraphs (by shared id) that showed it
-    /// right after the step, which are the ones the step created or set. An Undo that would
-    /// remove a list is refused when a paragraph not among them shows it now.
-    pub refs: Vec<(u32, Vec<u64>)>,
+    /// right after the step (the ones it created or set), and how many more showed it without
+    /// an id (table cells, headers, notes, text boxes have none). An Undo that would remove a
+    /// list is refused when a paragraph with an id not among them shows it now, or more
+    /// paragraphs without an id show it than did.
+    pub refs: Vec<(u32, Vec<u64>, usize)>,
     // W4b end.
 }
 
@@ -374,7 +376,7 @@ impl StepRecord {
     /// Whether taking the step back with `writes` would leave a paragraph of `now` (the room's
     /// document) showing a list the Undo removes: someone joined the list, or pressed Enter in
     /// it, without writing a `num` key. Paragraphs are compared by their shared id against the
-    /// ones the step itself created or set; a paragraph with no id counts as someone else's.
+    /// ones the step itself created or set; paragraphs without an id can only be counted.
     pub fn leaves_dangling_list(&self, writes: &[Write], now: &dyn Fn() -> Document) -> bool {
         let removed: Vec<u32> = writes
             .iter()
@@ -386,8 +388,11 @@ impl StepRecord {
         }
         let shown = list_refs(&now(), &[]);
         removed.iter().any(|id| {
-            let own = self.refs.iter().find(|(i, _)| i == id).map(|(_, p)| p.as_slice()).unwrap_or(&[]);
-            shown.get(id).is_some_and(|pids| pids.iter().any(|pid| *pid == 0 || !own.contains(pid)))
+            let (own, own_plain) = self.refs.iter().find(|(i, _, _)| i == id).map_or((&[][..], 0), |(_, p, n)| (p.as_slice(), *n));
+            shown.get(id).is_some_and(|pids| {
+                let plain = pids.iter().filter(|pid| **pid == 0).count();
+                plain > own_plain || pids.iter().any(|pid| *pid != 0 && !own.contains(pid))
+            })
         })
     }
 }
@@ -422,13 +427,18 @@ pub fn list_refs(doc: &Document, new_ids: &[(usize, u64)]) -> HashMap<u32, Vec<u
 
 /// The step's own lists with the paragraphs of `after` that show each: for [`StepRecord::refs`].
 /// `new_ids` are the ids the step's body edit gives new paragraphs.
-pub fn step_list_refs(writes: &[Write], after: &Document, new_ids: &[(usize, u64)]) -> Vec<(u32, Vec<u64>)> {
+pub fn step_list_refs(writes: &[Write], after: &Document, new_ids: &[(usize, u64)]) -> Vec<(u32, Vec<u64>, usize)> {
     let mut shown = list_refs(after, new_ids);
     writes
         .iter()
         .filter(|(k, v)| !v.is_null() && k.starts_with(extras::NUM))
         .filter_map(|(k, _)| k[extras::NUM.len()..].parse::<u32>().ok())
-        .map(|id| (id, shown.remove(&id).unwrap_or_default()))
+        .map(|id| {
+            let mut pids = shown.remove(&id).unwrap_or_default();
+            let plain = pids.iter().filter(|pid| **pid == 0).count();
+            pids.retain(|pid| *pid != 0);
+            (id, pids, plain)
+        })
         .collect()
 }
 // W4b end.
