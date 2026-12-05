@@ -473,3 +473,35 @@ fn a_refused_undo_names_the_style_another_peer_changed() {
     assert_eq!(a.le.take_step_failures(), vec![StepFailure::UndoConflict { kind: "styles" }]);
     assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, "after the refusal");
 }
+
+/// Round 1, by identity: a count of paragraphs on the list is not enough. Alice's list covers two
+/// paragraphs; Bob deletes one of them and adds a new one of his own in the list, so the count
+/// is the same as when Alice's step ran. Her Undo is still refused: a paragraph that is not hers
+/// shows the list.
+#[test]
+fn undo_is_refused_when_the_count_is_the_same_but_a_paragraph_is_a_peers() {
+    let room = Room::new(&["One", "Two", "Three"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    select(&mut a, 0, 1);
+    assert!(a.run("para.numbering", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(labels(&b.s.doc), ["1.", "2.", "-"]);
+    // Bob deletes Alice's second item (from the end of the first to the end of the second).
+    let end0 = b.s.doc.body[0].as_para().unwrap().text.len();
+    let end1 = b.s.doc.body[1].as_para().unwrap().text.len();
+    b.s.sel = Selection { anchor: Pos::body(0, end0), focus: Pos::body(1, end1) };
+    assert!(b.run("text.delete", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(texts(&b.s.doc), ["One", "Three"], "Alice's second item is gone");
+    // And adds an item of his own to the list: the list again shows in two paragraphs.
+    b.end_of(0);
+    assert!(b.run("text.newParagraph", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(labels(&b.s.doc), ["1.", "2.", "-"], "two paragraphs show the list, one is Bob's");
+    let ops = room.step_ops();
+    let _ = a.run("edit.undo", json!({}));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_refused(&room, ops, &mut [&mut a, &mut b, &mut saver], 2, "same count, other paragraph");
+    assert_eq!(labels(&b.s.doc), ["1.", "2.", "-"], "both list items stay");
+}
