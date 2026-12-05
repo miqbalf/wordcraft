@@ -1130,6 +1130,65 @@ fn redo_after_an_extras_only_step_redoes_nothing() {
     assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after the refused Redo");
 }
 
+/// Review R2-6 (m-4): a queued step command that comes to its turn with the link down reports
+/// `Offline` (design 4.1's offline text), not `LinkLost`.
+#[test]
+fn a_queued_command_at_its_turn_with_the_link_down_is_offline() {
+    let room = Room::new(&["One", "Two"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    // Bob's step runs, so Alice's command waits in her queue.
+    b.caret(0, 0);
+    assert!(b.run("layout.orientation", json!({"value": "landscape"})));
+    b.pump();
+    a.caret(1, 0);
+    let first = a.le.run(&mut a.s, "para.bullets", &json!({})).unwrap();
+    let second = a.le.run(&mut a.s, "layout.margins", &json!({"top": 9, "bottom": 9, "left": 9, "right": 9})).unwrap();
+    assert!(waits_for_step(&first) && waits_for_step(&second), "{first} {second}");
+    let _ = a.le.take_step_outcomes();
+    room.relay.drop_link(a.le.hub());
+    for _ in 0..20 {
+        a.pump();
+        b.pump();
+        saver.pump();
+        room.clock.add(5_000.0);
+    }
+    let outcomes = a.le.take_step_outcomes();
+    let fails = failures(&outcomes);
+    assert_eq!(fails, vec![StepFailure::GaveUp, StepFailure::Offline], "the open step gave up, the queued one is offline: {outcomes:?}");
+    assert_eq!(room.step_ops(), 1, "only Bob's step was ordered");
+}
+
+/// Review R2-6 (m-5): a `Granted` that waits in craft-live when the room turns steps off is
+/// dropped with the step, so the next step does not start from it. (Holds with or without the
+/// drain in `release_step` on this path: craft-live clears its answers itself when steps go off;
+/// the test guards the behaviour, not the drain.)
+#[test]
+fn no_stale_grant_is_seen_after_a_steps_off_release() {
+    let room = Room::new(&["One", "Two"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    a.caret(1, 0);
+    let r = a.le.run(&mut a.s, "para.bullets", &json!({})).unwrap();
+    assert!(is_pending(&r), "{r}");
+    // The grant and the steps-off notice reach Alice in the same pump.
+    room.relay.steps_off(true);
+    a.pump();
+    assert_eq!(a.le.take_step_failures(), vec![StepFailure::Unavailable], "the request was dropped");
+    assert_eq!(a.le.holding(), None);
+    room.relay.steps_off(false);
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let _ = a.le.take_step_outcomes();
+    a.caret(1, 0);
+    let r = a.le.run(&mut a.s, "para.bullets", &json!({})).unwrap();
+    assert!(is_pending(&r), "{r}");
+    assert_ne!(a.le.holding().map(|h| h.phase), Some(OwnPhase::Granted), "no grant before the room gave one");
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty());
+    assert_eq!(room.step_ops(), 1, "the second step went once");
+    assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after the second step");
+}
+
 /// Review R2-2: the copy of unsent edits is built from the room's `settings` value over the file
 /// as opened. A paused holder wrote that value with Track Changes off; the copy must reopen with
 /// it on, as the file has it.
