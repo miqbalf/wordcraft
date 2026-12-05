@@ -10,9 +10,10 @@ pub const STEP_FAILED: &str = "That change could not be made, try again.";
 pub const STEP_TOO_LARGE: &str = "That change is too large to make while others are editing.";
 /// No link to the other editors (the same English as craft-live's `ORDERED_OFFLINE`).
 pub const STEP_OFFLINE: &str = "This change needs the connection to the other editors. Try again once you are reconnected.";
-/// Steps are off because someone in the room runs an older editor.
+/// Steps are off because someone in the room runs an older or different editor: one that names
+/// no steps capability, or a different `_xN` extras format (`old_peer`).
 pub const STEP_OLD_CLIENT: &str =
-    "This feature is paused because someone in the file uses an older version of the editor. It works again when they reload.";
+    "This feature is paused because someone in the file uses an older or different version of the editor. It works again when they reload.";
 /// Steps are off because no document service that can save them is in the room.
 pub const STEP_NO_SERVICE: &str = "This feature needs the document service, which is not running right now. Try again in a moment.";
 /// An Undo of a step that someone else's later step overlaps; `{what}` from [`what_key`].
@@ -42,7 +43,8 @@ pub const STEP_PAUSED: &str = "This feature is paused while others are editing. 
 /// `RoomCaps.reason`, `step_unavailable`), read with collab-craft's `REASON_*` codes (design 14).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepsOff {
-    /// Someone in the room runs an editor that names no steps capability (`old_peer`).
+    /// Someone in the room runs an editor that names no steps capability, or one with a different
+    /// `_xN` extras format (`old_peer`).
     OldPeer,
     /// No step-capable document service is in the room (`no_saver`).
     NoSaver,

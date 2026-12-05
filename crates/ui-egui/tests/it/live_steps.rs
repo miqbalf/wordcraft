@@ -1406,4 +1406,36 @@ fn page_setup_ok_carries_every_dialog_field_under_live_editing() {
     assert_eq!(state(&bob.s), before);
     assert!(matches!(&h.state().dialog, Some(Dialog::PageSetup { message, .. }) if !message.is_empty()), "the dialog says why");
 }
+
+/// Review M-4: a pending arrow-key nudge is sent before a `file.*` command and when the page
+/// closes or freezes, not lost.
+#[test]
+fn a_pending_nudge_is_sent_before_a_file_command_and_when_the_page_closes() {
+    for what in ["file.save", "closing", "frozen"] {
+        let (mut h, relay, now, mut bob, mut saver) = alice_with_floating_picture();
+        let mut single = wordcraft_engine::Session::new(h.state().session.doc.clone());
+        single.sel = h.state().session.sel.clone();
+        let before = objects_of(&h.state().session.doc);
+        for i in 0..3 {
+            arrow(&mut h, true, i > 0);
+            h.step();
+        }
+        assert_eq!(objects_of(&h.state().session.doc), before, "{what}: the nudge is still waiting");
+        match what {
+            "file.save" => {
+                let _ = h.state_mut().run("file.save", json!({}));
+            }
+            "closing" => h.state_mut().live_page_closing(),
+            _ => h.state_mut().live_page_frozen(),
+        }
+        settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+        for _ in 0..3 {
+            single.run("arrange.nudge", &json!({"dx": 6.0, "dy": 0.0})).unwrap();
+        }
+        let want = objects_of(&single.doc);
+        assert_eq!(objects_of(&h.state().session.doc), want, "{what}: Alice");
+        assert_eq!(objects_of(&bob.s.doc), want, "{what}: Bob got the nudge");
+        assert_eq!(objects_of(&saver.s.doc), want, "{what}: the saver");
+    }
+}
 // W4 integration end.
