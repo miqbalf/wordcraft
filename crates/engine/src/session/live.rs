@@ -189,6 +189,18 @@ impl Session {
         }
     }
 
+    /// Tell the session a live step runs its command now (set by the live layer under the step
+    /// lock, cleared after): commands that would add what live editing shares only through a
+    /// step (the `Hyperlink` style) may then do it.
+    pub fn set_live_step(&mut self, on: bool) {
+        self.live_step = on;
+    }
+
+    /// Whether a live step runs the command now ([`Session::set_live_step`]).
+    pub fn in_live_step(&self) -> bool {
+        self.live_step && self.live_here()
+    }
+
     /// Whether the live hooks are bound to the active document.
     fn live_here(&self) -> bool {
         self.live_doc == Some(self.document_id)

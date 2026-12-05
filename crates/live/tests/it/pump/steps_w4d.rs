@@ -268,7 +268,7 @@ fn converge_case(c: &Case) {
         settle(&room, &mut [&mut a, &mut b, &mut cc, &mut saver]);
         assert!(a.le.take_step_failures().is_empty(), "{id}: setup {sid} failed");
     }
-    assert!(!(c.effect)(&a.s.doc) || !c.setup.is_empty() || id == "insert.link", "{id}: no effect before it ran");
+    assert!(!(c.effect)(&a.s.doc) || !c.setup.is_empty(), "{id}: no effect before it ran");
     type_in(&mut b, "delta", " b1");
     type_in(&mut cc, "epsilon", " c1");
     b.pump();
@@ -310,14 +310,16 @@ fn converge_case(c: &Case) {
     assert!(a.run("edit.undo", json!({})), "{id}: undo");
     settle(&room, &mut [&mut a, &mut b, &mut cc, &mut saver, &mut late]);
     assert!(a.le.take_step_failures().is_empty(), "{id}: the Undo happened");
-    assert!(!(c.effect)(&a.s.doc) || id == "insert.link", "{id}: undone on Alice's window: {}", all_text(&a.s.doc));
+    assert!(!(c.effect)(&a.s.doc), "{id}: undone on Alice's window: {}", all_text(&a.s.doc));
     assert_eq!(room.step_ops() - ops, usize::from(expect_step), "{id}: the Undo is one step op");
     assert_eq!(a.s.doc.changed_outside_body(&before), None, "{id}: outside the body as it was");
     assert_all_same(&mut [&mut a, &mut b, &mut cc, &mut saver, &mut late], 3, &format!("{id}: after the Undo"));
     assert!(a.run("edit.redo", json!({})), "{id}: redo");
     settle(&room, &mut [&mut a, &mut b, &mut cc, &mut saver, &mut late]);
     assert!(a.le.take_step_failures().is_empty(), "{id}: the Redo happened");
-    assert!((c.effect)(&b.s.doc), "{id}: Redo brings it back on Bob's window");
+    for (who, e) in [("Alice", &a), ("Bob", &b), ("Carol", &cc), ("the saver", &saver), ("the joiner", &late)] {
+        assert!((c.effect)(&e.s.doc), "{id}: Redo brings it back for {who}");
+    }
     assert_all_same(&mut [&mut a, &mut b, &mut cc, &mut saver, &mut late], 3, &format!("{id}: after the Redo"));
 }
 
@@ -394,30 +396,123 @@ fn a_link_in_a_file_without_the_hyperlink_style_is_a_step() {
     assert_all_same(&mut [&mut a, &mut b, &mut c, &mut saver], 3, "after the Redo");
 }
 
-/// A link to a heading adds a hidden bookmark, which the body mapping does not share: a step.
+/// A link to a heading adds a hidden bookmark, which the body mapping does not share: a step. With
+/// peers typing before and after, Undo and Redo, a joiner, the saved file after Undo; a second
+/// link to the same heading (it has its `_Toc` bookmark now) and a bad heading take no lock.
 #[test]
 fn a_link_to_a_heading_is_a_step() {
-    let room = Room::new(&["Alpha beta", "Gamma delta"]);
+    let room = Room::new(&["Alpha beta", "Gamma delta", "Delta epsilon"]);
     let (mut a, mut b, mut c, mut saver) = open_all(&room);
     select(&mut a, (0, 0, 0));
     assert!(a.run("para.heading1", json!({})));
     settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+    let file = a.s.doc.clone();
     let marks = |d: &Document| d.bookmarks().len();
     let before = marks(&b.s.doc);
+    type_in(&mut b, "delta", " b1");
+    type_in(&mut c, "epsilon", " c1");
     select(&mut a, (1, 0, 5));
     let ops = room.step_ops();
     assert!(a.run("insert.link", json!({"heading": 0})));
-    typing(&mut b, 0, " b1");
+    type_in(&mut b, "delta", " b2");
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+    type_in(&mut c, "epsilon", " c2");
     settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
     assert!(a.le.take_step_failures().is_empty());
     assert_eq!(room.step_ops() - ops, 1, "a step");
     assert_eq!(marks(&b.s.doc), before + 1, "the bookmark is everywhere");
     assert_eq!(hyperlinked(&c.s.doc), 1);
     assert_all_same(&mut [&mut a, &mut b, &mut c, &mut saver], 3, "a link to a heading");
+    let mut late = room.open("late");
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver, &mut late]);
+    assert_eq!((marks(&late.s.doc), hyperlinked(&late.s.doc)), (before + 1, 1), "the joiner has both");
+    // The heading has its bookmark now: a second link is shared, no lock; a bad heading too.
+    select(&mut a, (2, 0, 5));
+    let ops = room.step_ops();
+    assert!(a.run("insert.link", json!({"heading": 0})));
+    assert!(!room.held(), "no lock for a pure body change");
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver, &mut late]);
+    assert_eq!(room.step_ops() - ops, 0, "shared: the heading had its bookmark");
+    assert_eq!((hyperlinked(&b.s.doc), marks(&b.s.doc)), (2, before + 1));
+    let ops = room.step_ops();
+    let _ = a.le.run(&mut a.s, "insert.link", &json!({"heading": 99}));
+    assert!(!room.held());
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver, &mut late]);
+    assert_eq!(room.step_ops() - ops, 0, "a bad heading takes no lock");
+    // Undo: the shared link first, then the step (its bookmark and link go), then Redo twice.
+    assert!(a.run("edit.undo", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver, &mut late]);
+    assert_eq!(a.le.class("edit.undo"), Class::Step);
+    let ops = room.step_ops();
+    assert!(a.run("edit.undo", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver, &mut late]);
+    assert!(a.le.take_step_failures().is_empty());
+    assert_eq!(room.step_ops() - ops, 1, "the Undo is a step");
+    for e in [&a, &b, &c, &saver, &late] {
+        assert_eq!((hyperlinked(&e.s.doc), marks(&e.s.doc)), (0, before), "link and bookmark gone");
+    }
+    assert_eq!(a.s.doc.changed_outside_body(&file), None);
+    assert_all_same(&mut [&mut a, &mut b, &mut c, &mut saver, &mut late], 3, "after the Undo");
+    for _ in 0..2 {
+        assert!(a.run("edit.redo", json!({})));
+        settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver, &mut late]);
+        assert!(a.le.take_step_failures().is_empty());
+    }
+    for e in [&a, &b, &c, &saver, &late] {
+        assert_eq!((hyperlinked(&e.s.doc), marks(&e.s.doc)), (2, before + 1), "Redo brings both back");
+    }
+    assert_all_same(&mut [&mut a, &mut b, &mut c, &mut saver, &mut late], 3, "after the Redo");
+}
+
+/// The link's step-only power (adding the style) is not a parameter: with steps off (an old peer
+/// in the room) and the style missing, a link adds no style and the safety net does not trip; a
+/// caller that passes `addStyle` gets nothing from it.
+#[test]
+fn with_steps_off_a_link_adds_no_style_and_the_net_does_not_trip() {
+    let mut room = Room::new(&["Alpha beta", "Gamma delta"]);
+    room.bytes = without_hyperlink(&["Alpha beta", "Gamma delta"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    let mut old = room.open_caps("old", &[], std::sync::Arc::new(room.blobs.clone()));
+    settle(&room, &mut [&mut a, &mut b, &mut saver, &mut old]);
+    assert!(!a.le.steps_available(), "an old peer turns steps off");
+    let _ = a.le.take_notices();
+    for params in [json!({"url": "https://example.org/x"}), json!({"url": "https://example.org/y", "addStyle": true})] {
+        select(&mut a, (0, 0, 5));
+        assert!(a.run("insert.link", params));
+        settle(&room, &mut [&mut a, &mut b, &mut saver, &mut old]);
+        assert!(a.s.doc.styles.get("Hyperlink").is_none(), "no style added outside a step");
+        assert_eq!(a.le.repairs(), 0, "the safety net did not trip");
+        assert!(a.le.take_notices().is_empty());
+        assert!(hyperlinked(&b.s.doc) >= 1, "the link is shared");
+        assert_all_same(&mut [&mut a, &mut b, &mut saver, &mut old], 2, "steps off");
+        assert!(a.run("edit.undo", json!({})));
+        settle(&room, &mut [&mut a, &mut b, &mut saver, &mut old]);
+    }
+}
+
+/// A character style applied (shared) while another editor deletes or renames that style as a
+/// step: everyone converges and the saved file reopens (a run may name a deleted style, as
+/// `para.style` racing the same step can).
+#[test]
+fn a_shared_char_style_racing_a_style_step_converges() {
+    for (id, params) in [("styles.delete", json!({"style": "W4d Race"})), ("styles.rename", json!({"style": "W4d Race", "name": "W4d Race2"}))] {
+        let room = Room::new(&["Alpha beta", "Gamma delta"]);
+        let (mut a, mut b, mut c, mut saver) = open_all(&room);
+        select(&mut a, (0, 0, 0));
+        assert!(a.run("styles.create", json!({"name": "W4d Race"})));
+        settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+        select(&mut a, (0, 0, 0));
+        assert!(a.run(id, params), "{id}");
+        select(&mut b, (1, 0, 5));
+        assert!(b.run("format.charStyle", json!({"style": "W4d Race"})), "{id}: the shared apply");
+        settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+        assert!(a.le.take_step_failures().is_empty(), "{id}");
+        assert_all_same(&mut [&mut a, &mut b, &mut c, &mut saver], 3, &format!("{id} racing format.charStyle"));
+    }
 }
 
 /// A step sequence of this lane's commands by two holders while two others type (design 7.3),
-/// then a late joiner: everyone and the saver's file agree. `WORDCRAFT_W4D_SEEDS` seeds, 24 by
+/// then a late joiner: everyone and the saver's file agree. `WORDCRAFT_W4D_SEEDS` seeds, 60 by
 /// default.
 const W4D_SEQUENCE: &[(&str, &str)] = &[
     ("styles.create", r#"{"name": "W4d Seq"}"#),
@@ -442,11 +537,13 @@ const W4D_SEQUENCE: &[(&str, &str)] = &[
     ("layout.differentFirstPage", "{}"),
     ("layout.differentOddEven", "{}"),
     ("layout.linkToPrevious", "{}"),
+    ("edit.undo", "{}"),
+    ("edit.redo", "{}"),
 ];
 
 #[test]
 fn w4d_sequences_with_typing_converge() {
-    let seeds: u64 = std::env::var("WORDCRAFT_W4D_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(24);
+    let seeds: u64 = std::env::var("WORDCRAFT_W4D_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
     let from: u64 = std::env::var("WORDCRAFT_W4D_SEED_FROM").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     let mut ran = std::collections::BTreeMap::<&str, usize>::new();
     for seed in from..seeds {
@@ -500,9 +597,15 @@ fn w4d_sequences_with_typing_converge() {
         refs.push(&mut late);
         settle(&room, &mut refs);
         assert_all_same(&mut refs, 4, &format!("seed {seed}"));
+        // A step may only fail as an Undo or Redo of something another editor changed since.
+        for (k, e) in refs.iter_mut().enumerate() {
+            let bad: Vec<_> = e.le.take_step_failures().into_iter().filter(|f| !matches!(f, StepFailure::UndoConflict { .. })).collect();
+            assert!(bad.is_empty(), "seed {seed}, editor {k}: {bad:?}");
+        }
     }
     eprintln!("w4d sequence sweep, {seeds} seeds: commands that ran {ran:?}");
-    assert!(ran.len() >= W4D_SEQUENCE.len() / 2, "the sweep ran the lane's commands: {ran:?}");
+    let missing: Vec<_> = W4D_SEQUENCE.iter().map(|(id, _)| *id).filter(|id| !ran.contains_key(id)).collect();
+    assert!(missing.is_empty(), "the sweep ran every command of the lane; missing {missing:?}");
 }
 
 /// Link to Previous in a second section clears that section's own header and footer, so it shows

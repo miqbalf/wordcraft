@@ -59,11 +59,10 @@ pub const STEP: &[&str] = &[
     // W4a: layout and page numbers.
     // W4b: lists.
     // W4c: tables and pictures.
-    // W4d: styles, fields, header and footer presets (insert.header, insert.footer, styles.create
-    // and styles.modify are W1's rows above; the slow references.* ones are in STEP_SLOW).
-    // `insert.link` is Shared (the shared list wins); the live session runs it as a step only
-    // when the document lacks the Hyperlink style, or the link goes to a heading (see
-    // `LiveEditing::link_runs_as_step`). `format.charStyle` is shared: see SHAREABLE.
+    // W4d: styles, links, fields, header and footer presets.
+    // (insert.header, insert.footer, styles.create and styles.modify are W1's rows above; the slow
+    // references.* ones are in STEP_SLOW. `insert.link` is Shared; the live session runs it as a
+    // step only when `link_needs_step` says so. `format.charStyle` is shared: see SHAREABLE.)
     "styles.rename",
     "styles.delete",
     "styles.updateToMatch",
@@ -76,6 +75,7 @@ pub const STEP: &[&str] = &[
     "layout.differentFirstPage",
     "layout.differentOddEven",
     "layout.linkToPrevious",
+    // W4d end.
 ];
 
 /// Steps whose command lays the whole document out, or updates every field: they get the long

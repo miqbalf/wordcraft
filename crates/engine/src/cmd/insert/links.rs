@@ -44,12 +44,9 @@ fn place_target(s: &mut Session, v: &Value) -> Result<Option<(String, String)>, 
 /// the document has a paragraph style by that name, the link gets the built-in style's colour
 /// and underline as direct formatting instead.
 pub(crate) fn link_look(s: &mut Session) -> impl Fn(&mut CharProps) + use<> {
-    link_look_with(s, false)
-}
-
-/// [`link_look`], bringing the built-in `Hyperlink` style into the document even while live when
-/// `add_style` (a live step carries the new style as an `extras` value).
-pub(crate) fn link_look_with(s: &mut Session, add_style: bool) -> impl Fn(&mut CharProps) + use<> {
+    // A live step (the session says so, not a parameter) carries the new style as an `extras`
+    // value, so it brings the style in even while live.
+    let add_style = s.in_live_step();
     const ID: &str = "Hyperlink";
     let builtin = || wordcraft_doc::styles::StyleSheet::builtin().get(ID).cloned();
     let direct = match s.doc.styles.get(ID) {
@@ -72,6 +69,35 @@ pub(crate) fn link_look_with(s: &mut Session, add_style: bool) -> impl Fn(&mut C
     }
 }
 
+/// Whether the link `insert.link` would make with `v` needs more than the body (so live editing
+/// runs it as a step): the document lacks the `Hyperlink` character style (the link brings it in),
+/// or the link goes to a heading that has no `_Toc` bookmark yet (the link adds one). False for a
+/// call that would fail (a bad heading or bookmark), that opens the dialog, or whose caret is in a
+/// header, footer, note or text box (not shared in phase 1: it stays as it was).
+pub fn needs_step(s: &Session, v: &Value) -> bool {
+    if s.sel.focus.story != StoryRef::Body || s.sel.anchor.story != StoryRef::Body {
+        return false;
+    }
+    let style_missing = s.doc.styles.get("Hyperlink").is_none();
+    if p::str(v, "url").is_some() {
+        return style_missing;
+    }
+    if p::bool(v, "top") == Some(true) {
+        return style_missing;
+    }
+    if let Some(name) = p::str(v, "bookmark") {
+        return style_missing && s.doc.bookmarks().iter().any(|(n, _)| n == name);
+    }
+    if let Some(block) = p::u64(v, "heading") {
+        let Some((i, _, _, lead)) = crate::cmd::references::headings(s).into_iter().find(|h| h.0 as u64 == block) else { return false };
+        let marked = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(i)).is_some_and(
+            |para| matches!(para.object_at(lead), Some(wordcraft_doc::InlineObject::BookmarkStart { name }) if name.starts_with("_Toc")),
+        );
+        return style_missing || !marked;
+    }
+    false
+}
+
 pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
     let (url, label) = match p::str(v, "url") {
         Some(url) => (url.to_string(), url.to_string()),
@@ -86,7 +112,7 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
     if url.is_empty() || url.len() > 4096 {
         return Err(CmdError::Params("`url` must be non-empty and at most 4096 UTF-8 bytes".into()));
     }
-    let look = link_look_with(s, p::bool(v, "addStyle") == Some(true));
+    let look = link_look(s);
     if s.sel.is_collapsed() {
         let text = p::str(v, "text").unwrap_or(&label).to_string();
         let mut props = s.typing_props();

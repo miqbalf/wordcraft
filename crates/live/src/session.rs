@@ -1073,14 +1073,9 @@ impl<H: Hub> LiveEditing<H> {
     pub fn run(&mut self, session: &mut Session, id: &str, params: &Value) -> Result<Value, CmdError> {
         let mut class = self.class(id);
         // W4d: a link that needs more than the body runs as a step.
-        let linked;
-        let params = if self.link_runs_as_step(session, id, params) {
+        if self.link_runs_as_step(session, id, params) {
             class = Class::Step;
-            linked = with_style_added(params);
-            &linked
-        } else {
-            params
-        };
+        }
         if class.is_step() && self.editable() && !self.steps_available() && self.core.live().step_caps().is_some() {
             // The room said it takes no steps now: the failure is the report, worded by the
             // window with the room's reason ([`LiveEditing::steps_off`]), shown once (Q-4).
@@ -1113,19 +1108,12 @@ impl<H: Hub> LiveEditing<H> {
     }
 
     /// Whether `insert.link` runs as a step now (W4d): it is shared (a character property) unless
-    /// it needs more than the body. A link in a document without the `Hyperlink` character style
-    /// brings the built-in style in (an `extras` value, `style/Hyperlink`), and a link to a
-    /// heading adds a hidden bookmark (a body object); both go as a step, and only while the room
-    /// takes steps. With the style present, or when steps are off, the link stays shared (its look
-    /// is direct formatting where the style is missing).
+    /// it needs more than the body ([`wordcraft_engine::cmd::insert::link_needs_step`]: the
+    /// `Hyperlink` style is missing, or a heading link adds its hidden bookmark), and only while
+    /// the room takes steps. Otherwise the link stays shared (its look is direct formatting where
+    /// the style is missing).
     fn link_runs_as_step(&self, session: &Session, id: &str, params: &Value) -> bool {
-        if id != "insert.link" || !self.editable() || !self.steps_available() {
-            return false;
-        }
-        let url = params.get("url").and_then(Value::as_str).is_some();
-        let place = params.get("top").is_some() || params.get("bookmark").is_some() || params.get("heading").is_some();
-        let style_missing = session.doc.styles.get("Hyperlink").is_none();
-        (url || place) && (params.get("heading").is_some() || style_missing)
+        id == "insert.link" && self.editable() && self.steps_available() && wordcraft_engine::cmd::insert::link_needs_step(session, params)
     }
 
     /// Share the edits the session made since the last flush, and run the Undo and Redo it
@@ -1685,7 +1673,9 @@ impl<H: Hub> LiveEditing<H> {
             self.side.resynced = false;
             self.refused = false;
             lock_probe(&self.side.probe).armed = true;
+            session.set_live_step(true);
             let r = session.run(&id, &params);
+            session.set_live_step(false);
             // The values (and their uploads) before the send, so craft-live's fence check sees
             // the time they took (review m-2). From the first edit's `before` and the batch's
             // command, as `local` has them; none when the command made no edit (review R2-3).
@@ -2161,14 +2151,4 @@ pub(crate) fn fill_body(doc: &mut Document, live: &LiveDoc) {
     let all: Vec<BlockChange> = live.order().into_iter().enumerate().map(|(at, id)| BlockChange::Inserted { at, id }).collect();
     map.apply_changes(doc, live, &all);
     doc.ensure_nonempty();
-}
-
-/// `params` of a link with `addStyle` set: the link brings the `Hyperlink` style into the document
-/// instead of taking its look as direct formatting (the step carries the style).
-fn with_style_added(params: &Value) -> Value {
-    let mut p = params.clone();
-    if let Some(o) = p.as_object_mut() {
-        o.insert("addStyle".into(), Value::Bool(true));
-    }
-    p
 }
