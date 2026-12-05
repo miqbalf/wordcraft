@@ -750,10 +750,10 @@ fn a_slow_step_keeps_its_long_lease() {
     a.caret(0, 0);
     granted_then_late(&room, &mut a, &mut [&mut b, &mut saver], "layout.orientation", json!({"value": "landscape"}));
     settle(&room, &mut [&mut a, &mut b, &mut saver]);
-    // The usual lease ran out: craft-live's late guard (`Timeout`) or the relay's fence
-    // (`LockLost`, the lease gone when the op came), whichever sees it first.
+    // The usual lease ran out: with the test clock it is the relay's fence that refuses the op
+    // (`LockLost`, the lease gone when it came), not craft-live's late guard (`Timeout`).
     let late = a.le.take_step_failures();
-    assert!(matches!(late.as_slice(), [StepFailure::Timeout | StepFailure::LockLost]), "the usual lease ran out: {late:?}");
+    assert_eq!(late, vec![StepFailure::LockLost], "the usual lease ran out");
     assert_eq!(room.step_ops(), 1, "not sent");
     assert_unchanged(&b, &before, "the other editor");
     assert!(!a.s.doc.last_section.landscape);
