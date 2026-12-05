@@ -104,6 +104,17 @@ pub(super) fn run_page_setup(app: &mut WordApp, commands: Vec<(&str, Value)>) ->
     if now == was && params.get("mirror").is_none() && params.get("differentOddEven").is_none() {
         return Ok(());
     }
+    // The step carries only the section and two settings: catch a dialog field that sets
+    // anything else (it would work offline and be dropped here) as soon as a test or a debug
+    // build runs the dialog (review I-3).
+    #[cfg(debug_assertions)]
+    {
+        let mut check = wordcraft_engine::Session::new(app.session.doc.clone());
+        check.sel = app.session.sel.clone();
+        let applied = check.run("layout.pageSetup", &params);
+        debug_assert!(applied.is_ok(), "the built layout.pageSetup is refused: {applied:?}");
+        debug_assert!(check.doc == scratch.doc, "the Page Setup dialog changed something layout.pageSetup does not carry");
+    }
     app.run("layout.pageSetup", params).map(|_| ())
 }
 

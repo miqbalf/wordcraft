@@ -1343,4 +1343,67 @@ fn a_held_arrow_during_a_peers_step_queues_at_most_one_nudge_and_lands_right() {
     let sent = step_ops(&relay) - ops;
     assert!(sent <= 7, "{sent} step ops (Bob's one, the nudges before and after the pause, at most one for it)");
 }
+
+/// Review I-3: every field the Page Setup dialog sets travels in the one live step, none is
+/// dropped (mirror margins, odd/even pages, first page, grid, right to left, vertical
+/// alignment); an OK with no change sends nothing; a refused command applies nothing.
+#[test]
+fn page_setup_ok_carries_every_dialog_field_under_live_editing() {
+    use wordcraft_ui_egui::dialogs::Dialog;
+    let ppu = wordcraft_ui_egui::options::unit().pt_per_unit();
+    let (mut h, relay, now) = alice_on_steps();
+    let mut bob = Peer::join(&relay, "bob", &[craft_collab::CAP_STEPS]);
+    let mut saver = Peer::join(&relay, wordcraft_live::SERVICE_UID, &[craft_collab::CAP_STEP]);
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    type Change = Box<dyn Fn(&mut Dialog)>;
+    let cases: Vec<(&str, Change)> = vec![
+        ("mirror", Box::new(|d| if let Dialog::PageSetup { mirror, .. } = d { *mirror = true })),
+        ("odd/even", Box::new(|d| if let Dialog::PageSetup { odd_even, .. } = d { *odd_even = true })),
+        ("first page", Box::new(|d| if let Dialog::PageSetup { first_page, .. } = d { *first_page = true })),
+        ("grid", Box::new(|d| if let Dialog::PageSetup { grid, .. } = d { *grid = (1, 30, grid.2) })),
+        ("right to left", Box::new(|d| if let Dialog::PageSetup { rtl, .. } = d { *rtl = true })),
+        ("vertical align", Box::new(|d| if let Dialog::PageSetup { valign, .. } = d { *valign = wordcraft_doc::section::PageVAlign::Center })),
+    ];
+    let state = |s: &wordcraft_engine::Session| (wordcraft_engine::cmd::page::sect(s), s.doc.settings.mirror_margins, s.doc.settings.even_odd_headers);
+    let ok = |h: &mut Harness<'static, WordApp>, change: &dyn Fn(&mut Dialog)| {
+        h.state_mut().run("ui.dialog", json!({"name": "pageSetup"})).unwrap();
+        h.run_steps(3);
+        change(h.state_mut().dialog.as_mut().expect("the dialog"));
+        h.run_steps(2);
+        h.get_by_label("OK").click();
+    };
+    for (what, change) in &cases {
+        let ops = step_ops(&relay);
+        ok(&mut h, change.as_ref());
+        settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+        assert!(h.state().dialog.is_none(), "{what}: the dialog closed");
+        assert!(!has_label(&h, FAILED), "{what}");
+        assert_eq!(step_ops(&relay) - ops, 1, "{what}: OK is one step op");
+        assert_eq!(state(&bob.s), state(&h.state().session), "{what}: Bob has what Alice has");
+        assert_eq!(state(&saver.s), state(&h.state().session), "{what}: so has the saver");
+    }
+    let (sect, mirror, odd_even) = state(&h.state().session);
+    assert!(mirror && odd_even && sect.title_page && sect.rtl, "{sect:?}");
+    assert!(sect.doc_grid.is_some());
+    assert_eq!(sect.valign, wordcraft_doc::section::PageVAlign::Center);
+
+    // OK with nothing changed sends no step.
+    let ops = step_ops(&relay);
+    ok(&mut h, &|_| {});
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    assert_eq!(step_ops(&relay) - ops, 0, "no change, no step");
+
+    // Margins that do not fit the page: nothing applied, the dialog says why and stays open.
+    let before = state(&h.state().session);
+    ok(&mut h, &|d| {
+        if let Dialog::PageSetup { top, bottom, .. } = d {
+            (*top, *bottom) = (500.0 / ppu, 500.0 / ppu);
+        }
+    });
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    assert_eq!(step_ops(&relay) - ops, 0, "a refused OK sends nothing");
+    assert_eq!(state(&h.state().session), before, "and applies nothing");
+    assert_eq!(state(&bob.s), before);
+    assert!(matches!(&h.state().dialog, Some(Dialog::PageSetup { message, .. }) if !message.is_empty()), "the dialog says why");
+}
 // W4 integration end.

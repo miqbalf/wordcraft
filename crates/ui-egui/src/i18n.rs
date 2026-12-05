@@ -544,12 +544,40 @@ pub(crate) fn embedded_lang(code: &'static str) -> Option<Lang> {
 
 /// For a test that needs the embedded catalogs: `false`, with a note, when none were embedded
 /// (`CRAFT_I18N_DIR` unset), so the test can skip; the interface is then English only.
+///
+/// With `CRAFT_I18N_REQUIRED=1` (CI and releases) it panics instead: a build that embedded no
+/// catalog must not pass its translation tests by skipping them.
 #[cfg(test)]
 pub(crate) fn catalogs_embedded() -> bool {
-    if CRAFT_I18N.is_empty() {
+    catalogs_check(!CRAFT_I18N.is_empty(), std::env::var("CRAFT_I18N_REQUIRED").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// [`catalogs_embedded`] for the given state.
+#[cfg(test)]
+fn catalogs_check(embedded: bool, required: bool) -> bool {
+    if !embedded {
+        assert!(!required, "CRAFT_I18N_REQUIRED=1 but no catalog is embedded (set CRAFT_I18N_DIR to a craft-i18n checkout): the translation tests would skip");
         eprintln!("skipped: built without craft-i18n (CRAFT_I18N_DIR); the interface is English only");
     }
-    !CRAFT_I18N.is_empty()
+    embedded
+}
+
+#[cfg(test)]
+mod required_tests {
+    use super::catalogs_check;
+
+    #[test]
+    #[should_panic(expected = "CRAFT_I18N_REQUIRED=1 but no catalog is embedded")]
+    fn required_catalogs_that_are_missing_panic_instead_of_skipping() {
+        catalogs_check(false, true);
+    }
+
+    #[test]
+    fn missing_catalogs_skip_when_not_required_and_embedded_ones_pass() {
+        assert!(!catalogs_check(false, false));
+        assert!(catalogs_check(true, true));
+        assert!(catalogs_check(true, false));
+    }
 }
 
 #[cfg(test)]
