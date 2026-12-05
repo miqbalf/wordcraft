@@ -12,6 +12,17 @@ pub const RESTARTED: &str = "The live session was restarted. Reopen the file.";
 /// The window's end when the page's refreshed ticket for the room gives less access.
 pub const ACCESS_CHANGED: &str = "Your access changed. Reopen the file.";
 
+/// The replica schema this page's editor names in its join (`wordcraft/2_x<N>`, WordCraft's
+/// `extras` format): the room pins to it, so an older worker or editor of another model is never
+/// mixed in. The same name the worker joins with (`live-worker`).
+pub fn join_schema() -> String {
+    wordcraft_live::extras::schema()
+}
+
+/// The capabilities this page names in its join: it takes part in exclusive steps (pauses for
+/// another editor's, reads the step codes, listens for `room_caps`). An older relay ignores them.
+pub const JOIN_CAPS: &[&str] = &[craft_collab::CAP_STEPS];
+
 /// The relay's permission bit for changing the file (OCS numbering: read 1, update 2).
 const PERMISSION_UPDATE: u64 = 2;
 
@@ -138,6 +149,16 @@ mod tests {
 
     fn ticket(claims: &str) -> String {
         format!("{}.c2lnbmF0dXJl", URL_SAFE_NO_PAD.encode(claims))
+    }
+
+    #[test]
+    fn the_join_names_the_workers_schema_and_the_steps_capability() {
+        let schema = join_schema();
+        assert_eq!(schema, wordcraft_live::extras::schema(), "the one the worker names");
+        assert!(schema.starts_with("wordcraft/2_x"), "{schema}");
+        assert!(craft_collab::is_schema_name(&schema), "the relay would refuse {schema}");
+        assert_eq!(JOIN_CAPS, ["steps"]);
+        assert!(craft_collab::names_steps(&JOIN_CAPS.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>()));
     }
 
     #[test]

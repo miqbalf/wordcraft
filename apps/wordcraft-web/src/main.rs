@@ -20,6 +20,8 @@ mod assist_msg;
 #[cfg(any(target_arch = "wasm32", test))]
 mod live_ticket;
 #[cfg(any(target_arch = "wasm32", test))]
+mod page_state;
+#[cfg(any(target_arch = "wasm32", test))]
 mod prefs;
 #[cfg(any(target_arch = "wasm32", test))]
 mod save_fallback;

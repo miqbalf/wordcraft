@@ -28,6 +28,9 @@ egui = { workspace = true }
 log = { workspace = true }
 serde_json = { workspace = true }
 wordcraft-doc = { workspace = true }
+# The replica schema the join names (`live_ticket::join_schema`) and the step capability.
+wordcraft-live = { workspace = true }
+craft-collab = { workspace = true }
 wordcraft-fonts = { workspace = true }
 # Reads a live ticket's permission (`live_ticket`).
 base64 = { workspace = true }

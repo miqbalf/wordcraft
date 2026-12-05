@@ -473,14 +473,19 @@ impl Live {
     fn open(&mut self, app: &mut WordApp, message: &LiveMessage, bytes: &[u8], ctx: &egui::Context) {
         let access = crate::live_ticket::ticket_access(message.ticket());
         let started = relay_on_page_host(&message.relay_url)
-            .and_then(|()| craft_collab::web::WebHub::connect(&message.relay_url, message.ticket(), None).map_err(|e| e.to_string()))
+            .and_then(|()| {
+                let schema = crate::live_ticket::join_schema();
+                craft_collab::web::WebHub::connect_with_caps(&message.relay_url, message.ticket(), None, Some(&schema), crate::live_ticket::JOIN_CAPS)
+                    .map_err(|e| e.to_string())
+            })
             .and_then(|hub| {
                 // A renewed ticket opens a second link that takes over once it has joined, so the
                 // old ticket's expiry never drops the link (LP2). It is opened as this one was,
                 // resuming where this link stands; the kept id space is set on it by `Handover`.
                 let url = message.relay_url.clone();
+                let schema = crate::live_ticket::join_schema();
                 let mut hub = craft_collab::Handover::new(hub, move |r: &craft_collab::Reopen<'_>| {
-                    craft_collab::web::WebHub::connect(&url, r.ticket, r.applied)
+                    craft_collab::web::WebHub::connect_with_caps(&url, r.ticket, r.applied, Some(&schema), crate::live_ticket::JOIN_CAPS)
                 });
                 // The socket handlers of every link draw a frame as soon as a message is in,
                 // instead of the window polling for it every 100 ms (PERF2). `Handover` passes the
@@ -494,6 +499,10 @@ impl Live {
         match started {
             Ok(()) => {
                 app.live_woken();
+                // A tab opened in the background is not waited for in a step's drain.
+                if web_sys::window().and_then(|w| w.document()).is_some_and(|d| d.hidden()) {
+                    app.live_page_hidden(true);
+                }
                 self.joining.borrow_mut().joined(&message.room, access);
                 if let Some(ticket) = self.pending.take() {
                     app.live_refresh_ticket(ticket);

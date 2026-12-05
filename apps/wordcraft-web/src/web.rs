@@ -46,13 +46,18 @@ pub fn start() {
         {
             log::error!("no unsaved-changes guard: {e}");
         }
+        // The page's visibility and closing, for the link (exclusive steps): the shell takes them in
+        // its frame, and the listeners (below) hand them over at once when the runner is free.
+        let page = crate::page_state::PageReports::new(document.hidden());
+        let shell_page = page.clone();
         let mut options = eframe::WebOptions::default();
         if query().contains("webgl")
             && let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup
         {
             create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
         }
-        let result = eframe::WebRunner::new()
+        let runner = eframe::WebRunner::new();
+        let result = runner
             .start(
                 canvas,
                 options,
@@ -127,10 +132,26 @@ pub fn start() {
                         crate::host::Bridge::set_author(&mut app, &author);
                         prefs.keep_own_author(&app.session.author, &own);
                     }
-                    Ok(Box::new(WebShell { app, inbox, messages, prefs, live, live_events, bridge: app_bridge, saves, host_events }))
+                    Ok(Box::new(WebShell {
+                        app,
+                        inbox,
+                        messages,
+                        prefs,
+                        live,
+                        live_events,
+                        bridge: app_bridge,
+                        saves,
+                        host_events,
+                        page: shell_page,
+                    }))
                 }),
             )
             .await;
+        if result.is_ok()
+            && let Err(e) = listen_page_state(&runner, &page)
+        {
+            log::error!("the page's visibility is not reported to live editing: {e}");
+        }
         // Ready only once the runner is up: starting can still fail after the app is made.
         if let Some(bridge) = &bridge {
             match &result {
@@ -169,6 +190,8 @@ struct WebShell {
     bridge: Option<crate::host::Bridge>,
     saves: AsyncSaves,
     host_events: crate::host::HostEvents,
+    /// What the page reported about itself that the link has not heard yet.
+    page: crate::page_state::PageReports,
 }
 
 fn local_storage() -> Option<web_sys::Storage> {
@@ -181,6 +204,11 @@ fn stored_prefs() -> Option<String> {
 }
 
 impl eframe::App for WebShell {
+    /// The page's listeners reach the shell through the runner (`app_mut`).
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     /// Runs one browser frame: forwards queued host messages to the status bar, advances the app,
     /// then writes changed preferences to browser storage immediately, because a reload or closed
     /// tab never runs the exit path.
@@ -190,6 +218,7 @@ impl eframe::App for WebShell {
             self.app.status(msg);
         }
         self.live.frame(&mut self.app, &self.live_events, ctx);
+        self.page.deliver(&mut self.app);
         if let Some(bridge) = &self.bridge {
             bridge.apply_saves(&mut self.app.services, &self.saves);
             bridge.apply_share(&mut self.app.services);
@@ -443,6 +472,56 @@ fn guard_unload(dirty: Rc<Cell<bool>>, saves: AsyncSaves) -> Result<(), String> 
     window.add_event_listener_with_callback("beforeunload", on_unload.as_ref().unchecked_ref()).map_err(|e| format!("{e:?}"))?;
     // The listener lives as long as the page.
     on_unload.forget();
+    Ok(())
+}
+
+/// Tell the live link when the page is hidden or shown (`visibilitychange`, `pageshow`) and when it
+/// is closing (`pagehide`), so a hidden tab is not waited for in a step and a closing one
+/// replays and sends what it kept at once. A hidden tab's frames run only about once a second, so
+/// the report goes to the app from the listener itself when the runner is free; the shell's frame
+/// takes it otherwise.
+fn listen_page_state(runner: &eframe::WebRunner, page: &crate::page_state::PageReports) -> Result<(), String> {
+    let window = web_sys::window().ok_or("no window")?;
+    let document = window.document().ok_or("no document")?;
+    let hand_over = {
+        let (runner, page) = (runner.clone(), page.clone());
+        move || {
+            if let Some(mut shell) = runner.app_mut::<WebShell>() {
+                page.deliver(&mut shell.app);
+            }
+        }
+    };
+    let on_visibility = {
+        let (page, document, hand_over) = (page.clone(), document.clone(), hand_over.clone());
+        wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+            page.visibility(document.hidden());
+            hand_over();
+        })
+    };
+    document.add_event_listener_with_callback("visibilitychange", on_visibility.as_ref().unchecked_ref()).map_err(|e| format!("{e:?}"))?;
+    let on_hide = {
+        let (page, hand_over) = (page.clone(), hand_over.clone());
+        wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+            page.closing();
+            hand_over();
+        })
+    };
+    window.add_event_listener_with_callback("pagehide", on_hide.as_ref().unchecked_ref()).map_err(|e| format!("{e:?}"))?;
+    let on_show = {
+        let (page, document) = (page.clone(), document.clone());
+        wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
+            // A page the browser kept (back-forward cache) is live again; a fresh load is not a restore.
+            if js_sys::Reflect::get(&e, &wasm_bindgen::JsValue::from_str("persisted")).ok().and_then(|v| v.as_bool()) == Some(true) {
+                page.restored(document.hidden());
+                hand_over();
+            }
+        })
+    };
+    window.add_event_listener_with_callback("pageshow", on_show.as_ref().unchecked_ref()).map_err(|e| format!("{e:?}"))?;
+    // The listeners live as long as the page.
+    on_visibility.forget();
+    on_hide.forget();
+    on_show.forget();
     Ok(())
 }
 
