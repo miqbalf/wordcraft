@@ -425,7 +425,7 @@ fn untranslated_interface_text() {
 /// audit doesn't open one by one). Numbered style names go through a template.
 fn report_catalog_gaps(mut keys: std::collections::BTreeSet<String>) {
     use wordcraft_engine::math_gallery::{BUILT_INS, STRUCTURES, SYMBOL_SETS};
-    if super::CRAFT_I18N.is_empty() {
+    if !super::catalogs_embedded() {
         eprintln!("missing-translation report skipped: built without craft-i18n (set CRAFT_I18N_DIR to a craft-i18n checkout)");
         return;
     }
@@ -645,6 +645,9 @@ fn frame_at(ctx: &egui::Context, app: &mut WordApp, width: f32) -> Vec<(String, 
 #[test]
 fn the_arabic_interface_is_mirrored_and_never_panics() {
     // Arabic comes from the craft-i18n catalogs: a build without them (English only) has nothing to mirror.
+    if !super::catalogs_embedded() {
+        return;
+    }
     let Some(ar) = super::Lang::from_code("ar") else {
         eprintln!("skipped: built without the craft-i18n Arabic catalog (set CRAFT_I18N_DIR to a checkout)");
         return;

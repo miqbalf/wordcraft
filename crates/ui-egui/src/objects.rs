@@ -1053,8 +1053,35 @@ pub fn tick_nudge(app: &mut WordApp, ctx: &egui::Context) {
     if !down || waited >= NUDGE_DEBOUNCE_MS || (now - n.since >= NUDGE_MAX_HOLD_MS && !app.live_keeps_input()) {
         flush_nudge(app);
     } else {
-        let until_max = NUDGE_MAX_HOLD_MS - (now - n.since);
-        ctx.request_repaint_after(std::time::Duration::from_millis((NUDGE_DEBOUNCE_MS - waited).min(until_max).ceil() as u64 + 1));
+        let ms = repaint_in_ms(waited, now - n.since, app.live_keeps_input());
+        ctx.request_repaint_after(std::time::Duration::from_millis(ms));
+    }
+}
+
+/// Milliseconds until the next frame is needed for a pending nudge that is not sent yet: the
+/// debounce, or the max-hold limit if that comes first. While input is kept the max-hold limit
+/// does not apply (the nudge waits for input to resume), so it must not shorten the wait: it
+/// would be already past and ask for a repaint every millisecond (review M-R2).
+fn repaint_in_ms(waited: f64, held: f64, keeps_input: bool) -> u64 {
+    let mut left = NUDGE_DEBOUNCE_MS - waited;
+    if !keeps_input {
+        left = left.min(NUDGE_MAX_HOLD_MS - held);
+    }
+    left.max(0.0).ceil() as u64 + 1
+}
+
+#[cfg(test)]
+mod repaint_tests {
+    use super::repaint_in_ms;
+
+    #[test]
+    fn a_paused_hold_does_not_ask_for_a_repaint_every_millisecond() {
+        // 2 s into a hold, 10 ms since the last repeat, input kept: wait out the debounce.
+        assert_eq!(repaint_in_ms(10.0, 2000.0, true), 141);
+        // Not kept: the max-hold limit is past, so the flush is due at once (tick flushes first).
+        assert_eq!(repaint_in_ms(10.0, 2000.0, false), 1);
+        // Not kept, the limit is the nearer one.
+        assert_eq!(repaint_in_ms(10.0, 290.0, false), 11);
     }
 }
 

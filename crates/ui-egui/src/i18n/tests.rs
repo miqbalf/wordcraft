@@ -1230,7 +1230,7 @@ fn a_context_lookup_never_borrows_the_plain_translation() {
 #[test]
 fn the_languages_offered_are_the_embedded_ones_of_the_list() {
     let all: Vec<&str> = Lang::all().map(Lang::code).collect();
-    if CRAFT_I18N.is_empty() {
+    if !catalogs_embedded() {
         assert_eq!(all, ["en"]);
         assert_eq!(Lang::from_code("fr"), None);
         assert_eq!(Lang::from_pref("fr"), Lang::EN, "a saved language without a catalog shows English");

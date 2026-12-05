@@ -69,8 +69,9 @@ pub(crate) fn steps(h: &mut H, n: usize) {
 /// Windows' software rasterizer (WARP, `d3d10warp.dll`), which is what a machine without a GPU
 /// or a remote session gets, so those tests take turns.
 /// On Linux the Vulkan loader (`libvulkan.so`) crashes with SIGSEGV when two threads create or
-/// use devices at once (the 2026-12-05 SIGSEGV hunt): every test that calls `.wgpu()` or
-/// `render()` must hold this for its whole run.
+/// use devices at once (the 2026-12-05 SIGSEGV hunt): every test that renders through wgpu
+/// must hold this for its whole run, and clippy only lets it do so through [`wgpu`] and
+/// [`render`], which ask for it.
 pub(crate) fn gpu_turn() -> GpuTurn {
     static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
     GpuTurn(GPU.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
