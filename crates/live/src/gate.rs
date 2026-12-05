@@ -57,7 +57,13 @@ pub const STEP: &[&str] = &[
     "styles.create",
     "styles.modify",
     // W4a: layout and page numbers.
-    // W4b: lists.
+    // W4b: lists (para.bullets and para.numbering are in the W1 block above). Their numbering
+    // definitions travel as the num/a/ID, num/n/ID and num/_order extras values.
+    "para.multilevel",
+    "para.restartNumbering",
+    "para.setNumberingValue",
+    "list.multilevelPreset",
+    // W4b end.
     // W4c: tables and pictures.
     // W4d: styles, links, fields, header and footer presets.
 ];

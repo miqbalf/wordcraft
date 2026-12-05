@@ -918,6 +918,12 @@ const SEQUENCE: &[(&str, &str)] = &[
     ("references.footnote", r#"{"text": "A note"}"#),
     ("insert.bookmark", r#"{"name": "seq"}"#),
     ("layout.break", r#"{"kind": "page"}"#),
+    // W4b: lists.
+    ("para.multilevel", "{}"),
+    ("para.restartNumbering", "{}"),
+    ("para.setNumberingValue", r#"{"value": 7}"#),
+    ("list.multilevelPreset", r#"{"preset": "headings"}"#),
+    // W4b end.
 ];
 
 /// W1-7, merge plan step 13 (the sweep under craft-live's relay): sequences of steps by two
@@ -1444,3 +1450,6 @@ fn a_settings_step_keeps_track_changes_in_a_tracked_file() {
     assert!(saver.le.document_from_checkpoint(&state).unwrap().settings.track_changes, "so does the checkpoint's");
     assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after a settings step");
 }
+
+// W4b: lists.
+mod w4b_lists;
