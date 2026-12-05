@@ -559,9 +559,9 @@ pub fn diff_with(before: &Document, after: &Document, opts: Opts<'_>) -> Result<
     for (key, value) in &writes {
         apply_with(&mut probe, key, value, opts.blobs)?;
     }
-    // Whether Track Changes is paused is this window's own (never in a value, review C-1): a
-    // `settings` value leaves it as it was.
-    probe.settings.track_changes_paused = before.settings.track_changes_paused;
+    // Whether Track Changes is paused is this window's own (never in a value, review C-1, R2-2):
+    // a `settings` value carries the file's, and the probe is put back to the window's.
+    crate::session::keep_tracking_pause(&mut probe, before.settings.track_changes_paused);
     // What the body carries reaches every replica with the body (`take_media`).
     for key in opts.carried.into_iter().flatten() {
         if let Some(b) = after.media.get(key) {
@@ -627,7 +627,10 @@ pub fn rebuild_outside_body<'a>(
 fn raw_diff(before: &Document, after: &Document, opts: Opts<'_>) -> Result<Vec<Write>, ExtrasError> {
     let mut out = Vec::new();
     whole_diff(SECTION, &before.last_section, &after.last_section, &mut out)?;
-    whole_diff(SETTINGS, &before.settings, &after.settings, &mut out)?;
+    // The settings go as the file has them (review R2-2): Track Changes paused is this window's
+    // own, and a value that carried it off would turn Track Changes off in every copy built
+    // from the room (the unmerged copy, the saved file).
+    whole_diff(SETTINGS, &before.as_file().settings, &after.as_file().settings, &mut out)?;
     whole_diff(CORE, &before.core, &after.core, &mut out)?;
     whole_diff(PROPS, &before.custom_props, &after.custom_props, &mut out)?;
     whole_diff(SOURCES, &before.sources, &after.sources, &mut out)?;

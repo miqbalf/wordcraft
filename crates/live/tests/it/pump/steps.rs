@@ -1130,6 +1130,35 @@ fn redo_after_an_extras_only_step_redoes_nothing() {
     assert_all_same(&mut [&mut a, &mut b, &mut saver], 2, "after the refused Redo");
 }
 
+/// Review R2-2: the copy of unsent edits is built from the room's `settings` value over the file
+/// as opened. A paused holder wrote that value with Track Changes off; the copy must reopen with
+/// it on, as the file has it.
+#[test]
+fn the_unmerged_copy_of_a_tracked_file_keeps_track_changes_after_a_settings_step() {
+    let mut room = Room::new(&["One", "Two"]);
+    let mut doc = wordcraft_engine::io::open_bytes("plan.docx", &room.bytes).unwrap();
+    doc.settings.track_changes = true;
+    room.bytes = save_bytes("plan.docx", &doc).unwrap();
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    a.caret(0, 0);
+    assert!(a.run("design.pageColor", json!({"color": "FFEECC"})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty());
+    room.relay.drop_link(a.le.hub());
+    a.pump();
+    typing(&mut a, 1, " unsent");
+    a.pump();
+    let copies = a.le.stop(&mut a.s);
+    assert!(!copies.is_empty() && copies.iter().all(|c| !c.recovery), "a copy was kept");
+    for c in &copies {
+        let reopened = wordcraft_engine::io::open_bytes("copy.docx", &c.bytes).unwrap();
+        assert!(texts(&reopened)[1].ends_with(" unsent"), "the copy holds the typing");
+        assert!(reopened.settings.page_color.is_some(), "and the step");
+        assert!(reopened.settings.track_changes, "Track Changes is on in the copy");
+    }
+}
+
 /// Review R2-1: WordCraft's side of an Unknown send, which does not depend on the collab fix
 /// (see the two ignored tests below). The record kept for the step has the undo count
 /// craft-live gave it, the same as a sent step of the same command gets.
