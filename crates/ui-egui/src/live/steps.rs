@@ -448,8 +448,8 @@ pub const OWN_WAIT_BACKSTOP_MS: f64 = 32_000.0;
 /// so such a notice is not shown again.
 pub fn is_step_failure_notice(line: &str) -> bool {
     use super::step_failure::{
-        STEP_FAILED, STEP_NO_RIGHT, STEP_NO_SERVICE, STEP_OFF, STEP_OFFLINE, STEP_OLD_CLIENT, STEP_PAUSED, STEP_READ_ONLY, STEP_TOO_LARGE,
-        STEP_UNDO_CONFLICT, STEP_UNDO_RESET,
+        STEP_FAILED, STEP_NO_RIGHT, STEP_NO_SERVICE, STEP_OFF, STEP_OFFLINE, STEP_OLD_CLIENT, STEP_PAUSED, STEP_READ_ONLY, STEP_TARGET_GONE,
+        STEP_TOO_LARGE, STEP_UNDO_CONFLICT, STEP_UNDO_RESET,
     };
     if [
         STEP_FAILED,
@@ -461,6 +461,7 @@ pub fn is_step_failure_notice(line: &str) -> bool {
         STEP_NO_RIGHT,
         STEP_PAUSED,
         STEP_READ_ONLY,
+        STEP_TARGET_GONE,
         STEP_UNDO_RESET,
     ]
     .contains(&line)
@@ -1181,6 +1182,11 @@ impl WordApp {
         let mutates = self.session.registry.get(id)?.mutates;
         let Some(LiveMode::Linked(link)) = &mut self.live else { return None };
         let now = (link.clock)();
+        // A page gesture is anchored to the table, paragraph or picture it hit now, on the page
+        // the user aimed at, not when the queue is replayed after the step that moved it (R-1).
+        let anchored = (wordcraft_live::gesture::is_gesture(id) && link.step_ui.keeps_input())
+            .then(|| link.editing.anchor_gesture(&mut self.session, id, params));
+        let params = anchored.as_ref().unwrap_or(params);
         let ui = &mut link.step_ui;
         if !ui.keeps_input() {
             return None;

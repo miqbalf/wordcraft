@@ -351,6 +351,13 @@ impl WordApp {
     /// UI-level commands (`ui.*`) are handled here, the rest by the engine.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.clear_command_targets(id);
+        // Arrow-key nudges still summed up go before any other edit or selection move.
+        if self.canvas.nudge.is_some()
+            && id != "arrange.nudge"
+            && (id.starts_with("caret.") || id.starts_with("select.") || self.session.registry.get(id).is_some_and(|c| c.mutates))
+        {
+            crate::objects::flush_nudge(self);
+        }
         // Input kept for someone else's step belongs to this document: replayed before another
         // one is shown.
         self.live_steps_before_switch(id);

@@ -19,6 +19,10 @@ use super::*;
 // W4a: page setup and page numbers.
 mod layout;
 
+// W4c begin
+mod w4c;
+// W4c end.
+
 /// An editor of a room with steps.
 type Ed = super::Ed<Lossy>;
 
@@ -940,6 +944,14 @@ const SEQUENCE: &[(&str, &str)] = &[
     ("para.setNumberingValue", r#"{"value": 7}"#),
     ("list.multilevelPreset", r#"{"preset": "headings"}"#),
     // W4b end.
+    // W4c begin
+    ("table.quick", r#"{"kind": "tabular"}"#),
+    ("table.fromText", r#"{"separator": "comma"}"#),
+    ("table.insertRowBelow", "{}"),
+    ("table.shading", r#"{"color": "FFCC00"}"#),
+    ("table.borders", r#"{"kind": "all", "width": 2.0}"#),
+    ("table.newStyle", r#"{"name": "Seq table"}"#),
+    // W4c end.
 ];
 
 /// Where the W4a rows start in [`SEQUENCE`]: the sweep fails on an error from one of these and

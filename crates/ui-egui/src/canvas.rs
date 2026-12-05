@@ -274,6 +274,8 @@ pub struct CanvasState {
     pub(crate) paste_event_follows_chord: bool,
     /// Draw Table or Eraser is on (`table_pen`): presses draw instead of moving the caret.
     pub table_tool: Option<crate::table_pen::TableTool>,
+    /// Arrow-key nudges of an object, waiting to go as one command while live (review R-2).
+    pub(crate) nudge: Option<crate::objects::PendingNudge>,
     /// The Draw Table stroke (or eraser press) in progress.
     pub(crate) table_stroke: Option<crate::table_pen::PenStroke>,
     /// A table border or the table's resize handle being dragged (`table_resize`).
@@ -487,6 +489,7 @@ impl Default for CanvasState {
             balloon_h: 0.0,
             balloon_rects: Vec::new(),
             table_tool: None,
+            nudge: None,
             table_stroke: None,
             table_resize: None,
             link_from: None,

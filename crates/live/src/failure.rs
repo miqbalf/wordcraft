@@ -20,6 +20,10 @@ pub const STEP_NO_SERVICE: &str = "This feature needs the document service, whic
 /// [`crate::session::BLOB_STUCK_MS`]; the file is not saved meanwhile (review M-11).
 pub const STEP_BLOB_STUCK: &str =
     "Part of a change is still waiting for a picture or file from another editor. The file is not saved until it arrives.";
+/// A mouse gesture's target (a table, a paragraph or a picture) was changed by someone else
+/// before the step ran: nothing was done, and trying the same gesture again would aim at
+/// nothing, so this text does not say "try again".
+pub const STEP_TARGET_GONE: &str = "The table or picture you pointed at was changed by someone else, so nothing was done.";
 /// A step the room did not take was put back, and Undo history went with it (review P-2).
 pub const STEP_UNDO_RESET: &str = "That change could not be made, and the Undo history was cleared. Try the change again.";
 pub const STEP_UNDO_CONFLICT: &str = "This Undo would change {what}, which someone else has changed since. It wasn't undone.";
@@ -120,6 +124,10 @@ pub enum StepFailure {
     NoRight,
     /// `step_read_only`, or a read ticket: the file is read-only for this editor.
     ReadOnly,
+    /// A mouse gesture (a table drag, a pen stroke, a picture drag) was kept to the table,
+    /// paragraph or picture it hit; by the time the step ran, that target was gone (another
+    /// editor deleted it). Nothing was done.
+    TargetGone,
 }
 
 impl StepFailure {
@@ -153,6 +161,7 @@ impl StepFailure {
             StepFailure::UploadFailed => "upload_failed",
             StepFailure::NoRight => "no_right",
             StepFailure::ReadOnly => "read_only",
+            StepFailure::TargetGone => "target_gone",
         }
     }
 
@@ -166,6 +175,7 @@ impl StepFailure {
             StepFailure::UndoConflict { .. } => STEP_UNDO_CONFLICT,
             StepFailure::NoRight => STEP_NO_RIGHT,
             StepFailure::ReadOnly => STEP_READ_ONLY,
+            StepFailure::TargetGone => STEP_TARGET_GONE,
             StepFailure::GaveUp
             | StepFailure::Timeout
             | StepFailure::LockLost

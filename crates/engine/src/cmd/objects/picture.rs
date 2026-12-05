@@ -195,19 +195,23 @@ pub(super) fn adjust_media(
     })?;
     let out = f(img)?;
     let png = wordcraft_geom::picture::encode_png(&out).map_err(CmdError::Failed)?;
-    let key = s.doc.add_media(png, "png");
     // Chain onto the ultimate original (the base's, or the current picture's when the base
-    // is itself derived), so Reset Picture always finds it.
+    // is itself derived), so Reset Picture always finds it. Another editor's redraw left no
+    // entry here: the original's key is read from the bitmap itself (see [`mark_original`]).
     let cur = selected(s).and_then(|(_, o)| match o {
         InlineObject::Image { media, .. } => Some(media),
         _ => None,
     });
+    let marked = |k: &str| s.doc.media.get(k).and_then(|b| original_marked(b));
     let orig = s
         .originals
         .get(base)
         .cloned()
         .or_else(|| cur.as_ref().and_then(|m| s.originals.get(m).cloned()))
-        .unwrap_or_else(|| cur.clone().unwrap_or_else(|| key.clone()));
+        .or_else(|| marked(base))
+        .or_else(|| cur.as_deref().and_then(marked))
+        .unwrap_or_else(|| cur.clone().unwrap_or_else(|| base.to_owned()));
+    let key = s.doc.add_media(mark_original(png, &orig), "png");
     s.originals.entry(key.clone()).or_insert(orig);
     with_obj(s, |o| {
         if let InlineObject::Image { media, fx: pic_fx, .. } = o {
@@ -333,10 +337,19 @@ fn artistic_effect(img: image::DynamicImage, effect: &str) -> image::DynamicImag
     }
 }
 
+/// Why Reset Picture does nothing: the picture was drawn again (border, style, effect, colour...)
+/// and the bitmap it started from is not in this document, as for an editor who joined after the
+/// change. A reset that only dropped the crop would look like it worked.
+pub const RESET_NO_ORIGINAL: &str = "The original of this picture is not available here, so it can't be reset.";
+
 pub(super) fn reset(s: &mut Session, _: &Value) -> CmdResult {
     let (_, o) = selected(s).ok_or_else(|| CmdError::Disabled("no picture".into()))?;
     let InlineObject::Image { media, .. } = o else { return Err(CmdError::Disabled("not a picture".into())) };
-    let orig = s.originals.get(&media).cloned().unwrap_or(media);
+    let marked = s.doc.media.get(&media).and_then(|b| original_marked(b));
+    let orig = s.originals.get(&media).cloned().or(marked).unwrap_or_else(|| media.clone());
+    if orig != media && !s.doc.media.contains_key(&orig) {
+        return Err(CmdError::Failed(RESET_NO_ORIGINAL.into()));
+    }
     // Like Word, Reset Picture discards every correction, those read from the file (`fx`:
     // brightness, contrast, transparency, #1711, #1766) included.
     with_obj(s, |o| {
@@ -535,4 +548,64 @@ fn gaussian_kernel(sigma: f32) -> Vec<f32> {
     let weights: Vec<f32> = (0..size).map(|x| (-0.5 * ((x as f32 - mean) / sigma).powi(2)).exp()).collect();
     let total: f32 = weights.iter().sum();
     weights.into_iter().map(|v| v / total).collect()
+}
+
+/// The PNG text keyword of the chunk that names the bitmap a redrawn one was made from.
+const ORIGINAL_KEYWORD: &[u8] = b"WordCraftOriginal";
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for b in data {
+        crc ^= u32::from(*b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+/// `png` with a `tEXt` chunk (after the header) that names `original`, the media key of the
+/// bitmap it was drawn from. The name travels with the bytes, so every editor of a shared picture
+/// (and the saved file) can tell a redrawn bitmap from the original, which Reset Picture needs.
+pub fn mark_original(png: Vec<u8>, original: &str) -> Vec<u8> {
+    const AFTER_IHDR: usize = 33;
+    if png.len() < AFTER_IHDR || &png[12..16] != b"IHDR" {
+        return png;
+    }
+    let mut data = ORIGINAL_KEYWORD.to_vec();
+    data.push(0);
+    data.extend_from_slice(original.as_bytes());
+    let mut chunk = (data.len() as u32).to_be_bytes().to_vec();
+    chunk.extend_from_slice(b"tEXt");
+    chunk.extend_from_slice(&data);
+    chunk.extend_from_slice(&crc32(&chunk[4..]).to_be_bytes());
+    let mut out = Vec::with_capacity(png.len() + chunk.len());
+    out.extend_from_slice(&png[..AFTER_IHDR]);
+    out.extend_from_slice(&chunk);
+    out.extend_from_slice(&png[AFTER_IHDR..]);
+    out
+}
+
+/// The key [`mark_original`] wrote into `bytes`, if it is a PNG that has one.
+pub fn original_marked(bytes: &[u8]) -> Option<String> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let mut at = 8;
+    while at + 8 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[at..at + 4].try_into().ok()?) as usize;
+        let kind = &bytes[at + 4..at + 8];
+        let body = bytes.get(at + 8..at + 8 + len)?;
+        if kind == b"tEXt"
+            && let Some(rest) = body.strip_prefix(ORIGINAL_KEYWORD)
+            && let Some(key) = rest.strip_prefix(&[0])
+        {
+            return String::from_utf8(key.to_vec()).ok();
+        }
+        if kind == b"IDAT" || kind == b"IEND" {
+            return None;
+        }
+        at += 12 + len;
+    }
+    None
 }
