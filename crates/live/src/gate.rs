@@ -67,6 +67,10 @@ pub const STEP: &[&str] = &[
     "styles.rename",
     "styles.delete",
     "styles.updateToMatch",
+    "insert.bookmark",
+    "insert.field",
+    "insert.dateField",
+    "insert.pageField",
 ];
 
 /// Steps whose command lays the whole document out, or updates every field: they get the long

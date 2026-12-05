@@ -44,12 +44,18 @@ fn place_target(s: &mut Session, v: &Value) -> Result<Option<(String, String)>, 
 /// the document has a paragraph style by that name, the link gets the built-in style's colour
 /// and underline as direct formatting instead.
 pub(crate) fn link_look(s: &mut Session) -> impl Fn(&mut CharProps) + use<> {
+    link_look_with(s, false)
+}
+
+/// [`link_look`], bringing the built-in `Hyperlink` style into the document even while live when
+/// `add_style` (a live step carries the new style as an `extras` value).
+pub(crate) fn link_look_with(s: &mut Session, add_style: bool) -> impl Fn(&mut CharProps) + use<> {
     const ID: &str = "Hyperlink";
     let builtin = || wordcraft_doc::styles::StyleSheet::builtin().get(ID).cloned();
     let direct = match s.doc.styles.get(ID) {
         Some(st) if st.kind == wordcraft_doc::styles::StyleKind::Character => None,
         Some(_) => builtin().map(|st| st.chr),
-        None if s.editing_live() => builtin().map(|st| st.chr),
+        None if s.editing_live() && !add_style => builtin().map(|st| st.chr),
         None => {
             if let Some(st) = builtin() {
                 std::sync::Arc::make_mut(&mut s.doc.styles).upsert(st);
@@ -80,7 +86,7 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
     if url.is_empty() || url.len() > 4096 {
         return Err(CmdError::Params("`url` must be non-empty and at most 4096 UTF-8 bytes".into()));
     }
-    let look = link_look(s);
+    let look = link_look_with(s, p::bool(v, "addStyle") == Some(true));
     if s.sel.is_collapsed() {
         let text = p::str(v, "text").unwrap_or(&label).to_string();
         let mut props = s.typing_props();
