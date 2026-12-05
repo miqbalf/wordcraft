@@ -178,6 +178,7 @@ fn step_texts_are_translated_into_indonesian() {
         super::OFF,
         super::NO_RIGHT,
         super::STEPS_PAUSED,
+        super::READ_ONLY,
         UNDO_RESET,
         QUEUE_FULL,
         LEFT_OUT,
