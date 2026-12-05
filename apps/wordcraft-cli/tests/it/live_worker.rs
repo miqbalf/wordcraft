@@ -955,8 +955,7 @@ async fn the_worker_names_the_step_cap_unless_switched_off() {
                 None => serve_grant(&relay_secret, files, clock, connect).await,
                 Some(steps) => serve_grant_with(&relay_secret, files, clock, steps, connect).await,
             }
-            let joins = joins.borrow().clone();
-            joins
+            std::mem::take(&mut *joins.borrow_mut())
         }
     };
     let _ = &relay_secret;
