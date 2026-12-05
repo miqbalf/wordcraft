@@ -1,0 +1,335 @@
+//! W4b: the list commands as steps (design 6.2, wave 1a): `para.bullets`, `para.numbering`,
+//! `para.multilevel`, `para.restartNumbering`, `para.setNumberingValue`, `list.multilevelPreset`.
+//! Their numbering definitions travel as `num/a/ID`, `num/n/ID` and `num/_order` extras values.
+//! Every document here is built in code.
+
+use wordcraft_doc::numbering::Counters;
+
+use super::*;
+
+/// The number each body paragraph shows (`-` for none, a bullet as its character), as the
+/// window counts it.
+fn labels(doc: &Document) -> Vec<String> {
+    let mut counters = Counters::default();
+    doc.body
+        .iter()
+        .filter_map(|b| b.as_para())
+        .map(|p| {
+            let n = p.props.numbering.or_else(|| doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0);
+            match n.and_then(|n| counters.next_label(&doc.numbering, n.num, n.level)) {
+                Some((label, _)) => label,
+                None => "-".to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// All editors and the saver's file show the same list numbers, and every list a paragraph names
+/// is defined (once: no two definitions share an id).
+fn assert_numbering_same(eds: &mut [&mut Ed], saver: usize, what: &str) {
+    for k in 1..eds.len() {
+        assert_same(eds[0], eds[k], &format!("{what}: editor {k}"));
+        assert_eq!(eds[0].s.doc.changed_outside_body(&eds[k].s.doc), None, "{what}: editor {k} outside the body");
+        assert_eq!(eds[k].le.drift(&eds[k].s), None, "{what}: editor {k} shows its replica");
+    }
+    let want = labels(&eds[0].s.doc);
+    for (k, e) in eds.iter().enumerate() {
+        assert_eq!(labels(&e.s.doc), want, "{what}: editor {k} shows other numbers");
+        let n = &e.s.doc.numbering;
+        let mut ids: Vec<u32> = n.nums.iter().map(|x| x.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), n.nums.len(), "{what}: editor {k}: list ids are unique");
+        let mut abs: Vec<u32> = n.abstracts.iter().map(|x| x.id).collect();
+        abs.sort_unstable();
+        abs.dedup();
+        assert_eq!(abs.len(), n.abstracts.len(), "{what}: editor {k}: list definition ids are unique");
+        for p in e.s.doc.body.iter().filter_map(|b| b.as_para()) {
+            if let Some(r) = p.props.numbering.filter(|r| r.num != 0) {
+                assert!(n.num(r.num).is_some(), "{what}: editor {k}: paragraph names list {} that nobody defined", r.num);
+            }
+        }
+    }
+    // The saver's file, read back, equals the holder's document and shows the same numbers.
+    let state = eds[saver].le.checkpoint().unwrap();
+    let saved = eds[saver].le.document_from_checkpoint(&state).unwrap();
+    let back = |d: &Document| wordcraft_engine::io::open_bytes("plan.docx", &save_bytes("plan.docx", d).unwrap()).unwrap();
+    let (x, y) = (back(&saved), back(&eds[0].s.doc));
+    assert_eq!(x.changed_outside_body(&y), None, "{what}: the saved file outside the body");
+    assert!(x.same_content(&y), "{what}: the saved file");
+    assert_eq!(labels(&x), want, "{what}: the saved file, reopened, shows other numbers");
+}
+
+/// Select paragraphs `from` to `to`, whole.
+fn select(e: &mut Ed, from: usize, to: usize) {
+    let end = e.s.doc.body[to].as_para().unwrap().text.len();
+    e.s.sel = Selection { anchor: Pos::body(from, 0), focus: Pos::body(to, end) };
+}
+
+/// The commands, with the parameters that change a file whose three paragraphs are numbered
+/// (the `setup` step the holder runs first when one is named) and the numbers they give.
+const WAVE: &[(&str, &str, Option<&str>, &[&str])] = &[
+    ("para.bullets", "{}", None, &["\u{2022}", "\u{2022}", "\u{2022}"]),
+    ("para.numbering", r#"{"kind": "lowerRoman"}"#, None, &["i.", "ii.", "iii."]),
+    ("para.multilevel", "{}", None, &[]),
+    ("para.restartNumbering", "{}", Some("para.numbering"), &["1.", "1.", "2."]),
+    ("para.setNumberingValue", r#"{"value": 7}"#, Some("para.numbering"), &["1.", "7.", "8."]),
+    ("list.multilevelPreset", r#"{"preset": "headings"}"#, None, &[]),
+];
+
+/// Design 7.3: for every list command, the holder runs it while two peers type before, during and
+/// after; every editor, the saver's file reopened and the numbers they show are the same.
+#[test]
+fn list_steps_converge_while_two_peers_type() {
+    for (id, params, setup, want) in WAVE {
+        let room = Room::new(&["Alpha beta", "Gamma", "Delta"]);
+        let (mut a, mut b, mut c, mut saver) = (room.open("alice"), room.open("bob"), room.open("carol"), room.open(SERVICE_UID));
+        settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+        assert!(a.le.class(id).is_step(), "{id} runs as a step");
+        assert_eq!(wordcraft_live::kind_of(id), "lists", "{id}: its kind");
+        select(&mut a, 0, 2);
+        if let Some(first) = setup {
+            assert!(a.run(first, json!({})), "{id}: setup {first}");
+            settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+        }
+        let ops = room.step_ops();
+        typing(&mut b, 1, " b1");
+        typing(&mut c, 2, " c1");
+        b.pump();
+        if setup.is_some() {
+            a.caret(1, 0);
+        } else {
+            select(&mut a, 0, 2);
+        }
+        let before = a.s.doc.clone();
+        let r = a.le.run(&mut a.s, id, &serde_json::from_str(params).unwrap());
+        assert!(r.is_ok(), "{id}: {r:?}");
+        typing(&mut b, 1, " b2");
+        typing(&mut c, 2, " c2");
+        settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+        assert!(a.s.doc != before, "{id} changed the document");
+        typing(&mut b, 1, " b3");
+        typing(&mut c, 2, " c3");
+        settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+        assert!(!room.held(), "{id}: the lock went back");
+        assert!(a.le.take_step_failures().is_empty(), "{id}: the step happened");
+        assert_eq!(room.step_ops(), ops + 1, "{id}: one op");
+        let t = texts(&a.s.doc).join("|");
+        assert!(["b1", "b2", "b3", "c1", "c2", "c3"].iter().all(|w| t.contains(w)), "{id}: every keystroke is kept: {t}");
+        assert_numbering_same(&mut [&mut a, &mut b, &mut c, &mut saver], 3, id);
+        if !want.is_empty() {
+            assert_eq!(labels(&b.s.doc), *want, "{id}: the numbers");
+        } else {
+            assert!(labels(&b.s.doc).iter().any(|l| l != "-"), "{id}: something is numbered: {:?}", labels(&b.s.doc));
+        }
+    }
+}
+
+/// The ids of the lists a document defines.
+fn list_ids(d: &Document) -> Vec<u32> {
+    d.numbering.nums.iter().map(|n| n.id).collect()
+}
+
+/// Two peers make a list in the same pump (every pair of the list-making commands, both orders):
+/// the second waits for the first and runs on the room's state, so its list never takes the first
+/// one's id; both lists land, the same on every peer, with the same numbers, and in the saved file.
+#[test]
+fn two_peers_creating_lists_at_once_never_share_a_numbering_id() {
+    let makers: [(&str, &str); 4] = [
+        ("para.bullets", "{}"),
+        ("para.numbering", r#"{"kind": "upperLetter"}"#),
+        ("para.multilevel", "{}"),
+        ("list.multilevelPreset", r#"{"preset": "article"}"#),
+    ];
+    for (i, (first, p1)) in makers.iter().enumerate() {
+        for (j, (second, p2)) in makers.iter().enumerate() {
+            let what = format!("{first} then {second}");
+            let room = Room::new(&["One", "Two", "Three", "Four"]);
+            let (mut a, mut b, mut c, mut saver) = (room.open("alice"), room.open("bob"), room.open("carol"), room.open(SERVICE_UID));
+            settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+            let file_lists = list_ids(&a.s.doc).len();
+            select(&mut b, 2, 3);
+            let r = b.le.run(&mut b.s, second, &serde_json::from_str(p2).unwrap()).unwrap();
+            assert!(is_pending(&r), "{what}: Bob asks first: {r}");
+            b.pump();
+            select(&mut a, 0, 1);
+            let r = a.le.run(&mut a.s, first, &serde_json::from_str(p1).unwrap()).unwrap();
+            assert!(is_pending(&r), "{what}: Alice waits for Bob's step: {r}");
+            // Carol types the whole time.
+            typing(&mut c, 1, " c");
+            settle(&room, &mut [&mut a, &mut b, &mut c, &mut saver]);
+            assert!(a.le.take_step_failures().is_empty() && b.le.take_step_failures().is_empty(), "{what}: both steps ran");
+            assert_eq!(room.step_ops(), 2, "{what}: both landed");
+            assert_numbering_same(&mut [&mut a, &mut b, &mut c, &mut saver], 3, &what);
+            let ids = list_ids(&a.s.doc);
+            // The list a paragraph is in, its own or through its style (the presets link Heading 1-9).
+            let list = |at: usize| {
+                let p = a.s.doc.body[at].as_para().unwrap();
+                p.props.numbering.or_else(|| a.s.doc.styles.resolve_para(&p.props).numbering)
+            };
+            let (pa, pb) = (list(0), list(2));
+            let (la, lb) = (labels(&a.s.doc)[0].clone(), labels(&a.s.doc)[2].clone());
+            assert_ne!(la, "-", "{what}: Alice's paragraph is numbered");
+            assert_ne!(lb, "-", "{what}: Bob's paragraph is numbered");
+            if i == j && (i == 0 || i == 3) {
+                // Plain bullets, or one preset (its list is linked to the Heading styles), asked
+                // twice may be one list: no new id is needed.
+                assert!(pa.is_some() && pb.is_some(), "{what}: both bulleted");
+            } else {
+                assert_ne!(pa.map(|n| n.num), pb.map(|n| n.num), "{what}: two lists, two ids");
+                assert!(ids.len() >= file_lists + 2, "{what}: both definitions are in the document: {ids:?}");
+            }
+        }
+    }
+}
+
+/// A set value and a restart by two peers in one pump land one after the other, the same on every
+/// peer and in the saved file.
+#[test]
+fn a_restart_and_a_set_value_in_one_pump_land_in_one_order() {
+    let room = Room::new(&["One", "Two", "Three", "Four"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    select(&mut a, 0, 3);
+    assert!(a.run("para.numbering", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(labels(&b.s.doc), ["1.", "2.", "3.", "4."]);
+    b.caret(3, 0);
+    let r = b.le.run(&mut b.s, "para.setNumberingValue", &json!({"value": 9})).unwrap();
+    assert!(is_pending(&r));
+    b.pump();
+    a.caret(1, 0);
+    let r = a.le.run(&mut a.s, "para.restartNumbering", &json!({})).unwrap();
+    assert!(is_pending(&r), "Alice waits: {r}");
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty() && b.le.take_step_failures().is_empty());
+    assert_eq!(room.step_ops(), 3);
+    assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, "a restart and a set value");
+    let got = labels(&a.s.doc);
+    assert_eq!(got[0], "1.");
+    assert_eq!(got[1], "1.", "Alice's restart: {got:?}");
+}
+
+/// Design 7.3: a joiner after the steps and before a save matches, and so does one after the save.
+#[test]
+fn a_joiner_after_list_steps_matches() {
+    let room = Room::new(&["One", "Two", "Three"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    select(&mut a, 0, 2);
+    assert!(a.run("para.numbering", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    b.caret(2, 0);
+    assert!(b.run("para.restartNumbering", json!({})));
+    typing(&mut a, 0, " more");
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let mut late = room.open("late");
+    settle(&room, &mut [&mut a, &mut b, &mut saver, &mut late]);
+    assert_eq!(labels(&late.s.doc), ["1.", "2.", "1."], "the joiner has the lists");
+    assert_numbering_same(&mut [&mut a, &mut b, &mut late, &mut saver], 3, "a joiner before the save");
+    // The save has now been taken (assert_all_same checkpoints); one more joiner.
+    let mut later = room.open("later");
+    settle(&room, &mut [&mut a, &mut b, &mut late, &mut later, &mut saver]);
+    assert_numbering_same(&mut [&mut a, &mut b, &mut late, &mut later, &mut saver], 4, "a joiner after the save");
+}
+
+/// Design 3, rows 15 and 17: the holder's Undo takes a list step back as one step, and Redo
+/// brings it back; every editor and the saver's file follow, with the same numbers.
+#[test]
+fn undo_and_redo_of_each_list_step() {
+    for (id, params, setup, _) in WAVE {
+        let room = Room::new(&["One", "Two", "Three"]);
+        let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        select(&mut a, 0, 2);
+        if let Some(first) = setup {
+            assert!(a.run(first, json!({})));
+            settle(&room, &mut [&mut a, &mut b, &mut saver]);
+            a.caret(1, 0);
+        }
+        let before = a.s.doc.clone();
+        assert!(a.run(id, serde_json::from_str(params).unwrap()), "{id}");
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        assert!(a.le.take_step_failures().is_empty(), "{id}");
+        let after = a.s.doc.clone();
+        assert!(after != before, "{id} changed the document");
+        assert_eq!(a.le.class("edit.undo"), Class::Step, "{id}: Undo of the step runs as a step");
+        let ops = room.step_ops();
+        assert!(a.run("edit.undo", json!({})), "{id}: undo");
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        assert_eq!(a.le.take_step_failures(), vec![], "{id}: the Undo happened");
+        assert_eq!(room.step_ops(), ops + 1, "{id}: the Undo is one step op");
+        assert_unchanged(&b, &before, &format!("{id}: undone on Bob"));
+        assert_unchanged(&a, &before, &format!("{id}: undone for the holder"));
+        assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, &format!("{id}: after the Undo"));
+        assert!(a.run("edit.redo", json!({})), "{id}: redo");
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        assert_eq!(a.le.take_step_failures(), vec![], "{id}: the Redo happened");
+        assert_eq!(room.step_ops(), ops + 2, "{id}: the Redo is one step op");
+        assert_eq!(labels(&b.s.doc), labels(&after), "{id}: Redo brings the numbers back");
+        assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, &format!("{id}: after the Redo"));
+    }
+}
+
+/// Design 3, row 16: a peer's Undo never undoes another's list step, and the holder's Undo of
+/// its list is refused once another peer's later step wrote one of the same keys.
+#[test]
+fn a_peer_cannot_undo_my_list_and_my_undo_is_refused_after_theirs() {
+    let room = Room::new(&["One", "Two", "Three"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    a.caret(0, 0);
+    assert!(a.run("para.numbering", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let listed = a.s.doc.clone();
+    // Bob's undo history holds none of Alice's step.
+    typing(&mut b, 2, " b");
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(b.run("edit.undo", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(labels(&b.s.doc)[0], "1.", "Bob cannot undo Alice's list");
+    assert_eq!(texts(&b.s.doc), ["One", "Two", "Three"]);
+    // Bob makes a list of his own: it writes the order key Alice's step wrote.
+    b.caret(2, 0);
+    assert!(b.run("para.bullets", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let _ = a.le.take_notices();
+    let _ = a.run("edit.undo", json!({}));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(a.le.take_step_failures(), vec![StepFailure::UndoConflict { kind: "lists" }], "refused, with what changed");
+    assert_eq!(labels(&b.s.doc)[0], "1.", "Alice's list stays");
+    assert_ne!(labels(&b.s.doc)[2], "-", "Bob's list stays");
+    assert!(listed.numbering.nums.len() < b.s.doc.numbering.nums.len());
+    assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, "after the refused Undo");
+}
+
+/// A document that already has lists (made in code, saved, opened by every peer): new lists
+/// join or follow the file's, and the file's own lists keep their ids, on every peer.
+#[test]
+fn a_file_with_lists_takes_new_ones_without_taking_its_ids() {
+    let doc = wordcraft_engine::io::open_bytes("seed.md", b"- one\n- two\n\n1. first\n2. second\n\nPlain\n\nLast\n").unwrap();
+    let mut room = Room::new(&["x"]);
+    room.bytes = save_bytes("plan.docx", &doc).unwrap();
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let file_ids = list_ids(&a.s.doc);
+    assert!(file_ids.len() >= 2, "the file has two lists");
+    let plain = texts(&a.s.doc).iter().position(|t| t == "Plain").unwrap();
+    let last = texts(&a.s.doc).iter().position(|t| t == "Last").unwrap();
+    a.caret(plain, 0);
+    let r = a.le.run(&mut a.s, "para.multilevel", &json!({})).unwrap();
+    assert!(is_pending(&r));
+    a.pump();
+    b.caret(last, 0);
+    let r = b.le.run(&mut b.s, "para.bullets", &json!({})).unwrap();
+    assert!(is_pending(&r));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty() && b.le.take_step_failures().is_empty());
+    assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, "a file with lists");
+    let now = list_ids(&b.s.doc);
+    assert!(file_ids.iter().all(|i| now.contains(i)), "the file's own lists keep their ids");
+    let num = |e: &Ed, at: usize| e.s.doc.body[at].as_para().unwrap().props.numbering.map(|n| n.num);
+    // A list kind the file has is joined, as the editor does outside live; any other is new.
+    assert!(num(&b, plain).is_some(), "the multilevel list is numbered");
+    assert!(num(&b, last).is_some(), "the bullet is numbered");
+}
