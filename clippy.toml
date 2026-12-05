@@ -5,4 +5,10 @@ allow-indexing-slicing-in-tests = true
 disallowed-types = [
     { path = "egui::ComboBox", reason = "use craft_ui::ComboBox: egui's combo box menu can't grow back while open (egui#5225)" },
 ]
+# The Vulkan loader crashes (SIGSEGV) when two test threads use wgpu devices at once: tests render
+# through the helpers in `table_resize::tests`, which ask for the `gpu_turn` guard.
+disallowed-methods = [
+    { path = "egui_kittest::HarnessBuilder::wgpu", reason = "use table_resize::tests::wgpu with a gpu_turn guard (the Vulkan loader is not thread safe)" },
+    { path = "egui_kittest::Harness::render", reason = "use table_resize::tests::render with a gpu_turn guard (the Vulkan loader is not thread safe)" },
+]
 cognitive-complexity-threshold = 30

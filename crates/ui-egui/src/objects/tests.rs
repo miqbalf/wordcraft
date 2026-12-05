@@ -471,7 +471,7 @@ fn a_level_line_dragged_by_its_middle_moves_and_stays_level() {
         // meanwhile), not only as its end handles back where it was: something is drawn along
         // the line's new place, between its ends.
         h.step();
-        let img = h.render().unwrap();
+        let img = crate::table_resize::tests::render(&mut h, &_gpu).unwrap();
         let ppp = h.ctx.pixels_per_point();
         let (x0, x1) = (((end.x - 100.0) * ppp) as u32, ((end.x + 100.0) * ppp) as u32);
         let (y0, y1) = (((end.y - 3.0) * ppp) as u32, ((end.y + 3.0) * ppp) as u32);
@@ -735,7 +735,7 @@ fn a_dragged_shape_leaves_the_text_behind_it() {
     h.step(); // the preview is painted a frame after the move
     assert!(h.state().canvas.obj_drag.as_ref().is_some_and(|d| d.drag.moved), "a drag is in progress");
     let (tl, br) = (at(&mut h, o.rect.x, o.rect.y + down), at(&mut h, o.rect.right(), o.rect.bottom() + down));
-    let img = h.render().unwrap();
+    let img = crate::table_resize::tests::render(&mut h, &_gpu).unwrap();
     let ppp = h.ctx.pixels_per_point();
     // Pixels in a screen area, but for the mouse pointer drawn at `end`.
     let count = |x0: f32, y0: f32, x1: f32, y1: f32, f: &dyn Fn([u8; 4]) -> bool| {
@@ -978,7 +978,7 @@ fn rotation_drag_turns_picture_pixels_live_and_commits_once_or_cancels() {
         let texture = d.preview.as_ref().expect("cached picture preview").id();
         assert_eq!(serde_json::to_value(&h.state().session.doc).unwrap(), original, "dragging must not edit the document");
         assert_eq!(h.state().session.undo_depth(), depth);
-        let rendered = h.render().unwrap();
+        let rendered = crate::table_resize::tests::render(&mut h, &_gpu).unwrap();
         if initial == 0.0
             && let Ok(path) = std::env::var("WORDCRAFT_ROTATION_SHOT")
         {

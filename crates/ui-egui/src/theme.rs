@@ -1011,24 +1011,28 @@ mod tests {
     /// Ink of a line of interface text at 1.45x (a 145 % desktop) in `appearance`, drawn in the
     /// palette's text colour extremes (black on white, white on black) so the two compare.
     #[cfg(all(unix, not(target_os = "macos")))]
-    fn interface_text_ink(appearance: super::Appearance) -> u64 {
+    fn interface_text_ink(appearance: super::Appearance, turn: &crate::table_resize::tests::GpuTurn) -> u64 {
         let dark = matches!(appearance, super::Appearance::Dark);
         let (fg, bg) = if dark { (egui::Color32::WHITE, egui::Color32::BLACK) } else { (egui::Color32::BLACK, egui::Color32::WHITE) };
-        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(560.0, 40.0)).with_pixels_per_point(1.45).wgpu().build_ui_state(
-            move |ui, set: &mut bool| {
-                if !*set {
-                    super::apply(ui.ctx(), appearance);
-                    ui.ctx().set_fonts(super::font_definitions(false, false));
-                    *set = true;
-                }
-                egui::Frame::new().fill(bg).inner_margin(8.0).show(ui, |ui| {
-                    ui.label(egui::RichText::new("Every Thursday evening the old print shop").font(egui::FontId::proportional(12.5)).color(fg));
-                });
-            },
-            false,
-        );
+        let mut h =
+            crate::table_resize::tests::wgpu(egui_kittest::Harness::builder().with_size(egui::vec2(560.0, 40.0)).with_pixels_per_point(1.45), turn)
+                .build_ui_state(
+                    move |ui, set: &mut bool| {
+                        if !*set {
+                            super::apply(ui.ctx(), appearance);
+                            ui.ctx().set_fonts(super::font_definitions(false, false));
+                            *set = true;
+                        }
+                        egui::Frame::new().fill(bg).inner_margin(8.0).show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Every Thursday evening the old print shop").font(egui::FontId::proportional(12.5)).color(fg),
+                            );
+                        });
+                    },
+                    false,
+                );
         h.run();
-        let img = h.render().unwrap();
+        let img = crate::table_resize::tests::render(&mut h, turn).unwrap();
         // Ink: how far each pixel, laid over the background (the window outside the frame is
         // transparent), is from the background.
         let back = u64::from(bg.r());
@@ -1049,7 +1053,7 @@ mod tests {
         // tab row. The light boost chosen side by side adds about 7 %.
         // Renders through wgpu: one device at a time (see `gpu_turn`).
         let _gpu = crate::table_resize::tests::gpu_turn();
-        let (light, dark) = (interface_text_ink(super::Appearance::Light), interface_text_ink(super::Appearance::Dark));
+        let (light, dark) = (interface_text_ink(super::Appearance::Light, &_gpu), interface_text_ink(super::Appearance::Dark, &_gpu));
         assert!(light > 0);
         let ratio = dark as f64 / light as f64;
         assert!((1.03..1.12).contains(&ratio), "light {light}, dark {dark}: {ratio:.3}");

@@ -1357,14 +1357,57 @@ fn page_setup_ok_carries_every_dialog_field_under_live_editing() {
     settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
     type Change = Box<dyn Fn(&mut Dialog)>;
     let cases: Vec<(&str, Change)> = vec![
-        ("mirror", Box::new(|d| if let Dialog::PageSetup { mirror, .. } = d { *mirror = true })),
-        ("odd/even", Box::new(|d| if let Dialog::PageSetup { odd_even, .. } = d { *odd_even = true })),
-        ("first page", Box::new(|d| if let Dialog::PageSetup { first_page, .. } = d { *first_page = true })),
-        ("grid", Box::new(|d| if let Dialog::PageSetup { grid, .. } = d { *grid = (1, 30, grid.2) })),
-        ("right to left", Box::new(|d| if let Dialog::PageSetup { rtl, .. } = d { *rtl = true })),
-        ("vertical align", Box::new(|d| if let Dialog::PageSetup { valign, .. } = d { *valign = wordcraft_doc::section::PageVAlign::Center })),
+        (
+            "mirror",
+            Box::new(|d| {
+                if let Dialog::PageSetup { mirror, .. } = d {
+                    *mirror = true
+                }
+            }),
+        ),
+        (
+            "odd/even",
+            Box::new(|d| {
+                if let Dialog::PageSetup { odd_even, .. } = d {
+                    *odd_even = true
+                }
+            }),
+        ),
+        (
+            "first page",
+            Box::new(|d| {
+                if let Dialog::PageSetup { first_page, .. } = d {
+                    *first_page = true
+                }
+            }),
+        ),
+        (
+            "grid",
+            Box::new(|d| {
+                if let Dialog::PageSetup { grid, .. } = d {
+                    *grid = (1, 30, grid.2)
+                }
+            }),
+        ),
+        (
+            "right to left",
+            Box::new(|d| {
+                if let Dialog::PageSetup { rtl, .. } = d {
+                    *rtl = true
+                }
+            }),
+        ),
+        (
+            "vertical align",
+            Box::new(|d| {
+                if let Dialog::PageSetup { valign, .. } = d {
+                    *valign = wordcraft_doc::section::PageVAlign::Center
+                }
+            }),
+        ),
     ];
-    let state = |s: &wordcraft_engine::Session| (wordcraft_engine::cmd::page::sect(s), s.doc.settings.mirror_margins, s.doc.settings.even_odd_headers);
+    let state =
+        |s: &wordcraft_engine::Session| (wordcraft_engine::cmd::page::sect(s), s.doc.settings.mirror_margins, s.doc.settings.even_odd_headers);
     let ok = |h: &mut Harness<'static, WordApp>, change: &dyn Fn(&mut Dialog)| {
         h.state_mut().run("ui.dialog", json!({"name": "pageSetup"})).unwrap();
         h.run_steps(3);
@@ -1437,5 +1480,67 @@ fn a_pending_nudge_is_sent_before_a_file_command_and_when_the_page_closes() {
         assert_eq!(objects_of(&bob.s.doc), want, "{what}: Bob got the nudge");
         assert_eq!(objects_of(&saver.s.doc), want, "{what}: the saver");
     }
+}
+
+/// Review M-1: the relay drops while the window's own step waits for the lock, with a selection
+/// move and a key queued behind it. Nothing deadlocks, the queue drains or clears, no keystroke
+/// is lost (it is in Alice's text), and caret commands run again.
+#[test]
+fn the_relay_dropping_while_the_own_step_waits_loses_no_key_and_frees_the_queue() {
+    let relay = MemRelay::with_steps();
+    let now = Rc::new(Cell::new(1_000.0));
+    let clock = Rc::clone(&now);
+    relay.set_clock(move || clock.get());
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Services::default());
+    app.ui.language = "en".into();
+    let hub = relay.connect_with_caps("alice", "Alice", true, &[craft_collab::CAP_STEPS]);
+    app.start_live(Box::new(hub.clone()), wordcraft_live::testing::ROOM, &crate::live::file(), "plan.docx", Access::Edit).unwrap();
+    let window = Rc::clone(&now);
+    app.live_set_clock(Box::new(move || window.get()));
+    let mut h = Harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    let mut bob = Peer::join(&relay, "bob", &[craft_collab::CAP_STEPS]);
+    let mut saver = Peer::join(&relay, wordcraft_live::SERVICE_UID, &[craft_collab::CAP_STEP]);
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    // Bob holds the lock (asked, granted, not pumped again), so Alice's own step has to wait.
+    assert!(bob.le.run(&mut bob.s, "layout.margins", &json!({"top": 80})).is_ok());
+    bob.le.pump(&mut bob.s);
+    for _ in 0..3 {
+        h.step();
+        saver.le.pump(&mut saver.s);
+        now.set(now.get() + 10.0);
+    }
+    caret(&mut h, 0, 0);
+    let r = h.state_mut().run("layout.orientation", json!({"value": "landscape"}));
+    assert!(r.is_ok(), "{r:?}");
+    // Behind it: a selection move and a key.
+    h.state_mut().run("caret.right", json!({})).unwrap();
+    let r = h.state_mut().run("text.insert", json!({"text": "k"}));
+    assert!(r.is_ok(), "{r:?}");
+    assert!(h.state().live_queued() >= 1, "input waits behind the own step");
+    relay.drop_link(&hub);
+    for _ in 0..400 {
+        h.step();
+        saver.le.pump(&mut saver.s);
+        now.set(now.get() + 100.0);
+        if !h.state().live_paused() && h.state().live_queued() == 0 {
+            break;
+        }
+    }
+    assert_eq!(h.state().live_queued(), 0, "the queue drained or was cleared");
+    assert!(alice_text_of(&h).contains('k'), "the key is not lost: {:?}", alice_text_of(&h));
+    h.state_mut().run("caret.right", json!({})).unwrap();
+    h.step();
+    assert!(h.state().live_queued() == 0, "caret commands run at once again");
+}
+
+fn alice_text_of(h: &Harness<'static, WordApp>) -> String {
+    h.state().session.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.text.clone()).collect::<Vec<_>>().join("\n")
 }
 // W4 integration end.

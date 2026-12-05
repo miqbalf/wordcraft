@@ -411,11 +411,12 @@ mod tests {
         let _gpu = crate::table_resize::tests::gpu_turn();
         let mut a = app("The quick brwn fox.");
         a.run("review.spelling", json!({})).unwrap();
-        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1000.0, 700.0)).wgpu().build_ui_state(frame, a);
+        let mut h =
+            crate::table_resize::tests::wgpu(egui_kittest::Harness::builder().with_size(egui::vec2(1000.0, 700.0)), &_gpu).build_ui_state(frame, a);
         for (name, visuals) in [("light", egui::Visuals::light()), ("dark", egui::Visuals::dark())] {
             h.ctx.set_visuals(visuals);
             h.run_steps(6);
-            h.render().unwrap().save(format!("spelling-review-{name}.png")).unwrap();
+            crate::table_resize::tests::render(&mut h, &_gpu).unwrap().save(format!("spelling-review-{name}.png")).unwrap();
         }
     }
 

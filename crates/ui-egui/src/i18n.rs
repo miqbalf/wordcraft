@@ -556,7 +556,10 @@ pub(crate) fn catalogs_embedded() -> bool {
 #[cfg(test)]
 fn catalogs_check(embedded: bool, required: bool) -> bool {
     if !embedded {
-        assert!(!required, "CRAFT_I18N_REQUIRED=1 but no catalog is embedded (set CRAFT_I18N_DIR to a craft-i18n checkout): the translation tests would skip");
+        assert!(
+            !required,
+            "CRAFT_I18N_REQUIRED=1 but no catalog is embedded (set CRAFT_I18N_DIR to a craft-i18n checkout): the translation tests would skip"
+        );
         eprintln!("skipped: built without craft-i18n (CRAFT_I18N_DIR); the interface is English only");
     }
     embedded

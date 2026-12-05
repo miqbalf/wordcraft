@@ -71,9 +71,26 @@ pub(crate) fn steps(h: &mut H, n: usize) {
 /// On Linux the Vulkan loader (`libvulkan.so`) crashes with SIGSEGV when two threads create or
 /// use devices at once (the 2026-12-05 SIGSEGV hunt): every test that calls `.wgpu()` or
 /// `render()` must hold this for its whole run.
-pub(crate) fn gpu_turn() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn gpu_turn() -> GpuTurn {
     static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    GPU.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    GpuTurn(GPU.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+/// Proof that the holder has its turn on the GPU ([`gpu_turn`]).
+pub(crate) struct GpuTurn(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+/// A harness builder that renders through wgpu: the only call of `HarnessBuilder::wgpu` (clippy
+/// forbids it elsewhere), and it wants the turn.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn wgpu<S>(builder: egui_kittest::HarnessBuilder<S>, _turn: &GpuTurn) -> egui_kittest::HarnessBuilder<S> {
+    builder.wgpu()
+}
+
+/// Render the harness's last frame: the only call of `Harness::render` (clippy forbids it
+/// elsewhere), and it wants the turn.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn render<S>(harness: &mut egui_kittest::Harness<'_, S>, _turn: &GpuTurn) -> Result<image::RgbaImage, String> {
+    harness.render()
 }
 
 /// A real mouse drag of a column border: the resize arrow on hover, a preview and no change
