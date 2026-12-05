@@ -179,6 +179,9 @@ pub const SHAREABLE: &[&str] = &[
     // character and paragraph formatting picked up in this document.
     "edit.pasteOptions",
     "edit.pasteFormat",
+    // W4d: a character style the document has is a character property (its id), as a paragraph
+    // style is a paragraph one; it adds no style definition (the command refuses an unknown one).
+    "format.charStyle",
     // History, owned by the live layer while live.
     "edit.undo",
     "edit.redo",
