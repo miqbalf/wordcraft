@@ -528,3 +528,15 @@ fn a_dialog_request_left_by_a_step_opens_when_the_step_finishes() {
     assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::PageSetup { .. })));
     assert!(app.session.ui_requests.is_empty());
 }
+
+/// Review of OF, M-1: a step that ran does not end the wait while another own step command waits.
+#[test]
+fn a_ran_step_keeps_the_wait_while_another_own_step_is_pending() {
+    for pending in [true, false] {
+        let mut ui = super::StepUi { waiting_own: Some(0.0), own_pending: pending, ..Default::default() };
+        let mut out = super::Outcome::default();
+        let ran = super::StepEvent::StepRan { at_ms: 5.0, id: "format.font".into(), params: json!({}), result: Ok(json!({})) };
+        super::take_event(&mut ui, ran, 5.0, None, &mut out);
+        assert_eq!(ui.waiting_own.is_some(), pending);
+    }
+}

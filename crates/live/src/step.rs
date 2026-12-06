@@ -208,6 +208,8 @@ pub fn write_step(live: &mut LiveDoc, kind: &'static str, writes: &[Write], body
         keys: writes.iter().map(|(k, v)| (k.clone(), prior(k), v.clone())).collect(),
         refs: Vec::new(),
         touched: Vec::new(),
+        order: Vec::new(),
+        undone: false,
     };
     let update = if writes.is_empty() { Vec::new() } else { set_extras(live, writes)? };
     Ok((update, record))
@@ -245,7 +247,28 @@ pub struct StepRecord {
     /// it right after the step (after an Undo: right after it). A relaxed Undo (another editor's
     /// entries in an order key) is refused when any of them changed since, so the replica's own
     /// undo never finds its edit overwritten (review M-5, fix round 1).
-    pub touched: Vec<(u64, craft_collab::SeedBlock)>,
+    pub touched: Vec<Touched>,
+    /// What the step added to and took out of each order key's lists (`num/_order`, the style
+    /// order), so Undo and Redo remove and put back only its own entries and keep every other
+    /// editor's (review M-5, fix round 2).
+    pub order: Vec<OrderDelta>,
+    /// The step is undone now: the record is the way back (Redo).
+    pub undone: bool,
+}
+
+/// A top-level block (a paragraph or a table, by the replica's block id) a step's body ops
+/// changed, as the replica held it right after the step: `(id, in the body order, the block's
+/// attributes)`. Attributes (paragraph properties; a table's whole content) and not the text:
+/// another editor typing in the paragraph does not stop an Undo (design row 15), but one that
+/// changed its properties, or any cell of the table, does.
+pub type Touched = (u64, bool, serde_json::Map<String, Value>);
+
+/// What a step added to and took out of the lists of one order key: per field, the list before
+/// and after the step (the added and removed entries are their difference).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrderDelta {
+    pub key: String,
+    pub fields: Vec<(String, Vec<String>, Vec<String>)>,
 }
 
 impl StepRecord {
@@ -257,6 +280,13 @@ impl StepRecord {
     /// `file` (the document as opened) for that key alone: a removal cannot be "no key", the
     /// file would win over it only until the next step wrote the key.
     pub fn undo(&self, now: &LiveDoc, file: &Document, opts: Opts<'_>) -> Result<Vec<Write>, &'static str> {
+        // The body half of the step is only taken back over blocks as the step left them: when
+        // another editor changed one since (a paragraph, or any cell of a table), the replica's
+        // own undo would find its edit overwritten (it undoes nothing, or removes a block the
+        // other editor changed). Refused, as design row 15 says (fix round 2).
+        if self.body && !self.body_unchanged(now) {
+            return Err(self.kind);
+        }
         let current = |k: &str| now.extra(k).and_then(|t| serde_json::from_str::<Value>(&t).ok());
         let mut out = Vec::with_capacity(self.keys.len());
         for (k, was, wrote) in &self.keys {
@@ -268,11 +298,14 @@ impl StepRecord {
                 }),
             };
             let cur = current(k);
-            if cur.as_ref() == Some(wrote) {
+            if let Some(delta) = self.order.iter().find(|d| d.key == *k) {
+                // An order key: only the step's own entries go (or come back), the others stay.
+                match cur.as_ref().and_then(|c| delta.apply(&was, wrote, c, self.undone)) {
+                    Some(v) => out.push((k.clone(), v)),
+                    None => return Err(self.conflict_kind(k)),
+                }
+            } else if cur.as_ref() == Some(wrote) {
                 out.push((k.clone(), was));
-            } else if let Some(v) = cur.as_ref().filter(|_| self.body_unchanged(now)).and_then(|c| order_undo(k, &was, wrote, c)) {
-                // Others only added their own entries to an order key (review M-5).
-                out.push((k.clone(), v));
             } else {
                 return Err(self.conflict_kind(k));
             }
@@ -280,17 +313,68 @@ impl StepRecord {
         extras::canonical(&mut out);
         Ok(out)
     }
+
+    /// The order-key deltas of `keys` (`(key, value before, value written)`), for [`StepRecord::order`].
+    pub fn order_deltas(keys: &[(String, Option<Value>, Value)]) -> Vec<OrderDelta> {
+        keys.iter()
+            .filter_map(|(k, was, wrote)| {
+                let (was, fields) = (was.as_ref()?, order_fields(k));
+                let list = |v: &Value, f: &str| names(v, f);
+                let fields: Option<Vec<_>> = fields.iter().map(|f| Some(((*f).to_owned(), list(was, f)?, list(wrote, f)?))).collect();
+                let fields = fields?;
+                (!fields.is_empty()).then(|| OrderDelta { key: k.clone(), fields })
+            })
+            .collect()
+    }
 }
 
-impl StepRecord {
-    /// Whether every paragraph the step's body ops changed is still as the step left it.
-    fn body_unchanged(&self, now: &LiveDoc) -> bool {
-        self.touched.iter().all(|(pid, was)| now.block(*pid).as_ref() == Some(was))
-    }
-
-    /// Fingerprint the paragraphs `pids` of `live` as they are now (see [`StepRecord::touched`]).
-    pub fn fingerprints(live: &LiveDoc, pids: impl IntoIterator<Item = u64>) -> Vec<(u64, craft_collab::SeedBlock)> {
-        pids.into_iter().filter_map(|pid| live.block(pid).map(|b| (pid, b))).collect()
+impl OrderDelta {
+    /// The key's value for an Undo (`undone` false) or Redo of the step: `cur` (what the room
+    /// holds) with the step's own entries taken out (put back), everything else kept. Fields other
+    /// than the lists come from `was`. `None` when `cur` differs from `wrote` outside the lists,
+    /// or an entry to take out is not there: a real conflict.
+    fn apply(&self, was: &Value, wrote: &Value, cur: &Value, undone: bool) -> Option<Value> {
+        if !(was.is_object() && wrote.is_object() && cur.is_object()) {
+            return None;
+        }
+        let fields = order_fields(&self.key);
+        let rest = |v: &Value| {
+            let mut v = v.clone();
+            for f in fields {
+                v.as_object_mut()?.remove(*f);
+            }
+            Some(v)
+        };
+        if rest(cur)? != rest(wrote)? {
+            return None;
+        }
+        let mut out = was.clone();
+        for (f, before, after) in &self.fields {
+            // Undo takes out what the step added and puts back what it removed; Redo the reverse.
+            let (from, to) = if undone { (before, after) } else { (after, before) };
+            let take: Vec<&String> = from.iter().filter(|n| !to.contains(n)).collect();
+            let give: Vec<&String> = to.iter().filter(|n| !from.contains(n)).collect();
+            let cur_l = names(cur, f)?;
+            if take.iter().any(|n| !cur_l.contains(n)) {
+                return None;
+            }
+            let mut merged: Vec<String> = cur_l.into_iter().filter(|n| !take.contains(&n)).collect();
+            for n in give {
+                if merged.contains(n) {
+                    continue;
+                }
+                // Back after the entry that stood before it in the step's own list, when that is
+                // still there; first otherwise.
+                let at = to
+                    .iter()
+                    .position(|x| x == n)
+                    .and_then(|i| to[..i].iter().rev().find_map(|p| merged.iter().position(|m| m == p)))
+                    .map_or(0, |i| i + 1);
+                merged.insert(at, n.clone());
+            }
+            out.as_object_mut()?.insert(f.clone(), json!(merged));
+        }
+        Some(out)
     }
 }
 
@@ -312,50 +396,22 @@ fn names(v: &Value, field: &str) -> Option<Vec<String>> {
     }
 }
 
-/// An order key's value for an Undo (or Redo) that only other editors' entries separate from what
-/// the step wrote (review M-5): `cur` is `wrote` with entries other steps added to the lists, and
-/// nothing else changed. The step's own entries (`was` against `wrote`) go, or come back; the
-/// others stay. `None` when anything else differs, which is a real conflict.
-fn order_undo(key: &str, was: &Value, wrote: &Value, cur: &Value) -> Option<Value> {
-    let fields = order_fields(key);
-    if fields.is_empty() || !(was.is_object() && wrote.is_object() && cur.is_object()) {
-        return None;
-    }
-    let rest = |v: &Value| {
-        let mut v = v.clone();
-        for f in fields {
-            v.as_object_mut()?.remove(*f);
+impl StepRecord {
+    /// Whether every block the step's body ops changed is still as the step left it, and still
+    /// where it was in the body order.
+    fn body_unchanged(&self, now: &LiveDoc) -> bool {
+        if self.touched.is_empty() {
+            return true;
         }
-        Some(v)
-    };
-    if rest(cur)? != rest(wrote)? {
-        return None;
+        let order = now.order();
+        self.touched.iter().all(|(id, present, was)| order.contains(id) == *present && now.block(*id).as_ref().map(|b| &b.attrs) == Some(was))
     }
-    let mut out = was.clone();
-    for f in fields {
-        let (was_l, wrote_l, cur_l) = (names(was, f)?, names(wrote, f)?, names(cur, f)?);
-        // What the others have in this list: entries neither the step's value nor its before has.
-        let others: Vec<&String> = cur_l.iter().filter(|n| !wrote_l.contains(n)).collect();
-        let kept: Vec<&String> = cur_l.iter().filter(|n| wrote_l.contains(n)).collect();
-        if kept.len() != wrote_l.len() || kept.iter().zip(&wrote_l).any(|(a, b)| *a != b) {
-            return None;
-        }
-        let merged: Vec<String> = if was_l.iter().all(|n| wrote_l.contains(n)) {
-            // The step added entries: its own go, in the order the others and the rest have now.
-            let own: Vec<&String> = wrote_l.iter().filter(|n| !was_l.contains(n)).collect();
-            if wrote_l.iter().filter(|n| was_l.contains(n)).ne(was_l.iter()) {
-                return None;
-            }
-            cur_l.iter().filter(|n| !own.contains(n)).cloned().collect()
-        } else if wrote_l.iter().all(|n| was_l.contains(n)) {
-            // The step took entries out (this is a Redo of an Undo): they come back, before the others'.
-            was_l.iter().cloned().chain(others.into_iter().cloned()).collect()
-        } else {
-            return None;
-        };
-        out.as_object_mut()?.insert((*f).to_owned(), json!(merged));
+
+    /// Fingerprint the blocks `ids` of `live` as they are now (see [`StepRecord::touched`]).
+    pub fn fingerprints(live: &LiveDoc, ids: impl IntoIterator<Item = u64>) -> Vec<Touched> {
+        let order = live.order();
+        ids.into_iter().filter_map(|id| live.block(id).map(|b| (id, order.contains(&id), b.attrs))).collect()
     }
-    Some(out)
 }
 
 /// This editor's shared edits, newest last, as the live Undo sees them: which were steps (so
@@ -427,7 +483,7 @@ impl StepHistory {
     }
     /// After an Undo (Redo) went through: the record now on top of the Redo (Undo) stack gets the
     /// paragraphs as they are now, for its way back.
-    pub fn retouch(&mut self, on_redo: bool, touched: Vec<(u64, craft_collab::SeedBlock)>) {
+    pub fn retouch(&mut self, on_redo: bool, touched: Vec<Touched>) {
         let stack = if on_redo { &mut self.redo } else { &mut self.undo };
         if let Some(Some(r)) = stack.last_mut() {
             r.touched = touched;
@@ -453,6 +509,8 @@ impl StepRecord {
             steps: self.steps,
             refs: self.refs,
             touched: self.touched,
+            order: self.order,
+            undone: !self.undone,
             keys: self
                 .keys
                 .into_iter()

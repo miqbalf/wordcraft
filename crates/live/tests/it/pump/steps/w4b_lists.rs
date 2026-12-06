@@ -690,3 +690,179 @@ fn undo_is_refused_when_a_peer_adds_a_paragraph_to_the_list_in_a_cell() {
     assert_refused(&room, ops, &mut [&mut a, &mut b, &mut saver], 2, "a peer's paragraph in the cell");
     assert_eq!(lists_everywhere(&b.s.doc).len(), 2, "both paragraphs keep the list");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Review of lane OF (fix round 2): the reviewer's proofs as asserting tests.
+
+fn order_key(saver: &mut Ed, key: &str) -> serde_json::Value {
+    let state = saver.le.checkpoint().unwrap();
+    let live = craft_collab::LiveDoc::from_state(&state).unwrap();
+    serde_json::from_str(&live.extra(key).unwrap_or_default()).unwrap_or(serde_json::Value::Null)
+}
+
+fn order_nums(saver: &mut Ed) -> Vec<String> {
+    order_key(saver, "num/_order")["nums"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+}
+
+/// I-1: Redo puts back only Alice's own ids and keeps Bob's, so Bob can still Undo his own list.
+#[test]
+fn redo_keeps_bobs_order_entry_and_bob_can_still_undo() {
+    let room = Room::new(&["One", "Two", "Three"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.run("para.numbering", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    b.caret(2, 0);
+    assert!(b.run("para.bullets", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let both = order_nums(&mut saver);
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(both.len(), 2, "two lists in the order: {both:?}");
+    let _ = a.run("edit.undo", json!({}));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty(), "undo allowed");
+    assert_eq!(order_nums(&mut saver).len(), 1, "only Bob's is left");
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let _ = a.run("edit.redo", json!({}));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty(), "redo allowed");
+    let mut now = order_nums(&mut saver);
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    now.sort();
+    let mut want = both.clone();
+    want.sort();
+    assert_eq!(now, want, "Bob's entry and Alice's are both in the order after the Redo");
+    let _ = b.le.take_notices();
+    let _ = b.run("edit.undo", json!({}));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let f = b.le.take_step_failures();
+    assert!(f.is_empty(), "Bob's Undo of his own list is allowed after Alice's Redo: {f:?}");
+    assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, "after Bob's Undo");
+}
+
+#[test]
+fn redo_is_allowed_after_bob_only_added_another_entry() {
+    let room = Room::new(&["One", "Two", "Three", "Four"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.run("para.numbering", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    b.caret(2, 0);
+    assert!(b.run("para.bullets", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let _ = a.run("edit.undo", json!({}));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty());
+    b.caret(3, 0);
+    assert!(b.run("para.numbering", json!({})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let _ = a.run("edit.redo", json!({}));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let f = a.le.take_step_failures();
+    assert!(f.is_empty(), "Redo refused although Bob only added entries: {f:?}");
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(order_nums(&mut saver).len(), 3, "all three lists are in the order");
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, "after the Redo");
+}
+
+fn rv_cell(e: &mut Ed, col: u32) {
+    let t = e.s.doc.body.iter().position(|b| b.as_table().is_some()).expect("a table") as u32;
+    e.s.sel = Selection::caret(Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![t, 0, col, 0]), 0));
+}
+
+fn has_table(e: &Ed) -> bool {
+    e.s.doc.body.iter().any(|b| b.as_table().is_some())
+}
+
+/// C-1 (table): a peer's step in the same table (the same cell or another) refuses Alice's Undo of
+/// her list or style in a cell: nothing is sent, the table and every peer stay.
+#[test]
+fn undo_in_a_table_is_refused_when_a_peer_changed_the_same_table() {
+    for (alice_cmd, alice_params, bob_cmd, bob_params, kind) in [
+        ("para.numbering", json!({}), "para.bullets", json!({}), "lists"),
+        ("para.bullets", json!({}), "para.numbering", json!({}), "lists"),
+        ("styles.create", json!({"name": "Alice cell"}), "styles.create", json!({"name": "Bob cell"}), "styles"),
+        ("para.numbering", json!({}), "para.alignCenter", json!({}), "lists"),
+    ] {
+        for bob_col in [0u32, 1] {
+            let what = format!("{alice_cmd} / {bob_cmd} / col {bob_col}");
+            let room = Room::new(&["One", "Two"]);
+            let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+            settle(&room, &mut [&mut a, &mut b, &mut saver]);
+            a.caret(1, 0);
+            assert!(a.run("insert.table", json!({"rows": 2, "cols": 2})));
+            settle(&room, &mut [&mut a, &mut b, &mut saver]);
+            rv_cell(&mut a, 0);
+            assert!(a.run(alice_cmd, alice_params.clone()), "{what}");
+            settle(&room, &mut [&mut a, &mut b, &mut saver]);
+            rv_cell(&mut b, bob_col);
+            assert!(b.run(bob_cmd, bob_params.clone()), "{what}");
+            settle(&room, &mut [&mut a, &mut b, &mut saver]);
+            let _ = a.le.take_step_failures();
+            let ops = room.step_ops();
+            let _ = a.run("edit.undo", json!({}));
+            settle(&room, &mut [&mut a, &mut b, &mut saver]);
+            assert_eq!(a.le.take_step_failures(), vec![StepFailure::UndoConflict { kind }], "{what}: refused");
+            assert_eq!(room.step_ops(), ops, "{what}: nothing was sent");
+            for (who, e) in [("alice", &a), ("bob", &b), ("saver", &saver)] {
+                assert!(has_table(e), "{what}: {who} still has the table");
+            }
+            assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, &what);
+        }
+    }
+}
+
+/// C-1 controls: Bob's list on a top-level paragraph does not touch the table: Alice's Undo is
+/// allowed and the table stays. Without Bob it is allowed too.
+#[test]
+fn undo_in_a_table_is_allowed_when_the_peer_stayed_out_of_it() {
+    for bob in [false, true] {
+        let room = Room::new(&["One", "Two"]);
+        let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        a.caret(1, 0);
+        assert!(a.run("insert.table", json!({"rows": 2, "cols": 2})));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        rv_cell(&mut a, 0);
+        assert!(a.run("para.numbering", json!({})));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        if bob {
+            b.caret(0, 0);
+            assert!(b.run("para.bullets", json!({})));
+            settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        }
+        let _ = a.le.take_step_failures();
+        let _ = a.run("edit.undo", json!({}));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        assert!(a.le.take_step_failures().is_empty(), "bob {bob}: allowed");
+        for (who, e) in [("alice", &a), ("bob", &b), ("saver", &saver)] {
+            assert!(has_table(e), "bob {bob}: {who} keeps the table");
+        }
+        assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, "controls");
+    }
+}
+
+/// C-2: a peer's plain (shared) edit to Alice's list paragraph refuses her Undo: no craft-live
+/// assert, no dangling list, nothing sent.
+#[test]
+fn strict_undo_is_refused_after_a_peers_edit_on_the_same_paragraph() {
+    for cmd in ["para.alignCenter", "para.indent"] {
+        let room = Room::new(&["One", "Two"]);
+        let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        a.caret(0, 0);
+        assert!(a.run("para.numbering", json!({})));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        b.caret(0, 0);
+        assert!(b.run(cmd, json!({})));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        let ops = room.step_ops();
+        let _ = a.run("edit.undo", json!({}));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        assert_eq!(a.le.take_step_failures(), vec![StepFailure::UndoConflict { kind: "lists" }], "{cmd}: refused");
+        assert_eq!(room.step_ops(), ops, "{cmd}: nothing was sent");
+        assert_ne!(labels(&b.s.doc)[0], "-", "{cmd}: the list stays");
+        assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, cmd);
+    }
+}

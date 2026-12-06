@@ -1591,7 +1591,10 @@ fn take_event(ui: &mut StepUi, event: StepEvent, now: f64, off: Option<StepsOff>
             ui.told_failure = None;
         }
         StepEvent::StepRan { id, params, result, .. } => {
-            ui.waiting_own = None;
+            // Not while another own step command still waits behind it (review of OF, M-1).
+            if !ui.own_pending {
+                ui.waiting_own = None;
+            }
             out.ran.push((id, params, result));
         }
         StepEvent::Done { at_ms, changed } => {

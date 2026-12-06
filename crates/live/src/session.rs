@@ -279,7 +279,7 @@ impl StepSide {
         let live_media: Vec<(String, Arc<Vec<u8>>)> =
             d.media.iter().filter(|(k, _)| !base.media.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
         extras::rebuild_outside_body(d, base, values.iter().map(|(k, v)| (k.as_str(), v)), blobs);
-        settle_tracking(d, paused);
+        keep_tracking_pause(d, paused);
         for (k, v) in live_media {
             if !values.contains_key(&format!("{}{k}", extras::MEDIA)) {
                 d.media.entry(k).or_insert(v);
@@ -309,9 +309,10 @@ pub(crate) fn keep_tracking_pause(d: &mut Document, paused: bool) {
     }
 }
 
-/// The shared ids of the top-level paragraphs a step changed or made: in `after` with another
-/// content than in `before`, or newly numbered (`new`).
-fn touched_pids(before: &Document, after: &Document, new: &[(usize, u64)]) -> Vec<u64> {
+/// The replica ids of the top-level blocks a step changed or made: paragraphs of `after` with
+/// another content than in `before` (or newly numbered, `new`), and tables (`tables`: the ids of
+/// the body's tables in `after`) that no table of `before` equals, so a change in any cell counts.
+fn touched_blocks(before: &Document, after: &Document, new: &[(usize, u64)], tables: &[u64]) -> Vec<u64> {
     let was: std::collections::HashMap<u64, &std::sync::Arc<wordcraft_doc::Block>> =
         before.body.iter().filter_map(|b| b.as_para().filter(|p| p.pid != 0).map(|p| (p.pid, b))).collect();
     let mut out: Vec<u64> = after
@@ -319,6 +320,12 @@ fn touched_pids(before: &Document, after: &Document, new: &[(usize, u64)]) -> Ve
         .iter()
         .filter_map(|b| b.as_para().filter(|p| p.pid != 0).and_then(|p| (was.get(&p.pid).is_none_or(|w| **w != *b)).then_some(p.pid)))
         .collect();
+    let after_tables = after.body.iter().filter(|b| b.as_table().is_some());
+    for (b, id) in after_tables.zip(tables) {
+        if !before.body.iter().any(|w| w.as_table().is_some() && **w == **b) {
+            out.push(*id);
+        }
+    }
     out.extend(new.iter().map(|(_, id)| *id));
     out.sort_unstable();
     out.dedup();
@@ -329,17 +336,23 @@ fn touched_pids(before: &Document, after: &Document, new: &[(usize, u64)]) -> Ve
 /// without a section, Phonetic Guide without its text.
 fn only_opens_dialog(id: &str, params: &Value) -> bool {
     match id {
-        "layout.pageSetup" => params.get("section").is_none_or(Value::is_null),
+        "layout.pageSetup" => params.get("section").is_none(),
         "format.phonetic" => params.get("ruby").is_none(),
         _ => false,
     }
 }
 
-/// [`keep_tracking_pause`] for a window that is paused, or whose `settings` value (an own step,
-/// another editor's step, a resync) now has Track Changes on: it stays paused for the session
-/// and the file keeps the room's value (review C-1).
-pub(crate) fn settle_tracking(d: &mut Document, paused: bool) {
-    keep_tracking_pause(d, paused || d.settings.track_changes);
+/// What a refused tracked feature says while live (the same text the other tracked features give).
+const TRACKING_OFF: &str = "Comments and tracked changes are off during live editing.";
+
+/// Whether `id` with `params` would turn Track Changes on or set tracked-only protection, which
+/// live editing does not carry (revisions are not shared): refused before any step (fix round 2).
+fn turns_tracking_on(id: &str, params: &Value) -> bool {
+    match id {
+        "review.trackChanges" => params.get("value").and_then(Value::as_bool) != Some(false),
+        "review.restrict" | "file.protect" => params.get("mode").and_then(Value::as_str) == Some("trackedChanges"),
+        _ => false,
+    }
 }
 
 /// The engine's live undo hook, with the step history kept in step: an Undo (or Redo) that
@@ -623,7 +636,14 @@ impl App<'_> {
                 // W4b begin
                 record.refs = crate::step::step_list_refs(&writes, after, &body.pids);
                 // W4b end.
-                record.touched = StepRecord::fingerprints(live, touched_pids(before, after, &body.pids));
+                record.touched = StepRecord::fingerprints(live, touched_blocks(before, after, &body.pids, &self.map.tables));
+                // An order key not in extras before the step had the file's value.
+                for (k, was, _) in
+                    record.keys.iter_mut().filter(|(k, was, _)| was.is_none() && matches!(k.as_str(), extras::NUM_ORDER | extras::STYLE_DEFAULTS))
+                {
+                    *was = extras::value_of(self.base, k, Opts { blobs: &*blobs, inline_max: INLINE_MAX, carried: None }).ok();
+                }
+                record.order = StepRecord::order_deltas(&record.keys);
                 if !update.is_empty() {
                     updates.push(update);
                 }
@@ -714,7 +734,7 @@ impl LiveApp<Word> for App<'_> {
                     // A `settings` value is the whole struct: the pause goes on after it (C-1).
                     let paused = d.settings.track_changes_paused;
                     missing = apply_extras(d, live, &keys, &*side.blobs);
-                    settle_tracking(d, paused);
+                    keep_tracking_pause(d, paused);
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -964,7 +984,6 @@ impl<H: Hub> LiveEditing<H> {
         });
         self.settle_history();
         self.keep_when_full();
-        self.refresh_protection(session);
         if session.document_id() == self.document {
             let _ = self.advance(session);
         }
@@ -1109,6 +1128,12 @@ impl<H: Hub> LiveEditing<H> {
     /// given back. While another editor's step runs it waits ([`LiveEditing::step_waiting`]) and
     /// runs once that is done. Undo and Redo of a step run as a step too.
     pub fn run(&mut self, session: &mut Session, id: &str, params: &Value) -> Result<Value, CmdError> {
+        // Track Changes on and tracked-only protection are not carried while live: refused before
+        // any step, with the other tracked features' text. Turning them off stays allowed.
+        if self.editable() && turns_tracking_on(id, params) {
+            self.core.push_notice(TRACKING_OFF.to_owned());
+            return Err(CmdError::Disabled(TRACKING_OFF.to_owned()));
+        }
         let mut class = self.class(id);
         // W4d: a link that needs more than the body runs as a step.
         if self.link_runs_as_step(session, id, params) {
@@ -1183,23 +1208,6 @@ impl<H: Hub> LiveEditing<H> {
         });
         self.settle_history();
         self.keep_when_full();
-        self.refresh_protection(session);
-    }
-
-    /// A `settings` value (a step's) may have turned on protection that allows only tracked
-    /// changes, or taken it off: the window is read-only while it is on, and told once (review
-    /// C-1; at the start it is read from the file).
-    fn refresh_protection(&mut self, session: &Session) {
-        if session.document_id() != self.document {
-            return;
-        }
-        let only = session.doc.settings.protection.as_deref() == Some("trackedChanges");
-        if only != self.tracked_only {
-            self.tracked_only = only;
-            if only && self.core.editable() {
-                self.core.push_notice(TRACKED_ONLY.to_owned());
-            }
-        }
     }
 
     /// Too much waits to be sent ([`Live::buffer_full`]): new edits are refused until it has
@@ -1778,10 +1786,6 @@ impl<H: Hub> LiveEditing<H> {
                 let v = step_values(&before, &session.doc, &command, &self.map.file_media, &*self.side.blobs, max);
                 (command, v)
             });
-            // The command may have turned Track Changes on (its value is in `values`): the window
-            // stays paused (review C-1).
-            let paused = session.doc.settings.track_changes_paused;
-            settle_tracking(&mut session.doc, paused);
             self.side.run = Some(StepRun { kind, max, failure: None, record: None, values });
             let sent = self.core.step_flush(
                 &mut App {
@@ -1801,7 +1805,6 @@ impl<H: Hub> LiveEditing<H> {
             let (record, failure) = run.map_or((None, None), |r| (r.record, r.failure));
             (r, self.settle_send(sent, record, failure, None))
         };
-        self.refresh_protection(session);
         match outcome {
             Ok(true) => {
                 if let Some(d) = self.step.as_mut() {
@@ -1926,7 +1929,7 @@ impl<H: Hub> LiveEditing<H> {
         if matches!(outcome, Ok(true)) && !record.touched.is_empty() {
             // The record is on the other stack now: its paragraphs as they are after this Undo.
             if let Some(live) = self.core.live().doc() {
-                let now = StepRecord::fingerprints(live, record.touched.iter().map(|(pid, _)| *pid));
+                let now = StepRecord::fingerprints(live, record.touched.iter().map(|(id, _, _)| *id));
                 hist(&self.side.history).hist.retouch(!redo, now);
             }
         }
@@ -2124,7 +2127,7 @@ impl<H: Hub> LiveEditing<H> {
         if session.document_id() == self.document {
             session.doc.set_media_keyer(None);
             // The file's Track Changes, paused while live, is on again.
-            if self.tracking_paused || session.doc.settings.track_changes_paused {
+            if self.tracking_paused {
                 session.doc.settings.track_changes = true;
                 session.doc.settings.track_changes_paused = false;
             }
