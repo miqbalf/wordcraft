@@ -453,3 +453,68 @@ fn only_a_machine_that_reports_failures_takes_over_the_notice() {
     assert!(!super::NoSteps.reports_failures());
     assert!(super::StubSteps::new().reports_failures());
 }
+
+/// Opus review M-3: a drag held through a pause keeps one selection entry (the newest), not one
+/// per frame, so the queue never fills with selections and typing after it is not dropped.
+#[test]
+fn a_drag_during_a_pause_keeps_one_selection_entry() {
+    use super::{QUEUE_CAP, Queued, StepUi, keep_drift};
+    let doc = with_pids("first\nsecond");
+    let mut ui = StepUi::default();
+    ui.waiting_own = Some(0.0);
+    let mut sel = wordcraft_engine::Selection::caret(Pos::body(0, 0));
+    ui.sel = Some(sel.clone());
+    ui.queue.push_back(Queued { id: "text.insert".into(), params: json!({"text": "a"}), ime: false, anchors: Vec::new(), drift: false });
+    for i in 0..(QUEUE_CAP * 4) {
+        sel = wordcraft_engine::Selection { anchor: Pos::body(0, 0), focus: Pos::body(1, i % 6) };
+        assert!(keep_drift(&mut ui, &doc, &mut sel), "the selection is put back");
+        assert_eq!(sel, ui.sel.clone().unwrap(), "to the one the queue left");
+    }
+    assert_eq!(ui.queue.len(), 2, "the typed text and one selection");
+    let last = ui.queue.back().unwrap();
+    assert_eq!(last.id, "select.range");
+    let focus: Pos = serde_json::from_value(last.params["focus"].clone()).unwrap();
+    assert_eq!(focus, Pos::body(1, (QUEUE_CAP * 4 - 1) % 6), "the newest position");
+    // A selection the user made with a command of their own is not replaced.
+    ui.queue.push_back(Queued { id: "select.range".into(), params: json!({}), ime: false, anchors: Vec::new(), drift: false });
+    let mut sel = wordcraft_engine::Selection::caret(Pos::body(1, 1));
+    assert!(keep_drift(&mut ui, &doc, &mut sel));
+    assert_eq!(ui.queue.len(), 4, "appended after the user's own command");
+}
+
+/// Opus review M-4 (a): a repeated identical failure (shown once) still ends the wait of the own
+/// step it belongs to, so the kept input does not wait for the backstop.
+#[test]
+fn a_repeated_failure_still_ends_the_own_wait() {
+    let mut ui = super::StepUi::default();
+    let mut out = super::Outcome::default();
+    let failed = |at_ms| super::StepEvent::Failed { at_ms, why: StepFailure::LockLost };
+    ui.waiting_own = Some(0.0);
+    super::take_event(&mut ui, failed(10.0), 10.0, None, &mut out);
+    assert!(ui.waiting_own.is_none(), "the first failure ends it");
+    ui.waiting_own = Some(15.0);
+    super::take_event(&mut ui, failed(20.0), 20.0, None, &mut out);
+    assert_eq!(out.notices.len(), 1, "still shown once");
+    assert!(ui.waiting_own.is_none(), "the same failure again ends the next wait too");
+}
+
+/// Opus review M-4 (b): a failure does not end the wait while another own step command still
+/// waits (for the lock or in the queue behind it): the kept input goes after that one.
+#[test]
+fn a_failure_keeps_the_wait_while_another_own_step_is_pending() {
+    for repeated in [false, true] {
+        let mut ui = super::StepUi::default();
+        let mut out = super::Outcome::default();
+        let failed = |at_ms| super::StepEvent::Failed { at_ms, why: StepFailure::LockLost };
+        if repeated {
+            super::take_event(&mut ui, failed(5.0), 5.0, None, &mut out);
+        }
+        ui.waiting_own = Some(0.0);
+        ui.own_pending = true;
+        super::take_event(&mut ui, failed(10.0), 10.0, None, &mut out);
+        assert!(ui.waiting_own.is_some(), "repeated {repeated}: another own step waits, the input stays kept");
+        ui.own_pending = false;
+        super::take_event(&mut ui, failed(11.0), 11.0, None, &mut out);
+        assert!(ui.waiting_own.is_none(), "repeated {repeated}: nothing waits any more");
+    }
+}

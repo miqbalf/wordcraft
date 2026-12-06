@@ -30,6 +30,10 @@ impl<H: Hub> StepLink for LiveEditing<H> {
         out
     }
 
+    fn own_pending(&self) -> bool {
+        self.step_waiting().is_some() || self.step_queued() > 0
+    }
+
     fn set_standby(&mut self, on: bool) {
         LiveEditing::set_standby(self, on);
     }

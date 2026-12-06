@@ -135,6 +135,10 @@ pub trait StepLink {
     fn steps_off(&self) -> Option<StepsOff> {
         None
     }
+    /// Whether an own step command still waits for the lock or in the machine's queue.
+    fn own_pending(&self) -> bool {
+        false
+    }
     /// Whether this machine reports the own step's failures as [`StepEvent::Failed`]. The window
     /// then shows them from the events only, and drops `wordcraft-live`'s English notice for
     /// them; without a machine that does, the notice is all there is.
@@ -490,6 +494,9 @@ struct Queued {
     /// Body positions in `params`, anchored ([`Anchor`]) so a step that adds or removes blocks
     /// above does not move them.
     anchors: Vec<(String, Anchor)>,
+    /// A `select.range` [`keep_drift`] made from a selection changed outside a command: the next
+    /// such change replaces it (consecutive absolute selections are redundant, review M-3).
+    drift: bool,
 }
 
 /// Where a top-level body block is, in terms that survive a step adding or removing blocks.
@@ -1025,6 +1032,9 @@ pub(crate) struct StepUi {
     /// Since when this window's own step command waits for the step lock: input after it is
     /// kept until it ran, so it lands after it.
     waiting_own: Option<f64>,
+    /// Another own step command still waits (for the lock, or in the machine's queue) as this
+    /// batch of events is taken in: a failure then does not end `waiting_own` (review M-4).
+    own_pending: bool,
     /// The last editor the own step was seen waiting for, for the bar while it still waits.
     waited_for: Option<String>,
 }
@@ -1103,10 +1113,15 @@ fn keep_drift(ui: &mut StepUi, doc: &wordcraft_doc::Document, sel: &mut Selectio
         return false;
     }
     let moved = std::mem::replace(sel, kept);
-    if ui.queue.len() < QUEUE_CAP {
-        let params = json!({"anchor": moved.anchor, "focus": moved.focus});
-        let anchors = anchors_of(doc, &params);
-        ui.queue.push_back(Queued { id: "select.range".into(), params, ime: false, anchors });
+    let params = json!({"anchor": moved.anchor, "focus": moved.focus});
+    let anchors = anchors_of(doc, &params);
+    // A drag held through a pause moves every frame: the newest selection replaces the one this
+    // function queued last, so the queue does not fill with them (review M-3).
+    if let Some(tail) = ui.queue.back_mut().filter(|q| q.drift) {
+        tail.params = params;
+        tail.anchors = anchors;
+    } else if ui.queue.len() < QUEUE_CAP {
+        ui.queue.push_back(Queued { id: "select.range".into(), params, ime: false, anchors, drift: true });
     }
     true
 }
@@ -1218,7 +1233,7 @@ impl WordApp {
             return Some(Err(text));
         }
         let anchors = anchors_of(&self.session.doc, params);
-        ui.queue.push_back(Queued { id: id.to_string(), params: params.clone(), ime, anchors });
+        ui.queue.push_back(Queued { id: id.to_string(), params: params.clone(), ime, anchors, drift: false });
         ui.sel = Some(self.session.sel.clone());
         Some(Ok(json!({QUEUED: true})))
     }
@@ -1283,9 +1298,11 @@ impl WordApp {
         let (paused, holding) = (link.step_link().paused(), link.step_link().holding());
         let off = link.step_link().steps_off();
         let reports_runs = link.step_link().reports_runs();
+        let own_pending = link.step_link().own_pending();
         let busy = holding.is_some() || paused.is_some();
         let ui = &mut link.step_ui;
         ui.announcer.expire(now);
+        ui.own_pending = own_pending;
         for event in events {
             take_event(ui, event, now, off, &mut out);
         }
@@ -1578,6 +1595,9 @@ fn take_event(ui: &mut StepUi, event: StepEvent, now: f64, off: Option<StepsOff>
         }
         StepEvent::Failed { why, .. } if ui.told_failure.is_some_and(|(told, at)| told == why && now - at < ANNOUNCE_GAP_MS) => {
             log::debug!("live: step failure {} reported again; shown once", why.code());
+            if !ui.own_pending {
+                ui.waiting_own = None;
+            }
             // Its notice is another command's: an `UndoReset` after this one keeps it.
             out.failure_notice = None;
         }
@@ -1592,7 +1612,9 @@ fn take_event(ui: &mut StepUi, event: StepEvent, now: f64, off: Option<StepsOff>
             out.notices.push(text);
         }
         StepEvent::Failed { at_ms, why } => {
-            ui.waiting_own = None;
+            if !ui.own_pending {
+                ui.waiting_own = None;
+            }
             ui.told_failure = Some((why, now));
             let asked = ui.asked_at.take();
             ui.mark(StepMark { ms: span(asked, at_ms), paused_ms: None, outcome: why.code() });
