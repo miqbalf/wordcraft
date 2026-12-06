@@ -244,6 +244,9 @@ impl Relay {
                         detail: "the relay's bus did not answer".into(),
                         local: Some(local),
                         code: retry,
+                        scope: None,
+                        reason: None,
+                        retry_ms: None,
                     });
                     return;
                 }
