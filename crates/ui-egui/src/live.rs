@@ -417,6 +417,17 @@ impl WordApp {
         }
     }
 
+    /// Why the Track Changes ON toggle is greyed out while live (the window keeps tracking off;
+    /// turning it off stays allowed): the text the refusal gives. `None` when it works.
+    pub fn live_refuses_track_changes_on(&self) -> Option<&'static str> {
+        (matches!(self.live, Some(LiveMode::Linked(_))) && !self.session.doc.settings.track_changes).then_some(wordcraft_live::TRACKING_OFF)
+    }
+
+    /// Why the tracked-only choice of Restrict Editing is greyed out while live.
+    pub fn live_refuses_tracked_only(&self) -> Option<&'static str> {
+        matches!(self.live, Some(LiveMode::Linked(_))).then_some(wordcraft_live::TRACKING_OFF)
+    }
+
     /// Whether live editing lets command `id` run now; true when not live.
     pub(crate) fn live_allows(&self, id: &str) -> bool {
         match &self.live {

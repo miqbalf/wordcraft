@@ -664,10 +664,19 @@ fn setup_ui(app: &mut WordApp, ui: &mut Ui, st: &mut RestrictPane) {
     let editing = ui.checkbox(&mut st.editing, tl!("Only allow this kind of editing:"));
     ui.add_enabled_ui(st.editing, |ui| {
         let current = EDIT_MODES.get(st.mode).map(|m| m.1).unwrap_or("");
+        // Tracked changes are not carried while live: greyed out, with the reason.
+        let live_off = app.live_refuses_tracked_only();
         let combo =
             craft_ui::ComboBox::from_id_salt("restrict_mode").selected_text(tl!(current)).width(ui.available_width().min(220.0)).show_ui(ui, |ui| {
-                for (i, (_, label)) in EDIT_MODES.iter().enumerate() {
-                    ui.selectable_value(&mut st.mode, i, tl!(label));
+                for (i, (key, label)) in EDIT_MODES.iter().enumerate() {
+                    match live_off.filter(|_| *key == "trackedChanges") {
+                        Some(why) => {
+                            ui.add_enabled_ui(false, |ui| ui.selectable_value(&mut st.mode, i, tl!(label))).response.on_disabled_hover_text(tl!(why));
+                        }
+                        None => {
+                            ui.selectable_value(&mut st.mode, i, tl!(label));
+                        }
+                    }
                 }
             });
         combo.response.labelled_by(editing.id);

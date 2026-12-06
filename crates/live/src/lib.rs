@@ -126,7 +126,7 @@ pub use session::LiveStepGuard;
 pub use session::{
     Access, ENDED_KIND, LIST_AND, LiveEditing, LiveFail, LiveNotice, LiveStatus, NOT_PASTED, NOTICE_KIND, PASTE_ITEM_CONTEXT, PASTE_REFUSED,
     PASTED_AS_TEXT, PASTED_ITEMS, PASTED_WITHOUT_FORMATTING, PICTURE_SHRUNK, PasteNotice, Peer, REPLACE_REFUSED, SAVED_KIND, SERVICE_UID,
-    STEP_FAILED, SaveEvent, TRACKED_ONLY, TRACKING_PAUSED, Tap, Word, document_from_state, paste_notice,
+    STEP_FAILED, SaveEvent, TRACKED_ONLY, TRACKING_OFF, TRACKING_PAUSED, Tap, Word, document_from_state, paste_notice,
 };
 pub use session::{BLOB_STUCK_MS, BlobNotice, OwnPhase, OwnStep, STEP_QUEUE, StepOutcome, StepRan, failure_of};
 pub use shareable::{SHAREABLE, is_shareable};

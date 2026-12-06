@@ -343,7 +343,7 @@ fn only_opens_dialog(id: &str, params: &Value) -> bool {
 }
 
 /// What a refused tracked feature says while live (the same text the other tracked features give).
-const TRACKING_OFF: &str = "Comments and tracked changes are off during live editing.";
+pub const TRACKING_OFF: &str = "Comments and tracked changes are off during live editing.";
 
 /// Whether `id` with `params` would turn Track Changes on or set tracked-only protection, which
 /// live editing does not carry (revisions are not shared): refused before any step (fix round 2).

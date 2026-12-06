@@ -866,3 +866,93 @@ fn strict_undo_is_refused_after_a_peers_edit_on_the_same_paragraph() {
         assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, cmd);
     }
 }
+
+fn bold_runs(e: &Ed, block: usize) -> Vec<(usize, Option<bool>)> {
+    e.s.doc.body[block].as_para().unwrap().runs.iter().map(|r| (r.len, r.props.bold)).collect()
+}
+
+/// Undo by Alice: no craft-live assert, nothing refused, every editor and the saver agree.
+fn undo_converges(case: &str, room: &Room, a: &mut Ed, b: &mut Ed, saver: &mut Ed) {
+    let ops = room.step_ops();
+    let _ = a.run("edit.undo", json!({}));
+    settle(room, &mut [&mut *a, &mut *b, &mut *saver]);
+    assert_eq!(a.le.take_step_failures(), vec![], "{case}: allowed");
+    assert_eq!(room.step_ops(), ops + 1, "{case}: one step op");
+    assert_numbering_same(&mut [&mut *a, &mut *b, &mut *saver], 2, case);
+}
+
+/// A peer typing, formatting or deleting text in the paragraph a step touched does not stop the
+/// Undo (design row 15), keeps the peer's change, never trips craft-live's undo count, and the
+/// Redo after it works.
+#[test]
+fn peer_text_edits_in_a_touched_paragraph_keep_undo_and_redo_working() {
+    for case in ["list+typing", "list+bold", "list+delete_text", "style+typing", "style+bold"] {
+        let room = Room::new(&["One two", "Three"]);
+        let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        a.caret(0, 0);
+        if case.starts_with("list") {
+            assert!(a.run("para.numbering", json!({})));
+        } else {
+            assert!(a.run("styles.create", json!({"name": "Alice style"})));
+        }
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        let edit = case.split('+').nth(1).unwrap();
+        match edit {
+            "typing" => typing(&mut b, 0, " b"),
+            "bold" => {
+                b.s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 3) };
+                assert!(b.run("format.bold", json!({})));
+            }
+            _ => {
+                b.s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 4) };
+                assert!(b.run("text.delete", json!({})));
+            }
+        }
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        let peer_text = texts(&b.s.doc);
+        undo_converges(case, &room, &mut a, &mut b, &mut saver);
+        assert_eq!(texts(&a.s.doc), peer_text, "{case}: the peer's text edit stays");
+        if edit == "bold" {
+            assert_eq!(bold_runs(&a, 0), [(3, Some(true)), (4, None)], "{case}: the peer's bold stays");
+        }
+        let _ = a.run("edit.redo", json!({}));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        assert_eq!(a.le.take_step_failures(), vec![], "{case}: redo allowed");
+        assert_eq!(texts(&b.s.doc), peer_text, "{case}: text after the Redo");
+        assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, case);
+    }
+}
+
+/// A peer deleting at, or typing after, the mark a footnote step inserted: the Undo does not
+/// assert, the peer's text stays, and everyone agrees.
+#[test]
+fn peer_edits_next_to_a_footnote_mark_keep_undo_working() {
+    for case in ["delete_mark", "type_after", "delete_all_text"] {
+        let room = Room::new(&["One two", "Three"]);
+        let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        assert!(a.le.class("references.footnote").is_step());
+        a.end_of(0);
+        assert!(a.run("references.footnote", json!({"text": "A note"})));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        let len = b.s.doc.body[0].as_para().unwrap().text.len();
+        match case {
+            "delete_mark" => {
+                b.s.sel = Selection { anchor: Pos::body(0, "One two".len()), focus: Pos::body(0, len) };
+                assert!(b.run("text.delete", json!({})));
+            }
+            "type_after" => typing(&mut b, 0, " b"),
+            _ => {
+                b.s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, len) };
+                assert!(b.run("text.delete", json!({})));
+            }
+        }
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        undo_converges(case, &room, &mut a, &mut b, &mut saver);
+        assert_eq!(texts(&a.s.doc), texts(&b.s.doc), "{case}");
+        if case == "type_after" {
+            assert_eq!(texts(&a.s.doc)[0], "One two b", "{case}: Bob's typing stays");
+        }
+    }
+}

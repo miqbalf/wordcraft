@@ -1545,3 +1545,28 @@ fn alice_text_of(h: &Harness<'static, WordApp>) -> String {
     h.state().session.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.text.clone()).collect::<Vec<_>>().join("\n")
 }
 // W4 integration end.
+
+/// Review of OF, R2-1: while live, the Track Changes ON toggle and the tracked-only protection
+/// choice are greyed out with the refusal's text; turning tracking off stays enabled.
+#[test]
+fn track_changes_on_and_tracked_only_are_greyed_out_while_live() {
+    let (mut h, relay, now) = alice_on_steps();
+    // A document service in the room: steps are available, so only the tracking rule greys it.
+    let mut saver = Peer::join(&relay, wordcraft_live::SERVICE_UID, &[craft_collab::CAP_STEP]);
+    settle_steps(&relay, &now, &mut h, &mut [&mut saver]);
+    assert!(wordcraft_ui_egui::widgets::enabled(h.state(), "layout.orientation"), "other step commands are enabled");
+    let text = "Comments and tracked changes are off during live editing.";
+    {
+        let app = h.state();
+        assert!(!wordcraft_ui_egui::widgets::enabled(app, "review.trackChanges"), "the ON toggle is greyed out");
+        assert_eq!(app.live_refuses_track_changes_on(), Some(text));
+        assert_eq!(app.live_refuses_tracked_only(), Some(text));
+    }
+    h.state_mut().session.doc.settings.track_changes = true;
+    assert!(wordcraft_ui_egui::widgets::enabled(h.state(), "review.trackChanges"), "turning it off stays enabled");
+    assert_eq!(h.state().live_refuses_track_changes_on(), None);
+    // Not live: nothing is greyed out.
+    let plain = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Services::default());
+    assert!(wordcraft_ui_egui::widgets::enabled(&plain, "review.trackChanges"));
+    assert_eq!((plain.live_refuses_track_changes_on(), plain.live_refuses_tracked_only()), (None, None));
+}

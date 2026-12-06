@@ -116,6 +116,8 @@ pub(super) fn tooltip(app: &WordApp, resp: Response, label: &str, id: &str) -> R
         None
     } else if !app.has_document() && !crate::works_without_document(id) {
         Some(tl!("Open a document first"))
+    } else if let Some(why) = app.live_refuses_track_changes_on().filter(|_| id == "review.trackChanges") {
+        Some(why)
     } else {
         Some(app.session.why_disabled(id).unwrap_or(""))
     };
