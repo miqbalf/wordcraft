@@ -1105,8 +1105,10 @@ impl<H: Hub> LiveEditing<H> {
         if class.is_step() && self.editable() && !self.steps_available() && self.core.live().step_caps().is_some() {
             // The room said it takes no steps now: the failure is the report, worded by the
             // window with the room's reason ([`LiveEditing::steps_off`]), shown once (Q-4).
+            // The call is refused, not answered as done: a script or MCP caller reads `Ok` as
+            // success (review M-9). The window shows the failure once, from its outcome.
             let _ = self.report(id, params, StepFailure::Unavailable);
-            return Ok(crate::failure::reported_outcome());
+            return Err(CmdError::Disabled(StepFailure::Unavailable.code().to_owned()));
         }
         if !self.allows(id) {
             let why = self.refusal_for(id);
@@ -1288,6 +1290,11 @@ impl<H: Hub> LiveEditing<H> {
     /// step, or for the room to drain), if one is.
     pub fn step_waiting(&self) -> Option<&str> {
         self.step.as_ref().filter(|d| d.phase != Phase::Submitted).map(|d| d.id.as_str())
+    }
+
+    /// How many step commands wait in the queue behind the one that runs ([`STEP_QUEUE`]).
+    pub fn step_queued(&self) -> usize {
+        self.queued.len()
     }
 
     /// This editor's own step from its request until its last answer, including while it waits

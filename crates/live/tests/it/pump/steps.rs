@@ -852,7 +852,7 @@ fn steps_off_says_why() {
     assert!(!a.le.allows("layout.margins"), "greyed while the room takes none");
     let _ = a.le.take_notices();
     let r = a.le.run(&mut a.s, "layout.margins", &json!({"top": 9, "bottom": 9, "left": 9, "right": 9}));
-    assert_eq!(r.ok(), Some(wordcraft_live::reported_outcome()), "reported once, by its outcome (Q-4)");
+    assert!(matches!(&r, Err(CmdError::Disabled(code)) if code == StepFailure::Unavailable.code()), "refused, never Ok (review M-9): {r:?}");
     assert_eq!(a.le.take_step_failures(), vec![StepFailure::Unavailable], "the host is told, through the failure only");
     assert_eq!(a.le.take_notices(), Vec::<String>::new());
     room.relay.steps_off(false);

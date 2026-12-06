@@ -16,7 +16,6 @@ pub const STEP_OLD_CLIENT: &str =
     "This feature is paused because someone in the file uses an older or different version of the editor. It works again when they reload.";
 /// Steps are off because no document service that can save them is in the room.
 pub const STEP_NO_SERVICE: &str = "This feature needs the document service, which is not running right now. Try again in a moment.";
-/// An Undo of a step that someone else's later step overlaps; `{what}` from [`what_key`].
 /// Values of a change wait for a picture or file that has not arrived after
 /// [`crate::session::BLOB_STUCK_MS`]; the file is not saved meanwhile (review M-11).
 pub const STEP_BLOB_STUCK: &str =
@@ -27,6 +26,7 @@ pub const STEP_BLOB_STUCK: &str =
 pub const STEP_TARGET_GONE: &str = "The table or picture you pointed at was changed by someone else, so nothing was done.";
 /// A step the room did not take was put back, and Undo history went with it (review P-2).
 pub const STEP_UNDO_RESET: &str = "That change could not be made, and the Undo history was cleared. Try the change again.";
+/// An Undo of a step that someone else's later step overlaps; `{what}` from [`what_key`].
 pub const STEP_UNDO_CONFLICT: &str = "This Undo would change {what}, which someone else has changed since. It wasn't undone.";
 
 /// Steps are switched off for the room (the relay's kill switch, `reason: off`).

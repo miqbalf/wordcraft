@@ -778,7 +778,7 @@ fn settle_steps(relay: &MemRelay, now: &Cell<f64>, h: &mut Harness<'static, Word
 
 /// Merge plan step 13: the room's own reasons reach the window's texts. No document service:
 /// `no_saver`; an editor without steps: `old_peer`; switched off: `off`. Each refusal is shown
-/// once, from its outcome, and the command's own answer is "not run" with no error (Q-4).
+/// once, from its outcome (Q-4), and the command's own answer is a refusal, never `Ok` (review M-9).
 #[test]
 fn a_real_link_says_why_the_room_takes_no_steps() {
     let (mut h, relay, now) = alice_on_steps();
@@ -786,7 +786,7 @@ fn a_real_link_says_why_the_room_takes_no_steps() {
     settle_steps(&relay, &now, &mut h, &mut [&mut bob]);
     let r = h.state_mut().run("layout.orientation", json!({"value": "landscape"}));
     settle_steps(&relay, &now, &mut h, &mut [&mut bob]);
-    assert!(matches!(&r, Ok(v) if is_queued(v)), "no error of its own: {r:?}");
+    assert!(matches!(&r, Err(e) if e.ends_with("unavailable")), "refused with the failure's code, no text of its own: {r:?}");
     assert!(has_label(&h, NO_SERVICE), "no saver: the holder reads why");
     let mut saver = Peer::join(&relay, wordcraft_live::SERVICE_UID, &[craft_collab::CAP_STEP]);
     let mut old = Peer::join(&relay, "old", &[]);
