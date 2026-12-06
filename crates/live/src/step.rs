@@ -29,7 +29,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use craft_collab::{LiveDoc, LiveError};
-use serde_json::Value;
+use serde_json::{Value, json};
 use wordcraft_doc::{Document, InlineObject};
 
 use crate::extras::{self, BlobStore, Opts, Write};
@@ -246,23 +246,92 @@ impl StepRecord {
     /// file would win over it only until the next step wrote the key.
     pub fn undo(&self, now: &LiveDoc, file: &Document, opts: Opts<'_>) -> Result<Vec<Write>, &'static str> {
         let current = |k: &str| now.extra(k).and_then(|t| serde_json::from_str::<Value>(&t).ok());
-        if let Some((k, _, _)) = self.keys.iter().find(|(k, _, wrote)| current(k).as_ref() != Some(wrote)) {
-            return Err(self.conflict_kind(k));
-        }
         let mut out = Vec::with_capacity(self.keys.len());
-        for (k, was, _) in &self.keys {
-            let v = match was {
+        for (k, was, wrote) in &self.keys {
+            let was = match was {
                 Some(v) => v.clone(),
                 None => extras::value_of(file, k, opts).unwrap_or_else(|e| {
                     log::warn!("live: the file's value of {k} for an undo did not serialise: {e}");
                     Value::Null
                 }),
             };
-            out.push((k.clone(), v));
+            let cur = current(k);
+            if cur.as_ref() == Some(wrote) {
+                out.push((k.clone(), was));
+            } else if let Some(v) = cur.as_ref().and_then(|c| order_undo(k, &was, wrote, c)) {
+                // Others only added their own entries to an order key (review M-5).
+                out.push((k.clone(), v));
+            } else {
+                return Err(self.conflict_kind(k));
+            }
         }
         extras::canonical(&mut out);
         Ok(out)
     }
+}
+
+/// The lists of an order key (`num/_order`, the style sheet's `order`) that steps add their own
+/// entries to.
+fn order_fields(key: &str) -> &'static [&'static str] {
+    match key {
+        extras::NUM_ORDER => &["abstracts", "nums"],
+        extras::STYLE_DEFAULTS => &["order"],
+        _ => &[],
+    }
+}
+
+fn names(v: &Value, field: &str) -> Option<Vec<String>> {
+    match v.get(field) {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(Value::Array(a)) => a.iter().map(|x| x.as_str().map(str::to_owned)).collect(),
+        Some(_) => None,
+    }
+}
+
+/// An order key's value for an Undo (or Redo) that only other editors' entries separate from what
+/// the step wrote (review M-5): `cur` is `wrote` with entries other steps added to the lists, and
+/// nothing else changed. The step's own entries (`was` against `wrote`) go, or come back; the
+/// others stay. `None` when anything else differs, which is a real conflict.
+fn order_undo(key: &str, was: &Value, wrote: &Value, cur: &Value) -> Option<Value> {
+    let fields = order_fields(key);
+    if fields.is_empty() || !(was.is_object() && wrote.is_object() && cur.is_object()) {
+        return None;
+    }
+    let rest = |v: &Value| {
+        let mut v = v.clone();
+        for f in fields {
+            v.as_object_mut()?.remove(*f);
+        }
+        Some(v)
+    };
+    if rest(cur)? != rest(wrote)? {
+        return None;
+    }
+    let mut out = was.clone();
+    for f in fields {
+        let (was_l, wrote_l, cur_l) = (names(was, f)?, names(wrote, f)?, names(cur, f)?);
+        // What the others have in this list: entries neither the step's value nor its before has.
+        let others: Vec<&String> = cur_l.iter().filter(|n| !wrote_l.contains(n)).collect();
+        let kept: Vec<&String> = cur_l.iter().filter(|n| wrote_l.contains(n)).collect();
+        if kept.len() != wrote_l.len() || kept.iter().zip(&wrote_l).any(|(a, b)| *a != b) {
+            return None;
+        }
+        let merged: Vec<String> = if was_l.iter().all(|n| wrote_l.contains(n)) {
+            // The step added entries: its own go, in the order the others and the rest have now.
+            let own: Vec<&String> = wrote_l.iter().filter(|n| !was_l.contains(n)).collect();
+            if wrote_l.iter().filter(|n| was_l.contains(n)).ne(was_l.iter()) {
+                return None;
+            }
+            cur_l.iter().filter(|n| !own.contains(n)).cloned().collect()
+        } else if wrote_l.iter().all(|n| was_l.contains(n)) {
+            // The step took entries out (this is a Redo of an Undo): they come back, before the others'.
+            was_l.iter().cloned().chain(others.into_iter().cloned()).collect()
+        } else {
+            return None;
+        };
+        out.as_object_mut()?.insert((*f).to_owned(), json!(merged));
+    }
+    Some(out)
 }
 
 /// This editor's shared edits, newest last, as the live Undo sees them: which were steps (so

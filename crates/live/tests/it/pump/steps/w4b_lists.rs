@@ -294,18 +294,54 @@ fn a_peer_cannot_undo_my_list_and_my_undo_is_refused_after_theirs() {
     settle(&room, &mut [&mut a, &mut b, &mut saver]);
     assert_eq!(labels(&b.s.doc)[0], "1.", "Bob cannot undo Alice's list");
     assert_eq!(texts(&b.s.doc), ["One", "Two", "Three"]);
-    // Bob makes a list of his own: it writes the order key Alice's step wrote.
+    // Bob makes a list of his own: it writes the order key Alice's step wrote. Her Undo is still
+    // allowed (review M-5): it takes only her own entries out of the order.
     b.caret(2, 0);
     assert!(b.run("para.bullets", json!({})));
     settle(&room, &mut [&mut a, &mut b, &mut saver]);
     let _ = a.le.take_notices();
+    let ops = room.step_ops();
     let _ = a.run("edit.undo", json!({}));
     settle(&room, &mut [&mut a, &mut b, &mut saver]);
-    assert_eq!(a.le.take_step_failures(), vec![StepFailure::UndoConflict { kind: "lists" }], "refused, with what changed");
-    assert_eq!(labels(&b.s.doc)[0], "1.", "Alice's list stays");
+    assert!(a.le.take_step_failures().is_empty(), "allowed");
+    assert_eq!(room.step_ops(), ops + 1);
+    assert_eq!(labels(&b.s.doc)[0], "-", "Alice's list is gone");
     assert_ne!(labels(&b.s.doc)[2], "-", "Bob's list stays");
-    assert!(listed.numbering.nums.len() < b.s.doc.numbering.nums.len());
-    assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, "after the refused Undo");
+    assert_eq!(b.s.doc.numbering.nums.len(), listed.numbering.nums.len(), "only Bob's list is left beside the file's");
+    assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, "after the Undo");
+    // Redo brings hers back, and Bob's stays.
+    let _ = a.run("edit.redo", json!({}));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty(), "the Redo is allowed too");
+    assert_eq!(labels(&b.s.doc)[0], "1.");
+    assert_ne!(labels(&b.s.doc)[2], "-");
+    assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, "after the Redo");
+}
+
+/// Review M-5 (b): the same for styles: another editor's new style, in the style order key, does
+/// not refuse the Undo of my earlier one.
+#[test]
+fn undo_of_my_style_is_allowed_after_a_peer_added_another() {
+    let room = Room::new(&["One", "Two"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let names = |d: &Document| d.styles.styles.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+    assert!(a.run("styles.create", json!({"name": "Alice style"})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    // On another paragraph: the new style also applies to the selection.
+    b.caret(1, 0);
+    assert!(b.run("styles.create", json!({"name": "Bob style"})));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    let _ = a.le.take_notices();
+    let _ = a.run("edit.undo", json!({}));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty(), "allowed");
+    for (who, e) in [("alice", &a), ("bob", &b), ("saver", &saver)] {
+        assert!(!names(&e.s.doc).contains(&"Alice style".to_owned()), "{who}: Alice's style is gone");
+        assert!(names(&e.s.doc).contains(&"Bob style".to_owned()), "{who}: Bob's stays");
+    }
+    assert_eq!(a.s.doc.styles.styles.len(), b.s.doc.styles.styles.len());
+    assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, "after the Undo");
 }
 
 /// A document that already has lists (made in code, saved, opened by every peer): new lists
