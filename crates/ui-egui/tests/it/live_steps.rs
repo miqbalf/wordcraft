@@ -803,9 +803,9 @@ fn a_real_link_says_why_the_room_takes_no_steps() {
     relay.steps_off(true);
     settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
     now.set(now.get() + 10_000.0);
-    let _ = h.state_mut().run("layout.orientation", json!({"value": "landscape"}));
+    let r = h.state_mut().run("layout.orientation", json!({"value": "landscape"}));
     settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
-    assert!(has_label(&h, wordcraft_ui_egui::live::steps::OFF), "switched off: the holder reads why");
+    assert_eq!(r, Err(format!("not available: {today}")), "switched off: today's per-command text");
     assert!(!bob.s.doc.last_section.landscape, "no step ran");
 }
 
