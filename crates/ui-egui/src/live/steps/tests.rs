@@ -460,8 +460,7 @@ fn only_a_machine_that_reports_failures_takes_over_the_notice() {
 fn a_drag_during_a_pause_keeps_one_selection_entry() {
     use super::{QUEUE_CAP, Queued, StepUi, keep_drift};
     let doc = with_pids("first\nsecond");
-    let mut ui = StepUi::default();
-    ui.waiting_own = Some(0.0);
+    let mut ui = StepUi { waiting_own: Some(0.0), ..Default::default() };
     let mut sel = wordcraft_engine::Selection::caret(Pos::body(0, 0));
     ui.sel = Some(sel.clone());
     ui.queue.push_back(Queued { id: "text.insert".into(), params: json!({"text": "a"}), ime: false, anchors: Vec::new(), drift: false });
