@@ -1144,7 +1144,9 @@ impl<H: Hub> LiveEditing<H> {
         if class.is_step() && only_opens_dialog(id, params) {
             class = Class::View;
         }
-        if class.is_step() && self.editable() && !self.steps_available() && self.core.live().step_caps().is_some() {
+        // Steps off for a reason that keeps today's texts: refused below as before steps existed.
+        let todays_text = class.is_step() && self.steps_off().is_some_and(|off| crate::failure::steps_off_refusal(off, id).is_some());
+        if class.is_step() && !todays_text && self.editable() && !self.steps_available() && self.core.live().step_caps().is_some() {
             // The room said it takes no steps now: the failure is the report, worded by the
             // window with the room's reason ([`LiveEditing::steps_off`]), shown once (Q-4).
             // The call is refused, not answered as done: a script or MCP caller reads `Ok` as
@@ -2190,7 +2192,7 @@ fn refusal_text(e: &MapError) -> &'static str {
 }
 
 /// The plain-English reason a command is not offered while live.
-fn command_text(id: &str) -> &'static str {
+pub(crate) fn command_text(id: &str) -> &'static str {
     let has = |words: &[&str]| words.iter().any(|w| id.contains(w));
     if is_image(id) {
         "Images can't be added while others are editing."

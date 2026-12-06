@@ -236,3 +236,59 @@ fn a_second_own_step_command_is_counted_as_queued() {
     settle(&room, &mut [&mut a, &mut saver]);
     assert_eq!(a.le.step_queued(), 0);
 }
+
+/// Design 6.3 / rows 18-19: with steps off (switch off, no document service, no step right), a step
+/// command gives exactly the text it gave before steps existed (main 3ce6139c), on click and as the
+/// notice; nothing is reported as a step failure. Steps available: unchanged.
+#[test]
+fn a_step_command_refused_while_steps_are_off_gives_todays_per_command_text() {
+    let cases = |a: &Ed| -> Vec<(&'static str, Value, &'static str)> {
+        vec![
+            ("para.bullets", json!({}), "Bullets and numbering are locked during live editing."),
+            ("styles.modify", json!({"style": "Normal", "chr": {"bold": true}}), "This command isn't available while others are editing."),
+            (
+                "layout.pageSetup",
+                json!({"section": serde_json::to_value(&a.s.doc.last_section).unwrap()}),
+                "Page setup is locked during live editing.",
+            ),
+        ]
+    };
+    for reason in ["off", "no_saver"] {
+        let room = Room::new(&["One", "Two"]);
+        let mut a2 = room.open("alice");
+        if reason == "off" {
+            let mut saver = room.open(SERVICE_UID);
+            settle(&room, &mut [&mut a2, &mut saver]);
+            room.relay.steps_off(true);
+            settle(&room, &mut [&mut a2, &mut saver]);
+        } else {
+            // No document service in the room.
+            settle(&room, &mut [&mut a2]);
+        }
+        assert!(!a2.le.steps_available(), "{reason}: steps are off");
+        for (id, params, text) in cases(&a2) {
+            let _ = a2.le.take_notices();
+            let r = a2.le.run(&mut a2.s, id, &params);
+            assert!(matches!(&r, Err(e) if e.to_string().contains(text)), "{reason} {id}: {r:?}");
+            assert_eq!(a2.le.take_notices(), [text], "{reason} {id}: the notice");
+            assert_eq!(a2.le.take_step_failures(), vec![], "{reason} {id}: not a step failure");
+        }
+    }
+    // No right: the same text, decided by one function.
+    for id in ["para.bullets", "layout.pageSetup"] {
+        let t = wordcraft_live::steps_off_refusal(wordcraft_live::StepsOff::NoRight, id).expect("today's text");
+        assert_eq!(Some(t), wordcraft_live::steps_off_refusal(wordcraft_live::StepsOff::Off, id));
+    }
+    assert_eq!(
+        wordcraft_live::steps_off_refusal(wordcraft_live::StepsOff::NoRight, "para.bullets"),
+        Some("Bullets and numbering are locked during live editing.")
+    );
+    assert_eq!(wordcraft_live::steps_off_refusal(wordcraft_live::StepsOff::OldPeer, "para.bullets"), None, "the old-editor text stays");
+    // Steps available: unchanged (the command is queued as a step).
+    let room = Room::new(&["One", "Two"]);
+    let (mut a, mut saver) = (room.open("alice"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut saver]);
+    a.caret(0, 0);
+    let r = a.le.run(&mut a.s, "para.bullets", &json!({}));
+    assert!(r.is_ok(), "{r:?}");
+}

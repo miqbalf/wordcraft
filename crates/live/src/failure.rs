@@ -244,3 +244,11 @@ pub const STEP_REPORTED: &str = "failed";
 pub fn reported_outcome() -> serde_json::Value {
     serde_json::json!({ PENDING: true, "step": STEP_REPORTED })
 }
+
+/// While the room takes no steps for `off` (the switch is off, no document service, no step
+/// right), a step command is refused with the text it gave before steps existed: the
+/// per-command lock text (design 6.3, rows 18-19). `None` for an old editor in the room (its own
+/// text) or a reason this build does not know: those are reported as the step's failure.
+pub fn steps_off_refusal(off: StepsOff, id: &str) -> Option<&'static str> {
+    matches!(off, StepsOff::Off | StepsOff::NoRight | StepsOff::NoSaver).then(|| crate::session::command_text(id))
+}

@@ -852,13 +852,19 @@ fn steps_off_says_why() {
     assert!(!a.le.allows("layout.margins"), "greyed while the room takes none");
     let _ = a.le.take_notices();
     let r = a.le.run(&mut a.s, "layout.margins", &json!({"top": 9, "bottom": 9, "left": 9, "right": 9}));
-    assert!(matches!(&r, Err(CmdError::Disabled(code)) if code == StepFailure::Unavailable.code()), "refused, never Ok (review M-9): {r:?}");
-    assert_eq!(a.le.take_step_failures(), vec![StepFailure::Unavailable], "the host is told, through the failure only");
-    assert_eq!(a.le.take_notices(), Vec::<String>::new());
+    // Off: today's per-command text (design 6.3), as a refusal and its notice; no step failure.
+    let today = "Page setup is locked during live editing.";
+    assert!(matches!(&r, Err(CmdError::Disabled(t)) if t == today), "refused with today's text, never Ok: {r:?}");
+    assert_eq!(a.le.take_step_failures(), vec![]);
+    assert_eq!(a.le.take_notices(), [today]);
     room.relay.steps_off(false);
     let mut old = room.open_caps("old", &[], Arc::new(room.blobs.clone()));
     settle(&room, &mut [&mut a, &mut saver, &mut old]);
     assert_eq!(a.le.steps_off(), Some(StepsOff::OldPeer));
+    // An older editor in the room keeps its own text, reported as the step's failure (row 18).
+    let r = a.le.run(&mut a.s, "layout.margins", &json!({"top": 9, "bottom": 9, "left": 9, "right": 9}));
+    assert!(matches!(&r, Err(CmdError::Disabled(code)) if code == StepFailure::Unavailable.code()), "{r:?}");
+    assert_eq!(a.le.take_step_failures(), vec![StepFailure::Unavailable]);
     assert_eq!(StepFailure::Unavailable.text_key(a.le.steps_off()), StepsOff::OldPeer.text_key());
     room.relay.drop_link(old.le.hub());
     settle(&room, &mut [&mut a, &mut saver]);

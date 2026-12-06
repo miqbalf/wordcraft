@@ -786,8 +786,10 @@ fn a_real_link_says_why_the_room_takes_no_steps() {
     settle_steps(&relay, &now, &mut h, &mut [&mut bob]);
     let r = h.state_mut().run("layout.orientation", json!({"value": "landscape"}));
     settle_steps(&relay, &now, &mut h, &mut [&mut bob]);
-    assert_eq!(r, Err(NO_SERVICE.to_string()), "refused with the room's reason in words, never a raw code");
-    assert!(has_label(&h, NO_SERVICE), "no saver: the holder reads why");
+    // No document service: today's per-command text, as before steps existed (design rows 18-19).
+    let today = "Page setup is locked during live editing.";
+    assert_eq!(r, Err(format!("not available: {today}")), "refused with today's text, never a raw code");
+    assert!(has_label(&h, today), "no saver: the holder reads today's text");
     let mut saver = Peer::join(&relay, wordcraft_live::SERVICE_UID, &[craft_collab::CAP_STEP]);
     let mut old = Peer::join(&relay, "old", &[]);
     settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver, &mut old]);

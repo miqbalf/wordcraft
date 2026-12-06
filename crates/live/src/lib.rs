@@ -117,7 +117,7 @@ use wordcraft_engine::{CmdError, Session};
 /// craft-live's step machine (its answers, events, pause and holding), for a window that shows
 /// steps (lane W2's `StepLink`).
 pub use craft_live::step as machine;
-pub use failure::{STEP_REPORTED, STEP_WAITING, StepFailure, StepsOff, is_pending, pending_outcome, reported_outcome};
+pub use failure::{STEP_REPORTED, STEP_WAITING, StepFailure, StepsOff, is_pending, pending_outcome, reported_outcome, steps_off_refusal};
 pub use gate::{Class, class_of, kind_of};
 pub use map::{RECOVERED_STYLE, RECOVERED_STYLE_ID, assign_seed_pids, seed_blocks, seed_ids, write_pids};
 #[cfg(feature = "test-util")]
