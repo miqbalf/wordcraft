@@ -309,6 +309,16 @@ pub(crate) fn keep_tracking_pause(d: &mut Document, paused: bool) {
     }
 }
 
+/// Whether `id` with `params` only asks the window for a dialog and changes nothing: Page Setup
+/// without a section, Phonetic Guide without its text.
+fn only_opens_dialog(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.pageSetup" => params.get("section").is_none_or(Value::is_null),
+        "format.phonetic" => params.get("ruby").is_none(),
+        _ => false,
+    }
+}
+
 /// [`keep_tracking_pause`] for a window that is paused, or whose `settings` value (an own step,
 /// another editor's step, a resync) now has Track Changes on: it stays paused for the session
 /// and the file keeps the room's value (review C-1).
@@ -1086,6 +1096,11 @@ impl<H: Hub> LiveEditing<H> {
         // W4d: a link that needs more than the body runs as a step.
         if self.link_runs_as_step(session, id, params) {
             class = Class::Step;
+        }
+        // A command that only opens a dialog changes nothing: it runs at once, outside any step
+        // (review I-1).
+        if class.is_step() && only_opens_dialog(id, params) {
+            class = Class::View;
         }
         if class.is_step() && self.editable() && !self.steps_available() && self.core.live().step_caps().is_some() {
             // The room said it takes no steps now: the failure is the report, worded by the
@@ -1953,11 +1968,12 @@ impl<H: Hub> LiveEditing<H> {
         self.core.take_save_events()
     }
 
-    /// The file to write from a checkpoint's `state` (the saver): [`document_from_state`] on
-    /// `session`'s document, with Track Changes as the file had it, which live editing pauses.
+    /// The file to write from a checkpoint's `state` (the saver): the file as opened with the
+    /// checkpoint's `extras` over it and its body (so a key a later step wrote first is not in
+    /// it, review M-1), with Track Changes as the file had it, which live editing pauses.
     pub fn saved_document(&self, session: &Session, state: &[u8]) -> Result<Document, LiveError> {
         let live = LiveDoc::from_state(state)?;
-        let mut doc = crate::step::document_with_extras(&session.doc, &live, &*self.side.blobs);
+        let mut doc = crate::step::document_with_extras(&self.base, &live, &*self.side.blobs);
         // A step's `settings` value carries the paused window's Track Changes off: the file
         // keeps its own (C-1); `as_file` writes it on again.
         keep_tracking_pause(&mut doc, session.doc.settings.track_changes_paused);

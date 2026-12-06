@@ -636,6 +636,19 @@ fn page_setup_launcher_opens_the_dialog() {
     assert!(!launchers.contains(&"ui.dialog"), "{launchers:?}");
 }
 
+/// Opus review I-1: the Page Setup launcher and Phonetic Guide without text open their dialog
+/// through the dialog path, not as commands (which take the room's step lock while live).
+#[test]
+fn dialog_only_launchers_open_their_dialog_without_running_the_command() {
+    let mut app = crate::WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    assert_eq!(app.run("format.phonetic", json!({})).unwrap(), json!({"pending": "phonetic"}));
+    assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Phonetic { .. })));
+    app.dialog = None;
+    assert_eq!(app.run("layout.pageSetup", json!({})).unwrap(), json!({"pending": "pageSetup"}));
+    assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::PageSetup { .. })));
+    assert!(app.session.ui_requests.is_empty(), "no engine request was queued");
+}
+
 #[test]
 fn smart_art_picker_inserts_and_design_tab_follows_the_selection() {
     let mut app = crate::WordApp::new(Session::new(wordcraft_doc::Document::new()), Default::default());

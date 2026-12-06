@@ -1410,6 +1410,10 @@ fn input_dialog_other(id: &str, params: &Value) -> Option<&'static str> {
         "picture.size" if no_settings(params) => Some("pictureSize"),
         "list.define" if params.get("levels").is_none() => Some("defineList"),
         "review.trackingOptions" if no_settings(params) => Some("trackChangesOptions"),
+        // Dialog launchers: opened here, never as a command, which takes the room's step lock
+        // while live (review I-1).
+        "layout.pageSetup" if params.get("section").is_none_or(Value::is_null) => Some("pageSetup"),
+        "format.phonetic" if params.get("ruby").is_none() => Some("phonetic"),
         "review.compare" if !has_value(params, "path") && !has_value(params, "text") => Some("compare"),
         "review.combine" if !has_value(params, "path") && !has_value(params, "text") => Some("combine"),
         "review.wordCount" if no_settings(params) => Some("wordCount"),

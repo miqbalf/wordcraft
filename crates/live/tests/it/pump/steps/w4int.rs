@@ -172,3 +172,45 @@ fn tracked_only_protection_set_by_a_step_makes_the_windows_read_only() {
     assert!(!b.run("text.insert", json!({"text": "x"})));
     assert_eq!(b.le.take_notices(), [TRACKED_ONLY.to_owned()]);
 }
+
+/// Opus review I-1: a command that only opens a dialog (the Page Setup launcher, Phonetic Guide
+/// with no text) takes no step lock: no grant, nobody paused, and the dialog request is there at
+/// once, not at a later pump.
+#[test]
+fn a_command_that_only_opens_a_dialog_takes_no_step() {
+    for (id, open) in [("layout.pageSetup", "pageSetup"), ("format.phonetic", "phonetic")] {
+        let room = Room::new(&["One", "Two"]);
+        let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        assert!(a.le.class(id).is_step(), "{id} is a step command");
+        a.s.ui_requests.clear();
+        a.caret(0, 1);
+        let r = a.le.run(&mut a.s, id, &json!({}));
+        assert!(r.is_ok(), "{id}: {r:?}");
+        assert!(a.s.ui_requests.iter().any(|q| q["open"] == open), "{id}: the dialog opens in the same call: {:?}", a.s.ui_requests);
+        assert!(!room.held(), "{id}: no step lock");
+        assert!(a.le.holding().is_none(), "{id}: no step in progress");
+        b.pump();
+        assert!(b.le.take_notices().is_empty());
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        assert_eq!(room.step_ops(), 0, "{id}: no step op");
+        assert_eq!(a.le.take_step_failures(), vec![], "{id}");
+    }
+}
+
+/// Opus review M-1: the file written from a checkpoint is the file as opened with the
+/// checkpoint's `extras`, not the saver's current document: a key first written by a step ordered
+/// after the checkpoint is not in it.
+#[test]
+fn a_saved_file_leaves_out_a_key_first_written_after_the_checkpoint() {
+    let room = Room::new(&["One", "Two"]);
+    let (mut a, mut saver) = (room.open("alice"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut saver]);
+    let state = saver.le.checkpoint().unwrap();
+    let styles = |d: &Document| d.styles.styles.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+    assert!(a.run("styles.create", json!({"name": "Late style"})));
+    settle(&room, &mut [&mut a, &mut saver]);
+    assert!(styles(&saver.s.doc).contains(&"Late style".to_owned()), "the saver's window has it");
+    let saved = saver.le.saved_document(&saver.s, &state).unwrap();
+    assert!(!styles(&saved).contains(&"Late style".to_owned()), "the file at the checkpoint does not: {:?}", styles(&saved));
+}
