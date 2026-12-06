@@ -1,6 +1,7 @@
 //! W4 integration lane: tests for the follow-ups parked by the lane reviews.
 
 use super::*;
+use wordcraft_live::TRACKED_ONLY;
 
 /// The paragraph of cell (0, 0) of the body table, at the start.
 fn in_first_cell(e: &mut Ed) {
@@ -118,4 +119,56 @@ fn a_step_command_that_panics_or_fails_leaves_the_live_step_flag_clear() {
     let _ = r;
     assert!(BOOM_RAN.load(std::sync::atomic::Ordering::SeqCst), "the command ran, as a step, and panicked");
     assert!(!a.s.in_live_step(), "a panicking step command leaves the flag clear");
+}
+
+/// Opus review C-1: a step that turns Track Changes on keeps it paused in every window, so typing
+/// after it is shared untracked and never refused; the saved file has it on.
+#[test]
+fn track_changes_turned_on_by_a_step_stays_paused_while_live() {
+    let room = Room::new(&["One", "Two"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.class("review.trackChanges").is_step());
+    a.le.take_notices();
+    b.le.take_notices();
+    assert!(a.le.run(&mut a.s, "review.trackChanges", &json!({"value": true})).is_ok());
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty(), "the toggle happened");
+    for (who, e) in [("alice", &a), ("bob", &b), ("saver", &saver)] {
+        assert!(!e.s.doc.settings.track_changes, "{who}: tracking stays paused in the window");
+    }
+    // Everyone's typing, the holder's included, is shared untracked.
+    typing(&mut b, 1, " x");
+    typing(&mut a, 0, " y");
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert_eq!(texts(&a.s.doc), ["One y", "Two x"]);
+    assert_eq!(texts(&b.s.doc), ["One y", "Two x"]);
+    assert!(a.le.take_notices().is_empty() && b.le.take_notices().is_empty(), "nothing was refused");
+    assert!(a.s.doc.revisions.is_empty() && b.s.doc.revisions.is_empty());
+    // The saved file has the room's value.
+    let state = saver.le.checkpoint().unwrap();
+    let saved = saver.le.document_from_checkpoint(&state).unwrap();
+    assert!(saved.settings.track_changes, "the file tracks changes");
+    assert_eq!(texts(&saved), ["One y", "Two x"]);
+}
+
+/// Opus review C-1: the same for protection that allows only tracked changes, set by a step: the
+/// window becomes read-only with the notice, and never refuses keystroke by keystroke.
+#[test]
+fn tracked_only_protection_set_by_a_step_makes_the_windows_read_only() {
+    let room = Room::new(&["One", "Two"]);
+    let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    a.le.take_notices();
+    b.le.take_notices();
+    assert!(a.le.run(&mut a.s, "review.restrict", &json!({"mode": "trackedChanges"})).is_ok());
+    settle(&room, &mut [&mut a, &mut b, &mut saver]);
+    assert!(a.le.take_step_failures().is_empty());
+    for (who, e) in [("alice", &mut a), ("bob", &mut b)] {
+        assert!(!e.s.doc.settings.track_changes, "{who}: tracking stays paused");
+        assert!(!e.le.editable(), "{who}: read-only");
+        assert!(e.le.take_notices().contains(&TRACKED_ONLY.to_owned()), "{who} is told");
+    }
+    assert!(!b.run("text.insert", json!({"text": "x"})));
+    assert_eq!(b.le.take_notices(), [TRACKED_ONLY.to_owned()]);
 }

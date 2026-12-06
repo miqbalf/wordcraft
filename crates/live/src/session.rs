@@ -279,7 +279,7 @@ impl StepSide {
         let live_media: Vec<(String, Arc<Vec<u8>>)> =
             d.media.iter().filter(|(k, _)| !base.media.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
         extras::rebuild_outside_body(d, base, values.iter().map(|(k, v)| (k.as_str(), v)), blobs);
-        keep_tracking_pause(d, paused);
+        settle_tracking(d, paused);
         for (k, v) in live_media {
             if !values.contains_key(&format!("{}{k}", extras::MEDIA)) {
                 d.media.entry(k).or_insert(v);
@@ -307,6 +307,13 @@ pub(crate) fn keep_tracking_pause(d: &mut Document, paused: bool) {
         d.settings.track_changes = false;
         d.settings.track_changes_paused = true;
     }
+}
+
+/// [`keep_tracking_pause`] for a window that is paused, or whose `settings` value (an own step,
+/// another editor's step, a resync) now has Track Changes on: it stays paused for the session
+/// and the file keeps the room's value (review C-1).
+pub(crate) fn settle_tracking(d: &mut Document, paused: bool) {
+    keep_tracking_pause(d, paused || d.settings.track_changes);
 }
 
 /// The engine's live undo hook, with the step history kept in step: an Undo (or Redo) that
@@ -680,7 +687,7 @@ impl LiveApp<Word> for App<'_> {
                     // A `settings` value is the whole struct: the pause goes on after it (C-1).
                     let paused = d.settings.track_changes_paused;
                     missing = apply_extras(d, live, &keys, &*side.blobs);
-                    keep_tracking_pause(d, paused);
+                    settle_tracking(d, paused);
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -930,6 +937,7 @@ impl<H: Hub> LiveEditing<H> {
         });
         self.settle_history();
         self.keep_when_full();
+        self.refresh_protection(session);
         if session.document_id() == self.document {
             let _ = self.advance(session);
         }
@@ -1141,6 +1149,23 @@ impl<H: Hub> LiveEditing<H> {
         });
         self.settle_history();
         self.keep_when_full();
+        self.refresh_protection(session);
+    }
+
+    /// A `settings` value (a step's) may have turned on protection that allows only tracked
+    /// changes, or taken it off: the window is read-only while it is on, and told once (review
+    /// C-1; at the start it is read from the file).
+    fn refresh_protection(&mut self, session: &Session) {
+        if session.document_id() != self.document {
+            return;
+        }
+        let only = session.doc.settings.protection.as_deref() == Some("trackedChanges");
+        if only != self.tracked_only {
+            self.tracked_only = only;
+            if only && self.core.editable() {
+                self.core.push_notice(TRACKED_ONLY.to_owned());
+            }
+        }
     }
 
     /// Too much waits to be sent ([`Live::buffer_full`]): new edits are refused until it has
@@ -1714,6 +1739,10 @@ impl<H: Hub> LiveEditing<H> {
                 let v = step_values(&before, &session.doc, &command, &self.map.file_media, &*self.side.blobs, max);
                 (command, v)
             });
+            // The command may have turned Track Changes on (its value is in `values`): the window
+            // stays paused (review C-1).
+            let paused = session.doc.settings.track_changes_paused;
+            settle_tracking(&mut session.doc, paused);
             self.side.run = Some(StepRun { kind, max, failure: None, record: None, values });
             let sent = self.core.step_flush(
                 &mut App {
@@ -1733,6 +1762,7 @@ impl<H: Hub> LiveEditing<H> {
             let (record, failure) = run.map_or((None, None), |r| (r.record, r.failure));
             (r, self.settle_send(sent, record, failure, None))
         };
+        self.refresh_protection(session);
         match outcome {
             Ok(true) => {
                 if let Some(d) = self.step.as_mut() {
@@ -2047,7 +2077,7 @@ impl<H: Hub> LiveEditing<H> {
         if session.document_id() == self.document {
             session.doc.set_media_keyer(None);
             // The file's Track Changes, paused while live, is on again.
-            if self.tracking_paused {
+            if self.tracking_paused || session.doc.settings.track_changes_paused {
                 session.doc.settings.track_changes = true;
                 session.doc.settings.track_changes_paused = false;
             }
