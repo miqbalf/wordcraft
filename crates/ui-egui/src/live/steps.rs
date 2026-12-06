@@ -1397,6 +1397,11 @@ impl WordApp {
     ///   was placed.
     /// - What was left out, or refused when it ran, is told once.
     fn finish_steps(&mut self, out: Outcome) {
+        // A dialog an own step command asked for (it ran at a pump, not in an `execute` call that
+        // would have shown it) opens now, not at the next key or click (review I-1).
+        for req in std::mem::take(&mut self.session.ui_requests) {
+            self.handle_request(&req);
+        }
         for n in out.notices {
             log::info!("live: notice shown: {n}");
             self.status_long(n);

@@ -446,7 +446,7 @@ impl WordApp {
         let why = match &mut self.live {
             // Refuses without running, with the reason as a notice for the next frame.
             Some(LiveMode::Linked(link)) if !saves_the_file(id) => {
-                return Some(link.editing.run(&mut self.session, id, params).map_err(|e| e.to_string()));
+                return Some(link.editing.run(&mut self.session, id, params).map_err(|e| run_error(&link.editing, e)));
             }
             Some(LiveMode::Linked(_)) if saves => tl!(SAVED_FOR_YOU),
             Some(LiveMode::Linked(_)) if unsaved_live => tl!(NOT_SAVING),
@@ -469,7 +469,7 @@ impl WordApp {
                 link.editing.flush(&mut self.session);
                 r.map_err(|e| e.to_string())
             }
-            Some(LiveMode::Linked(link)) => link.editing.run(&mut self.session, id, params).map_err(|e| e.to_string()),
+            Some(LiveMode::Linked(link)) => link.editing.run(&mut self.session, id, params).map_err(|e| run_error(&link.editing, e)),
             _ if ime => self.session.run_ime(id, params).map_err(|e| e.to_string()),
             _ => self.session.run(id, params).map_err(|e| e.to_string()),
         }
@@ -723,6 +723,17 @@ pub(crate) fn paint_carets(app: &mut WordApp, ui: &mut Ui, painter: &egui::Paint
         let label = i18n::fmt_plain(tl!("{name}'s cursor"), &[("name", &name)]);
         let resp = ui.interact(hit, ui.scope_id().with(("live_caret", id)), Sense::hover());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Caret, true, &label));
+    }
+}
+
+/// What a refused `LiveEditing::run` says: a step refused because the room takes none reads as the
+/// window's own text with the room's reason (off, old_peer, no_saver, no_right), never the raw code.
+fn run_error<H: craft_collab::Hub>(editing: &wordcraft_live::LiveEditing<H>, e: wordcraft_engine::CmdError) -> String {
+    match &e {
+        wordcraft_engine::CmdError::Disabled(code) if code == wordcraft_live::StepFailure::Unavailable.code() => {
+            steps::failure_text(wordcraft_live::StepFailure::Unavailable, editing.steps_off())
+        }
+        _ => e.to_string(),
     }
 }
 

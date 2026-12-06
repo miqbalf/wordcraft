@@ -201,7 +201,14 @@ pub fn document_with_extras(base: &Document, live: &LiveDoc, blobs: &dyn BlobSto
 /// undo as well).
 pub fn write_step(live: &mut LiveDoc, kind: &'static str, writes: &[Write], body: bool) -> Result<(Vec<u8>, StepRecord), LiveError> {
     let prior = |k: &str| live.extra(k).and_then(|t| serde_json::from_str(&t).ok());
-    let record = StepRecord { kind, body, steps: 0, keys: writes.iter().map(|(k, v)| (k.clone(), prior(k), v.clone())).collect(), refs: Vec::new() };
+    let record = StepRecord {
+        kind,
+        body,
+        steps: 0,
+        keys: writes.iter().map(|(k, v)| (k.clone(), prior(k), v.clone())).collect(),
+        refs: Vec::new(),
+        touched: Vec::new(),
+    };
     let update = if writes.is_empty() { Vec::new() } else { set_extras(live, writes)? };
     Ok((update, record))
 }
@@ -234,6 +241,11 @@ pub struct StepRecord {
     /// paragraphs without an id show it than did.
     pub refs: Vec<(u32, Vec<u64>, usize)>,
     // W4b end.
+    /// The top-level paragraphs (shared id) the step's body ops changed, each as the replica held
+    /// it right after the step (after an Undo: right after it). A relaxed Undo (another editor's
+    /// entries in an order key) is refused when any of them changed since, so the replica's own
+    /// undo never finds its edit overwritten (review M-5, fix round 1).
+    pub touched: Vec<(u64, craft_collab::SeedBlock)>,
 }
 
 impl StepRecord {
@@ -258,7 +270,7 @@ impl StepRecord {
             let cur = current(k);
             if cur.as_ref() == Some(wrote) {
                 out.push((k.clone(), was));
-            } else if let Some(v) = cur.as_ref().and_then(|c| order_undo(k, &was, wrote, c)) {
+            } else if let Some(v) = cur.as_ref().filter(|_| self.body_unchanged(now)).and_then(|c| order_undo(k, &was, wrote, c)) {
                 // Others only added their own entries to an order key (review M-5).
                 out.push((k.clone(), v));
             } else {
@@ -267,6 +279,18 @@ impl StepRecord {
         }
         extras::canonical(&mut out);
         Ok(out)
+    }
+}
+
+impl StepRecord {
+    /// Whether every paragraph the step's body ops changed is still as the step left it.
+    fn body_unchanged(&self, now: &LiveDoc) -> bool {
+        self.touched.iter().all(|(pid, was)| now.block(*pid).as_ref() == Some(was))
+    }
+
+    /// Fingerprint the paragraphs `pids` of `live` as they are now (see [`StepRecord::touched`]).
+    pub fn fingerprints(live: &LiveDoc, pids: impl IntoIterator<Item = u64>) -> Vec<(u64, craft_collab::SeedBlock)> {
+        pids.into_iter().filter_map(|pid| live.block(pid).map(|b| (pid, b))).collect()
     }
 }
 
@@ -401,6 +425,14 @@ impl StepHistory {
         }
         done
     }
+    /// After an Undo (Redo) went through: the record now on top of the Redo (Undo) stack gets the
+    /// paragraphs as they are now, for its way back.
+    pub fn retouch(&mut self, on_redo: bool, touched: Vec<(u64, craft_collab::SeedBlock)>) {
+        let stack = if on_redo { &mut self.redo } else { &mut self.undo };
+        if let Some(Some(r)) = stack.last_mut() {
+            r.touched = touched;
+        }
+    }
     /// Whether an Undo or Redo is in flight.
     pub fn in_flight(&self) -> bool {
         self.flight.is_some()
@@ -420,6 +452,7 @@ impl StepRecord {
             body: self.body,
             steps: self.steps,
             refs: self.refs,
+            touched: self.touched,
             keys: self
                 .keys
                 .into_iter()

@@ -344,6 +344,36 @@ fn undo_of_my_style_is_allowed_after_a_peer_added_another() {
     assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, "after the Undo");
 }
 
+/// Review M-5 edge (fix round 1): when the other editor's step also changed the paragraph mine
+/// changed, the relaxed Undo is refused (as a conflict), so the replica's own undo never finds its
+/// edit overwritten. Everyone converges and nothing is sent.
+#[test]
+fn undo_is_refused_when_a_peers_step_changed_the_same_paragraph() {
+    for (first, second, kind) in [("styles.create", json!({"name": "Alice style"}), "styles"), ("para.bullets", json!({}), "lists")] {
+        let room = Room::new(&["One", "Two"]);
+        let (mut a, mut b, mut saver) = (room.open("alice"), room.open("bob"), room.open(SERVICE_UID));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        a.caret(0, 0);
+        assert!(a.run(first, if first == "styles.create" { second.clone() } else { json!({}) }));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        // Bob's step is on the same paragraph and adds its own entry to the order key.
+        b.caret(0, 0);
+        if first == "styles.create" {
+            assert!(b.run("styles.create", json!({"name": "Bob style"})));
+        } else {
+            assert!(b.run("para.numbering", json!({})));
+        }
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        let _ = a.le.take_notices();
+        let ops = room.step_ops();
+        let _ = a.run("edit.undo", json!({}));
+        settle(&room, &mut [&mut a, &mut b, &mut saver]);
+        assert_eq!(room.step_ops(), ops, "{first}: nothing was sent");
+        assert_eq!(a.le.take_step_failures(), vec![StepFailure::UndoConflict { kind }], "{first}: refused");
+        assert_numbering_same(&mut [&mut a, &mut b, &mut saver], 2, first);
+    }
+}
+
 /// A document that already has lists (made in code, saved, opened by every peer): new lists
 /// join or follow the file's, and the file's own lists keep their ids, on every peer.
 #[test]

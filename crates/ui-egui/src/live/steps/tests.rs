@@ -517,3 +517,14 @@ fn a_failure_keeps_the_wait_while_another_own_step_is_pending() {
         assert!(ui.waiting_own.is_none(), "repeated {repeated}: nothing waits any more");
     }
 }
+
+/// Opus review I-1 (belt and braces): a dialog request left by a step command that ran at a pump
+/// opens when the steps are finished, not at the next command.
+#[test]
+fn a_dialog_request_left_by_a_step_opens_when_the_step_finishes() {
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(Document::new()), crate::Services::default());
+    app.session.ui_requests.push(json!({"open": "pageSetup"}));
+    app.finish_steps(super::Outcome::default());
+    assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::PageSetup { .. })));
+    assert!(app.session.ui_requests.is_empty());
+}

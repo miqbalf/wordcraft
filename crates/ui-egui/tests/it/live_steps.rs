@@ -786,7 +786,7 @@ fn a_real_link_says_why_the_room_takes_no_steps() {
     settle_steps(&relay, &now, &mut h, &mut [&mut bob]);
     let r = h.state_mut().run("layout.orientation", json!({"value": "landscape"}));
     settle_steps(&relay, &now, &mut h, &mut [&mut bob]);
-    assert!(matches!(&r, Err(e) if e.ends_with("unavailable")), "refused with the failure's code, no text of its own: {r:?}");
+    assert_eq!(r, Err(NO_SERVICE.to_string()), "refused with the room's reason in words, never a raw code");
     assert!(has_label(&h, NO_SERVICE), "no saver: the holder reads why");
     let mut saver = Peer::join(&relay, wordcraft_live::SERVICE_UID, &[craft_collab::CAP_STEP]);
     let mut old = Peer::join(&relay, "old", &[]);
@@ -794,7 +794,8 @@ fn a_real_link_says_why_the_room_takes_no_steps() {
     // A while later: the same failure again is shown again (W2 shows a repeat within its
     // announce gap once).
     now.set(now.get() + 10_000.0);
-    let _ = h.state_mut().run("layout.orientation", json!({"value": "landscape"}));
+    let r = h.state_mut().run("layout.orientation", json!({"value": "landscape"}));
+    assert_eq!(r, Err(wordcraft_ui_egui::live::steps::OLD_CLIENT.to_string()), "the old editor's reason, in words");
     settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver, &mut old]);
     assert!(has_label(&h, wordcraft_ui_egui::live::steps::OLD_CLIENT), "an old editor: the holder reads why");
     relay.drop_link(old.le.hub());

@@ -309,6 +309,22 @@ pub(crate) fn keep_tracking_pause(d: &mut Document, paused: bool) {
     }
 }
 
+/// The shared ids of the top-level paragraphs a step changed or made: in `after` with another
+/// content than in `before`, or newly numbered (`new`).
+fn touched_pids(before: &Document, after: &Document, new: &[(usize, u64)]) -> Vec<u64> {
+    let was: std::collections::HashMap<u64, &std::sync::Arc<wordcraft_doc::Block>> =
+        before.body.iter().filter_map(|b| b.as_para().filter(|p| p.pid != 0).map(|p| (p.pid, b))).collect();
+    let mut out: Vec<u64> = after
+        .body
+        .iter()
+        .filter_map(|b| b.as_para().filter(|p| p.pid != 0).and_then(|p| (was.get(&p.pid).is_none_or(|w| **w != *b)).then_some(p.pid)))
+        .collect();
+    out.extend(new.iter().map(|(_, id)| *id));
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Whether `id` with `params` only asks the window for a dialog and changes nothing: Page Setup
 /// without a section, Phonetic Guide without its text.
 fn only_opens_dialog(id: &str, params: &Value) -> bool {
@@ -607,6 +623,7 @@ impl App<'_> {
                 // W4b begin
                 record.refs = crate::step::step_list_refs(&writes, after, &body.pids);
                 // W4b end.
+                record.touched = StepRecord::fingerprints(live, touched_pids(before, after, &body.pids));
                 if !update.is_empty() {
                     updates.push(update);
                 }
@@ -1906,6 +1923,13 @@ impl<H: Hub> LiveEditing<H> {
         };
         self.settle_history();
         let outcome = self.settle_send(sent, None, None, Some((redo, writes)));
+        if matches!(outcome, Ok(true)) && !record.touched.is_empty() {
+            // The record is on the other stack now: its paragraphs as they are after this Undo.
+            if let Some(live) = self.core.live().doc() {
+                let now = StepRecord::fingerprints(live, record.touched.iter().map(|(pid, _)| *pid));
+                hist(&self.side.history).hist.retouch(!redo, now);
+            }
+        }
         match outcome {
             Ok(true) => (Ok(json!({"step": "undone"})), outcome),
             Ok(false) => (Ok(Value::Null), outcome),
