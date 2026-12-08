@@ -1184,7 +1184,7 @@ source = "git+https://github.com/miqbalf/craft-libs?rev=394bcb59070393c37b0d2aef
 [[package]]
 name = "craft-collab"
 version = "0.1.0"
-source = "git+https://github.com/miqbalf/collab-craft?rev=205fb6d33806f75263a7ca07e42df011fb19901d#205fb6d33806f75263a7ca07e42df011fb19901d"
+source = "git+https://github.com/miqbalf/collab-craft?rev=f1ab24e2a407509f4d88f96413c059416d7bfa4d#f1ab24e2a407509f4d88f96413c059416d7bfa4d"
 dependencies = [
  "base64 0.23.1",
  "js-sys",
@@ -1390,7 +1390,7 @@ dependencies = [
 [[package]]
 name = "craft-live"
 version = "0.1.0"
-source = "git+https://github.com/miqbalf/collab-craft?rev=205fb6d33806f75263a7ca07e42df011fb19901d#205fb6d33806f75263a7ca07e42df011fb19901d"
+source = "git+https://github.com/miqbalf/collab-craft?rev=f1ab24e2a407509f4d88f96413c059416d7bfa4d#f1ab24e2a407509f4d88f96413c059416d7bfa4d"
 dependencies = [
  "craft-collab",
  "log",
@@ -1400,7 +1400,7 @@ dependencies = [
 [[package]]
 name = "craft-live-worker"
 version = "0.1.0"
-source = "git+https://github.com/miqbalf/collab-craft?rev=205fb6d33806f75263a7ca07e42df011fb19901d#205fb6d33806f75263a7ca07e42df011fb19901d"
+source = "git+https://github.com/miqbalf/collab-craft?rev=f1ab24e2a407509f4d88f96413c059416d7bfa4d#f1ab24e2a407509f4d88f96413c059416d7bfa4d"
 dependencies = [
  "axum",
  "base64 0.23.1",
