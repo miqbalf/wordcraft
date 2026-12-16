@@ -28,7 +28,7 @@ mod state;
 pub(crate) use comments::comment_draft;
 use comments::comments;
 pub(crate) use comments::{
-    COMMENT_ROWS, CommentDrafts, comment_editor, commit_comment, commit_reply, flush_comment_drafts, has_comment_drafts, reply_editor,
+    COMMENT_ROWS, CommentDrafts, comment_editor, commit_comment, commit_reply, flush_comment_drafts, has_comment_drafts, reply_editor, set_draft, set_reply,
 };
 use host::Content;
 #[cfg(test)]

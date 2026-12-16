@@ -1,4 +1,5 @@
 use super::{BTreeMap, StoryRef, Stroke, Tokens, Ui, Value, WordApp, json, regular, semibold};
+use crate::mention::Field;
 
 /// Draws the Comments pane: New Comment and scrollable comment and reply cards with edit, go-to,
 /// reply, resolve or reopen, and delete actions.
@@ -6,6 +7,7 @@ pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
     if crate::widgets::icon_text_button(ui, "newComment", tl!("New Comment"), regular(12.5)).clicked() {
         let _ = app.run("review.newComment", json!({"text": ""}));
     }
+    mention_notices(app, ui);
     ui.separator();
     let list = app.session.run("review.comments", &json!({})).unwrap_or_default();
     let t = Tokens::get(ui.ctx());
@@ -16,7 +18,7 @@ pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
             let id = c.get("id").and_then(Value::as_u64).unwrap_or(0);
             let reply = c.get("parent").is_some_and(|p| !p.is_null());
             let when = u32::try_from(id).ok().and_then(|i| app.session.doc.comments.get(&i)).map(crate::local_time::comment_time).unwrap_or_default();
-            egui::Frame::NONE.fill(t.input).stroke(Stroke::new(1.0, t.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
+            let card = egui::Frame::NONE.fill(t.input).stroke(Stroke::new(1.0, t.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if reply {
                     ui.add_space(0.0);
@@ -58,9 +60,51 @@ pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
                     }
                 }
             });
+            // The comment a mention's link opened (`focusComment`).
+            if app.mentions.scroll_to == Some(id as u32) {
+                app.mentions.scroll_to = None;
+                card.response.scroll_to_me(Some(egui::Align::Center));
+            }
             ui.add_space(6.0);
         }
     });
+}
+
+/// The mention questions ("<name> can't open this file", with Share and mention and Cancel) and
+/// the latest mention results, above the comments.
+fn mention_notices(app: &mut WordApp, ui: &mut Ui) {
+    use crate::mention::{CANCEL, CANT_OPEN, SHARE_AND_MENTION};
+    if app.mentions.prompts.is_empty() && app.mentions.notes.is_empty() {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let mut share = None;
+    let mut cancel = None;
+    for (i, p) in app.mentions.prompts.iter().enumerate() {
+        egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.border_strong)).corner_radius(6).inner_margin(8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for m in &p.people {
+                ui.label(egui::RichText::new(crate::i18n::fmt(tl!(CANT_OPEN), &[("name", &m.label)])).color(t.text));
+            }
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!p.busy, egui::Button::new(tl!(SHARE_AND_MENTION))).clicked() {
+                    share = Some(i);
+                }
+                if ui.add_enabled(!p.busy, egui::Button::new(tl!(CANCEL))).clicked() {
+                    cancel = Some(i);
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+    for note in &app.mentions.notes {
+        ui.label(egui::RichText::new(note).small().color(t.text_dim));
+    }
+    if let Some(i) = share {
+        app.mention_share(i);
+    } else if let Some(i) = cancel {
+        app.mention_cancel(i);
+    }
 }
 
 /// What has been typed in comment and reply fields but not yet written to the document (#1348).
@@ -98,6 +142,16 @@ pub(crate) fn comment_draft(app: &WordApp, id: u32) -> Option<String> {
     if d.document == app.session.document_id() { d.edits.get(&id).cloned() } else { None }
 }
 
+/// Comment `id`'s field holds `text`, as if typed.
+pub(crate) fn set_draft(app: &mut WordApp, id: u32, text: &str) {
+    drafts(app).edits.insert(id, text.to_string());
+}
+
+/// The reply field under comment `id` holds `text`, as if typed.
+pub(crate) fn set_reply(app: &mut WordApp, id: u32, text: &str) {
+    drafts(app).replies.insert(id, text.to_string());
+}
+
 /// Whether the open document has a comment or reply draft not yet written to it (typed, or
 /// kept after the document refused it): closing the page would lose it.
 pub(crate) fn has_comment_drafts(app: &WordApp) -> bool {
@@ -112,7 +166,8 @@ fn drafts(app: &mut WordApp) -> &mut CommentDrafts {
 
 /// A comment's text, editable in place (the Comments pane and the balloons). Typing stays in a
 /// draft until the field loses focus; then [`commit_comment`] writes it back with one
-/// `review.editComment`, so each editing session is one undo step.
+/// `review.editComment`, so each editing session is one undo step. With the host's mentions on,
+/// `@` opens the people picker ([`crate::mention`]).
 pub(crate) fn comment_editor(app: &mut WordApp, ui: &mut Ui, id: u32, font: Option<egui::FontId>, focus: bool) {
     let Some(part) = app.session.doc.comments.get(&id).map(|c| c.part) else { return };
     let draft = drafts(app).edits.get(&id).cloned();
@@ -120,6 +175,8 @@ pub(crate) fn comment_editor(app: &mut WordApp, ui: &mut Ui, id: u32, font: Opti
     // Read-only where comments can't change (a protected document), so nothing is typed in vain.
     let editable = crate::widgets::enabled(app, "review.editComment");
     let field = field_id(app, ui, "comment_edit", id);
+    let key = Field::Edit(id);
+    let keyed = picker_keys(app, ui, field, key);
     let mut edit = egui::TextEdit::multiline(&mut text)
         .id(field)
         .interactive(editable)
@@ -134,17 +191,142 @@ pub(crate) fn comment_editor(app: &mut WordApp, ui: &mut Ui, id: u32, font: Opti
         r.request_focus();
     }
     if r.changed() {
-        drafts(app).edits.insert(id, text);
+        drafts(app).edits.insert(id, text.clone());
     }
-    if r.lost_focus() {
+    let chosen = keyed.or_else(|| picker_rows(app, ui, key));
+    if let Some(row) = chosen {
+        if choose(app, ui, field, key, &mut text, row) {
+            drafts(app).edits.insert(id, text);
+        }
+        return;
+    }
+    if r.has_focus() {
+        typed(app, ui, field, key, &text);
+    }
+    if r.lost_focus() && !over_picker(app, ui) {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             // Escape throws the draft away: the field shows the comment's text again.
             drafts(app).edits.remove(&id);
+            app.mention_committed(key, false, id);
         } else {
             // A refusal is on the status line, and the draft stays in the field.
             let _ = commit_comment(app, id);
         }
     }
+}
+
+/// The picker's keys, taken before the field sees them while its list shows: Up and Down move,
+/// Enter picks (the row), Escape closes the list and keeps the field focused.
+fn picker_keys(app: &mut WordApp, ui: &mut Ui, field: egui::Id, key: Field) -> Option<usize> {
+    if !app.mention_picking(key) || !ui.memory(|m| m.has_focus(field)) {
+        return None;
+    }
+    let none = egui::Modifiers::NONE;
+    let (down, up, enter, escape) = ui.input_mut(|i| {
+        (
+            i.consume_key(none, egui::Key::ArrowDown),
+            i.consume_key(none, egui::Key::ArrowUp),
+            i.consume_key(none, egui::Key::Enter),
+            i.consume_key(none, egui::Key::Escape),
+        )
+    });
+    if down {
+        app.mention_move(1);
+    }
+    if up {
+        app.mention_move(-1);
+    }
+    if escape {
+        app.mention_close();
+    }
+    let p = &app.mentions.picker;
+    (enter && !p.rows.is_empty()).then_some(p.selected)
+}
+
+/// The text or caret of a focused field may have changed: the picker follows it.
+fn typed(app: &mut WordApp, ui: &Ui, field: egui::Id, key: Field, text: &str) {
+    if !app.mentions_on() {
+        return;
+    }
+    let caret = egui::TextEdit::load_state(ui.ctx(), field).and_then(|s| s.cursor.char_range()).map(|r| usize::from(r.primary.index));
+    let Some(caret) = caret else { return };
+    app.mention_typed(key, text, caret, crate::clock::now_ms());
+}
+
+/// Puts row `row` into the field's `text` and gives the field back its focus, with the caret
+/// after the name. False when nothing changed.
+fn choose(app: &mut WordApp, ui: &Ui, field: egui::Id, key: Field, text: &mut String, row: usize) -> bool {
+    let Some((new, caret)) = app.mention_choose(key, text, row) else { return false };
+    *text = new;
+    let ctx = ui.ctx();
+    let mut state = egui::TextEdit::load_state(ctx, field).unwrap_or_default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
+    state.store(ctx, field);
+    ctx.memory_mut(|m| m.request_focus(field));
+    true
+}
+
+/// Whether the pointer is on the picker's list: a click there takes the focus from the field
+/// only to pick a row, so the draft is not written yet.
+fn over_picker(app: &WordApp, ui: &Ui) -> bool {
+    let area = app.mentions.picker.area;
+    ui.input(|i| i.pointer.interact_pos()).zip(area).is_some_and(|(p, a)| a.contains(p))
+}
+
+/// The picker's list under the field it belongs to; returns the row clicked.
+fn picker_rows(app: &mut WordApp, ui: &mut Ui, key: Field) -> Option<usize> {
+    if !app.mention_picking(key) {
+        if app.mentions.picker.field == Some(key) {
+            app.mentions.picker.area = None;
+        }
+        return None;
+    }
+    let t = Tokens::get(ui.ctx());
+    let picker = app.mentions.picker.clone();
+    let mut chosen = None;
+    let shown = egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.border_strong)).corner_radius(4).inner_margin(4).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(egui::RichText::new(tl!(crate::mention::MENTION_LIST)).small().color(t.text_dim));
+        if picker.rows.is_empty() {
+            let why = if picker.failed { tl!(crate::mention::SEARCH_FAILED) } else { tl!(crate::mention::NO_PEOPLE) };
+            ui.label(egui::RichText::new(why).color(t.text_dim));
+        }
+        for (i, p) in picker.rows.iter().enumerate() {
+            let selected = i == picker.selected;
+            let r = person_row(ui, &t, p, selected);
+            if r.clicked() {
+                chosen = Some(i);
+            }
+            if selected && picker.rows.len() > 1 {
+                r.scroll_to_me(None);
+            }
+        }
+    });
+    app.mentions.picker.area = Some(shown.response.rect);
+    chosen
+}
+
+/// One person in the picker. A Nextcloud account shows its name and "Nextcloud user"; an email
+/// row shows the address in italics with "Email address"; someone who can't open the file yet
+/// says so in words.
+fn person_row(ui: &mut Ui, t: &Tokens, p: &crate::mention::Person, selected: bool) -> egui::Response {
+    use crate::mention::{CANT_OPEN_YET, EMAIL_ADDRESS, NEXTCLOUD_USER};
+    use wordcraft_engine::mention::MentionKind;
+    let (name, detail) = match p.kind {
+        MentionKind::User => (egui::RichText::new(&p.label).font(semibold(12.5)), tl!(NEXTCLOUD_USER).to_string()),
+        MentionKind::Email => {
+            let detail = if p.label != p.id { format!("{} · {}", p.id, tl!(EMAIL_ADDRESS)) } else { tl!(EMAIL_ADDRESS).to_string() };
+            (egui::RichText::new(&p.label).font(regular(12.5)).italics(), detail)
+        }
+    };
+    let mut job = egui::text::LayoutJob::default();
+    name.append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
+    let mut rest = format!("  {detail}");
+    if !p.access {
+        rest.push_str(&format!(" · {}", tl!(CANT_OPEN_YET)));
+    }
+    egui::RichText::new(rest).small().color(t.text_dim).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
+    ui.selectable_label(selected, job)
 }
 
 /// Lines of a comment's text that its card or balloon shows; longer text scrolls in its field and
@@ -170,15 +352,23 @@ fn field_id(app: &WordApp, ui: &Ui, kind: &str, id: u32) -> egui::Id {
 }
 
 /// Write a comment's draft text back, when it has one that differs from the comment. The draft
-/// is dropped once written (or when there is nothing to write); a refused edit keeps it.
+/// is dropped once written (or when there is nothing to write); a refused edit keeps it. People
+/// picked in the draft go with it as `mentions`.
 pub(crate) fn commit_comment(app: &mut WordApp, id: u32) -> Result<(), String> {
     let Some(text) = drafts(app).edits.get(&id).cloned() else { return Ok(()) };
+    let mut written = false;
     if let Some(part) = app.session.doc.comments.get(&id).map(|c| c.part)
         && text != app.session.doc.plain_text(StoryRef::Part(part))
     {
-        app.run("review.editComment", json!({"id": id, "text": text}))?;
+        let mut params = json!({"id": id, "text": text});
+        if let Some(m) = app.mention_list_for(Field::Edit(id), &text) {
+            params["mentions"] = json!(m);
+        }
+        app.run("review.editComment", params)?;
+        written = true;
     }
     drafts(app).edits.remove(&id);
+    app.mention_committed(Field::Edit(id), written, id);
     Ok(())
 }
 
@@ -197,6 +387,8 @@ pub(crate) fn reply_editor(app: &mut WordApp, ui: &mut Ui, id: u32, font: Option
     let mut text = drafts(app).replies.get(&id).cloned().unwrap_or_default();
     let editable = crate::widgets::enabled(app, "review.reply");
     let field = field_id(app, ui, "comment_reply", id);
+    let key = Field::Reply(id);
+    let keyed = picker_keys(app, ui, field, key);
     let mut edit = egui::TextEdit::multiline(&mut text)
         .id(field)
         .interactive(editable)
@@ -211,25 +403,47 @@ pub(crate) fn reply_editor(app: &mut WordApp, ui: &mut Ui, id: u32, font: Option
         r.request_focus();
     }
     if r.changed() {
-        drafts(app).replies.insert(id, text);
+        drafts(app).replies.insert(id, text.clone());
+    }
+    let chosen = keyed.or_else(|| picker_rows(app, ui, key));
+    if let Some(row) = chosen {
+        if choose(app, ui, field, key, &mut text, row) {
+            drafts(app).replies.insert(id, text);
+        }
+        return false;
+    }
+    if r.has_focus() {
+        typed(app, ui, field, key, &text);
+    }
+    if r.lost_focus() && over_picker(app, ui) {
+        return false;
     }
     if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         // Escape throws the reply away and closes the field.
         drafts(app).replies.remove(&id);
+        app.mention_committed(key, false, id);
         return true;
     }
     r.lost_focus() && commit_reply(app, id).is_ok()
 }
 
 /// Post a pending reply draft to comment `id` (nothing when there is none or it is blank). The
-/// draft is dropped once posted; a refused reply keeps it.
+/// draft is dropped once posted; a refused reply keeps it. People picked in the draft go with it.
 pub(crate) fn commit_reply(app: &mut WordApp, id: u32) -> Result<(), String> {
     let Some(text) = drafts(app).replies.get(&id).cloned() else { return Ok(()) };
+    let mut written = None;
     if !text.trim().is_empty() && app.session.doc.comments.contains_key(&id) {
         let root = thread_root(app, id);
-        app.run("review.reply", json!({"id": root, "text": text.trim_end()}))?;
+        let text = text.trim_end();
+        let mut params = json!({"id": root, "text": text});
+        if let Some(m) = app.mention_list_for(Field::Reply(id), text) {
+            params["mentions"] = json!(m);
+        }
+        app.run("review.reply", params)?;
+        written = Some(root);
     }
     drafts(app).replies.remove(&id);
+    app.mention_committed(Field::Reply(id), written.is_some(), written.unwrap_or(id));
     Ok(())
 }
 

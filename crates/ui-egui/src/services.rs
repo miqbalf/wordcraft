@@ -65,6 +65,9 @@ pub struct Services {
     /// Web, hosted (`?host=parent`): the page's grammar check and AI help ([`assist`]). The desktop
     /// app sets none, and everything stays off and hidden there.
     pub assist: Option<assist::AssistHost>,
+    /// Web, hosted (`?host=parent`): the page finds and notifies people named in comments
+    /// ([`crate::mention`]). Without it `@` is plain text.
+    pub mentions: Option<crate::mention::MentionHost>,
     /// Web, hosted (`?host=parent`): the document the page sends, kept apart from [`Self::inbox`]
     /// (the picker and drops), which may not open documents while hosted.
     pub host_open: Option<Inbox>,

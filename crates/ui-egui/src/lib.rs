@@ -40,6 +40,7 @@ macro_rules! tl {
 pub mod a11y;
 pub mod a11y_pane;
 pub mod assist;
+pub mod mention;
 mod assist_dialog;
 pub mod async_saves;
 pub mod autoscroll;
@@ -782,6 +783,8 @@ pub struct WordApp {
     pub(crate) font_notice_seen: Vec<u64>,
     /// The state of the host's grammar and AI help ([`assist`]).
     pub(crate) assist: assist::AssistState,
+    /// Comment @mentions through the host page ([`mention`]).
+    pub(crate) mentions: mention::MentionState,
     /// Whether that box comes up by itself ([`WordApp::tell_about_font_downloads`]).
     pub(crate) font_notices: bool,
     /// Web: a host page has offered fonts that are still being fetched ([`WordApp::host_fonts_coming`]):

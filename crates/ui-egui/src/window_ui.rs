@@ -274,6 +274,7 @@ impl WordApp {
             opening_from_host: _,
             host_document: _,
             assist: _,
+            mentions: _,
         } = self;
         let UiState {
             // App-wide: preferences, recent lists, and the settings the session owns while
