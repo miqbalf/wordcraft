@@ -59,10 +59,13 @@ pub const NOT_MENTIONED: &str = "{names} won't be told about your comment.";
 pub const NO_SHARE_RIGHT: &str = "you can't share this file";
 pub const MAIL_SHARE_OFF: &str = "sharing by email is off on this server";
 pub const SHARE_FAILED: &str = "sharing didn't work";
-pub const PASSWORD_REQUIRED: &str = "this server needs a password on shares, so share it from the Share panel";
 pub const ERR_SESSION: &str = "your session ended, reload the page to sign in again";
 pub const OTHER_REASON: &str = "the server refused";
 pub const ITS_YOU: &str = "You don't need to mention yourself.";
+pub const NO_EMAIL: &str = "{name} was told in Nextcloud, but the email didn't go out.";
+pub const EMAIL_NOT_SENT: &str = "The email to {name} didn't go out. Mention them again to retry.";
+pub const TOLD_ENOUGH: &str = "{name} has been told about this file many times today, so not again for now.";
+pub const NEEDS_PASSWORD: &str = "Couldn't share the file with {name}: shares on this server need a password, so share it from the Share panel.";
 pub const ALREADY_TOLD: &str = "{name} was already told about this comment.";
 pub const NOT_FOUND_PERSON: &str = "Couldn't find {name}.";
 pub const ERR_DISABLED: &str = "mentions are turned off on this server";
@@ -310,7 +313,6 @@ fn reason_text(reason: &str) -> &'static str {
         "no_share_permission" => tl!(NO_SHARE_RIGHT),
         "mail_share_off" => tl!(MAIL_SHARE_OFF),
         "share_failed" => tl!(SHARE_FAILED),
-        "password_required" => tl!(PASSWORD_REQUIRED),
         _ => tl!(OTHER_REASON),
     }
 }
@@ -330,12 +332,27 @@ fn error_text(error: &str) -> &'static str {
 
 /// What the page skipped for one person (`skipped[].reason`), as a sentence; `None` when there
 /// is nothing to say.
-fn skip_text(reason: &str, name: &str) -> String {
+/// `told`: the page also lists them in `sent` (a user told in Nextcloud whose email failed).
+fn skip_text(reason: &str, name: &str, told: bool) -> String {
+    let key = match reason {
+        "self" => return tl!(ITS_YOU).to_string(),
+        "already_sent" => tl!(ALREADY_TOLD),
+        "unknown" | "invalid" => tl!(NOT_FOUND_PERSON),
+        "rate_limited" => tl!(TOLD_ENOUGH),
+        "mail_failed" if told => tl!(NO_EMAIL),
+        "mail_failed" => tl!(EMAIL_NOT_SENT),
+        _ => tl!(NOT_TOLD),
+    };
+    i18n::fmt(key, &[("name", name)])
+}
+
+/// Why sharing with `name` failed or what then went wrong telling them, as a sentence.
+fn share_failure_text(reason: &str, name: &str, told: bool) -> String {
     match reason {
-        "self" => tl!(ITS_YOU).to_string(),
-        "already_sent" => i18n::fmt(tl!(ALREADY_TOLD), &[("name", name)]),
-        "unknown" | "invalid" => i18n::fmt(tl!(NOT_FOUND_PERSON), &[("name", name)]),
-        _ => i18n::fmt(tl!(NOT_TOLD), &[("name", name)]),
+        "password_required" => i18n::fmt(tl!(NEEDS_PASSWORD), &[("name", name)]),
+        "no_share_permission" | "mail_share_off" | "share_failed" => i18n::fmt(tl!(NOT_SHARED), &[("name", name), ("reason", reason_text(reason))]),
+        // Shared, then the notice or the email: as for a mention.
+        _ => skip_text(reason, name, told),
     }
 }
 
@@ -450,7 +467,9 @@ impl WordApp {
                 self.mention_told(&r, &sent);
                 for s in &skipped {
                     let label = label_of(&r.mentions, &s.id);
-                    self.mentions.note(skip_text(&s.reason, &label));
+                    let told = sent.contains(&s.id);
+                    self.mentions.note(skip_text(&s.reason, &label, told));
+                    self.mention_retry_later(&r, s, told);
                 }
                 if !skipped.is_empty() {
                     self.mention_status();
@@ -475,7 +494,9 @@ impl WordApp {
                 self.mention_told(&r, &sent);
                 for f in &failed {
                     let label = label_of(&r.mentions, &f.id);
-                    self.mentions.note(i18n::fmt(tl!(NOT_SHARED), &[("name", &label), ("reason", reason_text(&f.reason))]));
+                    let told = sent.contains(&f.id);
+                    self.mentions.note(share_failure_text(&f.reason, &label, told));
+                    self.mention_retry_later(&r, f, told);
                 }
                 self.mention_status();
             }
@@ -491,6 +512,16 @@ impl WordApp {
                 self.mentions.note(i18n::fmt(tl!(SEND_FAILED), &[("error", error_text(&error))]));
                 self.mention_status();
             }
+        }
+    }
+
+    /// Someone the page did not reach and may reach on a retry (an address whose email failed,
+    /// a failed notice, a failed share) is no longer counted as sent: naming them again in a
+    /// later edit of the comment sends again.
+    fn mention_retry_later(&mut self, r: &Request, s: &Skip, told: bool) {
+        let retry = !told && matches!(s.reason.as_str(), "mail_failed" | "notify_failed" | "share_failed" | "password_required" | "mail_share_off");
+        if retry && let Some(m) = r.mentions.iter().find(|m| m.id == s.id) {
+            self.mentions.sent.remove(&(r.comment_id.clone(), m.kind, m.id.clone()));
         }
     }
 

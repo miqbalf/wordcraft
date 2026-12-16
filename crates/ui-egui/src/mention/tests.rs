@@ -301,3 +301,78 @@ fn skips_and_failures_read_as_sentences() {
     let last = app.mentions.notes.last().cloned().unwrap_or_default();
     assert!(last.contains(ERR_BUSY) && !last.contains("busy:"), "{last}");
 }
+
+/// Posts a mention of `who` on a new comment and returns the send's request id.
+fn posted_for(app: &mut WordApp, sent: &Sent, who: Person, at: f64) -> String {
+    let id = new_comment(app);
+    let query = who.label.chars().take(2).collect::<String>();
+    let text = pick(app, sent, Field::Edit(id), &format!("@{query}"), who, at);
+    test_set_draft(app, id, &text);
+    commit_comment(app, id).unwrap();
+    frame(app, at + 1000.0);
+    sends(sent).pop().unwrap().0
+}
+
+/// Review fixes: a user told in Nextcloud whose email failed is told, and only the email is
+/// reported; an address whose email failed was not told.
+#[test]
+fn a_failed_email_for_someone_who_was_told_is_not_a_failed_mention() {
+    let (mut app, sent) = app();
+    let id = posted_for(&mut app, &sent, ann(), 0.0);
+    tell(
+        &mut app,
+        MentionIn::SendResult {
+            id,
+            sent: vec!["ann".into()],
+            need_share: vec![],
+            skipped: vec![Skip { id: "ann".into(), reason: "mail_failed".into() }],
+        },
+    );
+    frame(&mut app, 1500.0);
+    let notes = app.mentions.notes.join("\n");
+    assert!(notes.contains(&i18n::fmt(MENTIONED, &[("names", "Ann Lee")])), "{notes}");
+    assert!(notes.contains(&i18n::fmt(NO_EMAIL, &[("name", "Ann Lee")])), "{notes}");
+    assert!(!notes.contains(&i18n::fmt(NOT_TOLD, &[("name", "Ann Lee")])), "not a failed mention: {notes}");
+    let id = posted_for(&mut app, &sent, zed(), 3000.0);
+    tell(
+        &mut app,
+        MentionIn::SendResult {
+            id,
+            sent: vec![],
+            need_share: vec![],
+            skipped: vec![Skip { id: "zed@example.org".into(), reason: "mail_failed".into() }],
+        },
+    );
+    frame(&mut app, 4500.0);
+    assert_eq!(app.mentions.notes.last(), Some(&i18n::fmt(EMAIL_NOT_SENT, &[("name", "zed@example.org")])));
+}
+
+/// Review fixes: rate_limited and password_required read as sentences with the person's name.
+#[test]
+fn rate_limits_and_share_passwords_name_the_person() {
+    let (mut app, sent) = app();
+    let id = posted_for(&mut app, &sent, ann(), 0.0);
+    tell(
+        &mut app,
+        MentionIn::SendResult { id, sent: vec![], need_share: vec![], skipped: vec![Skip { id: "ann".into(), reason: "rate_limited".into() }] },
+    );
+    frame(&mut app, 1500.0);
+    assert_eq!(app.mentions.notes.last(), Some(&i18n::fmt(TOLD_ENOUGH, &[("name", "Ann Lee")])));
+    let id = posted_for(&mut app, &sent, zed(), 3000.0);
+    let need = vec![zed().mention()];
+    tell(&mut app, MentionIn::SendResult { id, sent: vec![], need_share: need, skipped: vec![] });
+    frame(&mut app, 4100.0);
+    app.mention_share(0);
+    let share = sent.borrow().iter().rev().find_map(|o| if let MentionOut::Share { id, .. } = o { Some(id.clone()) } else { None }).unwrap();
+    tell(
+        &mut app,
+        MentionIn::ShareResult {
+            id: share,
+            shared: vec![],
+            sent: vec![],
+            failed: vec![Skip { id: "zed@example.org".into(), reason: "password_required".into() }],
+        },
+    );
+    frame(&mut app, 4200.0);
+    assert_eq!(app.mentions.notes.last(), Some(&i18n::fmt(NEEDS_PASSWORD, &[("name", "zed@example.org")])));
+}

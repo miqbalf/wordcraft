@@ -50,11 +50,14 @@ reloads.
 - `focusComment` in `wordcraft:host` opens the Comments pane on that comment once the document
   has it, once per value (the page sends it again on a back-forward cache restore and in its
   closing message).
-- The page's codes are shown as sentences, never as codes: request errors (`disabled`,
-  `bad_request`, `forbidden`, `not_found`, `busy`, `session_expired`, `unavailable`), skips (`self`, `unknown`,
-  `invalid`, `already_sent`, `notify_failed`, `mail_failed`) and share failures
-  (`no_share_permission`, `mail_share_off`, `share_failed`, `password_required`); an unknown code reads as the
-  general one.
+- The page's codes are shown as sentences with the person's name, never as codes: request
+  errors (`disabled`, `bad_request`, `forbidden`, `not_found`, `busy`, `session_expired`,
+  `unavailable`), skips (`self`, `invalid`, `already_sent`, `rate_limited`, `notify_failed`,
+  `mail_failed`) and share failures (`no_share_permission`, `mail_share_off`,
+  `password_required`, `share_failed`, and the skip reasons). A user in `sent` whose email failed
+  (`mail_failed`) was told: the pane says only that the email did not go out. Someone not reached
+  (`mail_failed` for an address, `notify_failed`, a failed share) may be mentioned again in a
+  later edit to retry.
 
 The desktop app has no page to ask, so it shows no picker; mentions made on the web keep their
 links in the file and show as `@label` there.
