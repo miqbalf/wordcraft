@@ -113,6 +113,7 @@ impl WordApp {
             updates_rt: updates_ui::Runtime::default(),
             font_notice_seen: Vec::new(),
             assist: assist::AssistState::default(),
+            mentions: Default::default(),
             font_notices: false,
             host_fonts_coming: false,
             packs_rt: Default::default(),
@@ -285,6 +286,7 @@ impl WordApp {
         options::sync(self);
         self.settle_async_saves();
         self.assist_frame(ctx);
+        self.mention_frame(ctx);
         // Chinese text wants the Chinese face before the Japanese one (one glyph style per line).
         // An installed CJK font is read only once CJK text is shown (#241): a CJK interface, the
         // language names in Options, or a file name the caption is drawing. A file opened later

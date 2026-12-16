@@ -31,12 +31,12 @@ use proofing::{all_issues, ignore_issue, ignore_rule, issue_at, next_issue, sugg
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        CommandSpec::new("review.newComment", "New Comment", "Review › Comments", new_comment).key(super::mac_or("Mod+Alt+A / Mod+Alt+M", "Mod+Alt+M")).params(r#"{"text": string}"#),
+        CommandSpec::new("review.newComment", "New Comment", "Review › Comments", new_comment).key(super::mac_or("Mod+Alt+A / Mod+Alt+M", "Mod+Alt+M")).params(r#"{"text": string, "mentions"?: [{"kind": "user"|"email", "id": string, "label": string}] (each `@label` in the text links to who it names)}"#),
         CommandSpec::new("review.reply", "Reply", "Review › Comments", reply)
-            .params(r#"{"id": non-negative 32-bit JSON integer, "text": string}"#)
+            .params(r#"{"id": non-negative 32-bit JSON integer, "text": string, "mentions"?: [{"kind": "user"|"email", "id": string, "label": string}]}"#)
             .when(comments_change),
         CommandSpec::new("review.editComment", "Edit Comment", "Review › Comments", edit_comment)
-            .params(r#"{"id": non-negative 32-bit JSON integer, "text": string}"#)
+            .params(r#"{"id": non-negative 32-bit JSON integer, "text": string, "mentions"?: [{"kind": "user"|"email", "id": string, "label": string}] (omit to keep the ones still named)}"#)
             .when(comments_change),
         CommandSpec::new("review.deleteComment", "Delete", "Review › Comments", delete_comment).params(r#"{"id"?: non-negative 32-bit JSON integer (omit to use the caret), "all"?: bool}"#),
         CommandSpec::new("review.resolveComment", "Resolve", "Review › Comments", |s, v| {

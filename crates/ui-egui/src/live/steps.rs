@@ -1197,6 +1197,19 @@ impl WordApp {
         matches!(&self.live, Some(LiveMode::Linked(link)) if link.step_ui.keeps_input())
     }
 
+    /// Whether nothing of this window's own waits for the room: no step open or waiting, and no
+    /// input kept. True when not live. An edit in the document then is the room's for good (or
+    /// was taken back), so what follows from it, such as a mention's notice, may go out.
+    pub(crate) fn live_own_steps_settled(&self) -> bool {
+        match &self.live {
+            Some(LiveMode::Linked(link)) => {
+                let steps = link.step_link();
+                !link.step_ui.keeps_input() && steps.holding().is_none() && !steps.own_pending() && link.step_ui.queue.is_empty()
+            }
+            _ => true,
+        }
+    }
+
     /// The pause gate in [`WordApp::execute`], right before the engine runs: while paused, a
     /// command that edits, or that moves the selection once something waits, is kept for the
     /// replay. `None` runs it now.

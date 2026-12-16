@@ -1327,3 +1327,34 @@ fn serde_types(dir: &std::path::Path) -> Vec<String> {
 fn fnv(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
+
+/// MN1: a comment edit that names people is a step whose values carry them (the comment's
+/// text with its mention links, and the comment's durable id): the other editor sees who is
+/// named, and the saver's file (the file with the room's values over it) keeps them, as does a
+/// reload of that file. No new value shape: the replica schema stays.
+#[test]
+fn a_mention_comment_step_carries_its_people_to_the_room_and_the_saved_file() {
+    use wordcraft_engine::mention::{Mention, of_comment};
+    let file = fixture();
+    let id = *file.comments.keys().next().expect("the fixture has a comment");
+    let mut a = Ed::join(&file, 1);
+    let mut b = Ed::join(&file, 2);
+    let people = [Mention::user("ann", "Ann Lee"), Mention::email("zed@example.org", "zed@example.org")];
+    let sent = a
+        .step("review.editComment", &json!({"id": id, "text": "@Ann Lee and @zed@example.org check this", "mentions": people}))
+        .unwrap()
+        .expect("a comment edit is a step");
+    assert!(sent.writes.iter().any(|(k, _)| k.starts_with(extras::PART)), "the comment's text travels: {:?}", sent.writes);
+    b.receive(&sent);
+    let seen = of_comment(&b.s.doc, id);
+    assert_eq!(seen.len(), 2, "the other editor sees both people: {seen:?}");
+    assert_eq!(b.s.doc.comments[&id].durable_id, a.s.doc.comments[&id].durable_id, "and the same comment id");
+    // The saver: the file with the room's values over it, written and read back.
+    let mut base = file.clone();
+    assign_seed_pids(&mut base);
+    let saved = document_with_extras(&base, &b.live, &NoBlobs);
+    let back = open_bytes("file.docx", &save_bytes("file.docx", &saved).unwrap()).unwrap();
+    let durable = a.s.doc.comments[&id].durable_id.clone().unwrap();
+    let cid = wordcraft_engine::mention::comment_by_durable_id(&back, &durable).expect("the comment keeps its durable id in the file");
+    assert_eq!(of_comment(&back, cid).len(), 2, "the saved file names both");
+}

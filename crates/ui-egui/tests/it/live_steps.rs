@@ -1571,3 +1571,174 @@ fn track_changes_on_and_tracked_only_are_greyed_out_while_live() {
     assert!(wordcraft_ui_egui::widgets::enabled(&plain, "review.trackChanges"));
     assert_eq!((plain.live_refuses_track_changes_on(), plain.live_refuses_tracked_only()), (None, None));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Comment @mentions (MN1): the page hears of a mention once the room took the comment.
+
+type Posted = Rc<std::cell::RefCell<Vec<wordcraft_ui_egui::mention::MentionOut>>>;
+
+/// Services with a page that offers mentions and records what it is sent.
+fn mention_page() -> (Services, Posted) {
+    use wordcraft_ui_egui::mention::{MentionHost, MentionIn, MentionInbox};
+    let posted: Posted = Rc::default();
+    let log = Rc::clone(&posted);
+    let inbox = MentionInbox::default();
+    inbox.borrow_mut().push(MentionIn::Host { mentions: Some(true), focus_comment: None });
+    let host = MentionHost {
+        send: Box::new(move |out| {
+            log.borrow_mut().push(out.clone());
+            Ok(())
+        }),
+        inbox,
+    };
+    (Services { mentions: Some(host), ..Services::default() }, posted)
+}
+
+fn mention_sends(posted: &Posted) -> usize {
+    posted.borrow().iter().filter(|o| matches!(o, wordcraft_ui_egui::mention::MentionOut::Send { .. })).count()
+}
+
+/// The room's file with one comment on "Hello".
+fn commented_file() -> (Vec<u8>, u32) {
+    let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello world\nSecond"));
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 5) };
+    let id = s.run("review.newComment", &json!({"text": "Look"})).unwrap()["id"].as_u64().unwrap() as u32;
+    (wordcraft_engine::io::save_bytes("plan.docx", &s.doc).unwrap(), id)
+}
+
+/// Alice's window in a room that takes steps (a document service that saves, Bob), on the
+/// stub machine so the test says when her step runs; the room's file has one comment.
+fn alice_mentioning_on_stub(services: Services) -> (Harness<'static, WordApp>, StubSteps, Rc<Cell<f64>>, MemRelay, Vec<Peer>, u32) {
+    let (bytes, _) = commented_file();
+    let relay = MemRelay::with_steps();
+    let now = Rc::new(Cell::new(1_000.0));
+    let clock = Rc::clone(&now);
+    relay.set_clock(move || clock.get());
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), services);
+    app.ui.language = "en".into();
+    let hub = relay.connect_with_caps("alice", "Alice", true, &[craft_collab::CAP_STEPS]);
+    app.start_live(Box::new(hub), wordcraft_live::testing::ROOM, &bytes, "plan.docx", Access::Edit).unwrap();
+    let window = Rc::clone(&now);
+    app.live_set_clock(Box::new(move || window.get()));
+    let mut h = Harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    let join = |uid: &str, caps: &[&str]| {
+        let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
+        let le = wordcraft_live::LiveEditing::start(
+            relay.connect_with_caps(uid, uid, true, caps),
+            wordcraft_live::testing::ROOM,
+            &bytes,
+            "plan.docx",
+            &mut s,
+        )
+        .unwrap();
+        Peer { s, le }
+    };
+    let mut peers = vec![join("bob", &[craft_collab::CAP_STEPS]), join(wordcraft_live::SERVICE_UID, &[craft_collab::CAP_STEP])];
+    {
+        let mut refs: Vec<&mut Peer> = peers.iter_mut().collect();
+        settle_steps(&relay, &now, &mut h, &mut refs);
+    }
+    let steps = StubSteps::new();
+    h.state_mut().live_set_steps(Box::new(steps.clone()));
+    let id = *h.state().session.doc.comments.keys().next().expect("the file's comment");
+    (h, steps, now, relay, peers, id)
+}
+
+fn settle_peers(relay: &MemRelay, now: &Cell<f64>, h: &mut Harness<'static, WordApp>, peers: &mut [Peer]) {
+    let mut refs: Vec<&mut Peer> = peers.iter_mut().collect();
+    settle_steps(relay, now, h, &mut refs);
+}
+
+/// While the comment's step waits for the lock, nothing is posted.
+#[test]
+fn a_mention_is_not_posted_while_its_step_waits() {
+    use wordcraft_engine::mention::Mention;
+    let (services, posted) = mention_page();
+    let (mut h, steps, now, relay, mut peers, id) = alice_mentioning_on_stub(services);
+    steps.busy("review.editComment");
+    h.state_mut().mention_edit_comment(id, "@Ann Lee look", vec![Mention::user("ann", "Ann Lee")]).unwrap();
+    settle_peers(&relay, &now, &mut h, &mut peers);
+    assert_eq!(mention_sends(&posted), 0, "the step waits for the lock: nothing is posted");
+}
+
+/// A step that did not happen (refused) posts nothing.
+#[test]
+fn a_mention_whose_step_failed_is_not_posted() {
+    use wordcraft_engine::mention::Mention;
+    let (services, posted) = mention_page();
+    let (mut h, steps, now, relay, mut peers, id) = alice_mentioning_on_stub(services);
+    steps.busy("review.editComment");
+    h.state_mut().mention_edit_comment(id, "@Ann Lee look", vec![Mention::user("ann", "Ann Lee")]).unwrap();
+    steps.run_waiting(now.get(), Err("the step was refused".into()));
+    settle_peers(&relay, &now, &mut h, &mut peers);
+    settle_peers(&relay, &now, &mut h, &mut peers);
+    assert_eq!(mention_sends(&posted), 0);
+}
+
+/// On the real step machine, with a document service that saves: the comment edit is a step,
+/// Bob sees who is named, and the page hears of the mention once.
+#[test]
+fn a_mention_comment_is_a_room_step_and_is_posted_once() {
+    use wordcraft_engine::mention::{Mention, of_comment};
+    let relay = MemRelay::with_steps();
+    let now = Rc::new(Cell::new(1_000.0));
+    let clock = Rc::clone(&now);
+    relay.set_clock(move || clock.get());
+    let (services, posted) = mention_page();
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), services);
+    app.ui.language = "en".into();
+    let hub = relay.connect_with_caps("alice", "Alice", true, &[craft_collab::CAP_STEPS]);
+    let (bytes, _) = commented_file();
+    app.start_live(Box::new(hub), wordcraft_live::testing::ROOM, &bytes, "plan.docx", Access::Edit).unwrap();
+    let window = Rc::clone(&now);
+    app.live_set_clock(Box::new(move || window.get()));
+    let mut h = Harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    let join = |uid: &str, caps: &[&str]| {
+        let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
+        let le = wordcraft_live::LiveEditing::start(
+            relay.connect_with_caps(uid, uid, true, caps),
+            wordcraft_live::testing::ROOM,
+            &bytes,
+            "plan.docx",
+            &mut s,
+        )
+        .unwrap();
+        Peer { s, le }
+    };
+    let mut bob = join("bob", &[craft_collab::CAP_STEPS]);
+    let mut saver = join(wordcraft_live::SERVICE_UID, &[craft_collab::CAP_STEP]);
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    let id = *h.state().session.doc.comments.keys().next().expect("the file's comment");
+    h.state_mut().mention_edit_comment(id, "@Ann Lee look", vec![Mention::user("ann", "Ann Lee")]).unwrap();
+    // Frame by frame, the peers first: the page never hears of the mention before the room
+    // ordered the step (Bob, who takes every ordered op before Alice's next frame, has it).
+    for _ in 0..80 {
+        bob.le.pump(&mut bob.s);
+        saver.le.pump(&mut saver.s);
+        h.step();
+        now.set(now.get() + 10.0);
+        if mention_sends(&posted) > 0 {
+            assert_eq!(of_comment(&bob.s.doc, id).len(), 1, "posted only once the room has the comment");
+            break;
+        }
+    }
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    assert_eq!(of_comment(&bob.s.doc, id).len(), 1, "Bob sees who is named");
+    assert_eq!(mention_sends(&posted), 1);
+    settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
+    assert_eq!(mention_sends(&posted), 1, "once");
+}

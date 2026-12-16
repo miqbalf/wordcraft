@@ -20,6 +20,8 @@ mod assist_msg;
 #[cfg(any(target_arch = "wasm32", test))]
 mod live_ticket;
 #[cfg(any(target_arch = "wasm32", test))]
+mod mention_msg;
+#[cfg(any(target_arch = "wasm32", test))]
 mod page_state;
 #[cfg(any(target_arch = "wasm32", test))]
 mod prefs;
@@ -34,6 +36,8 @@ mod assist;
 mod clipboard;
 #[cfg(target_arch = "wasm32")]
 mod host;
+#[cfg(target_arch = "wasm32")]
+mod mention;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
