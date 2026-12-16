@@ -102,6 +102,10 @@ pub fn start() {
                             let assist_inbox = wordcraft_ui_egui::assist::AssistInbox::default();
                             services.assist = crate::assist::connect(assist_inbox.clone(), cc.egui_ctx.clone())
                                 .map(|send| wordcraft_ui_egui::assist::AssistHost { send, inbox: assist_inbox });
+                            // Comment @mentions: the page's `wordcraft:host` says whether it offers them.
+                            let mention_inbox = wordcraft_ui_egui::mention::MentionInbox::default();
+                            services.mentions = crate::mention::connect(mention_inbox.clone(), cc.egui_ctx.clone())
+                                .map(|send| wordcraft_ui_egui::mention::MentionHost { send, inbox: mention_inbox });
                         }
                     }
                     let control = crate::api::install(cc.egui_ctx.clone());
