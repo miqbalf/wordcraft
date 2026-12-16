@@ -43,8 +43,9 @@ pub(super) fn new_comment(s: &mut Session, v: &Value) -> CmdResult {
     s.doc.insert_object(&b, InlineObject::CommentEnd { id }, &props)?;
     s.doc.insert_object(&a, InlineObject::CommentStart { id }, &props)?;
     s.view.comments_pane = true;
-    let durable = mentioned(s, id, &placed);
-    Ok(json!({"id": id, "story": part, "mentions": placed, "durableId": durable}))
+    let mut out = json!({"id": id, "story": part});
+    mentioned(s, id, &placed, &mut out);
+    Ok(out)
 }
 
 /// An omitted ID permits caret targeting; an explicit malformed value must not.
@@ -81,8 +82,9 @@ pub(super) fn reply(s: &mut Session, v: &Value) -> CmdResult {
             ..Default::default()
         },
     );
-    let durable = mentioned(s, id, &placed);
-    Ok(json!({"id": id, "mentions": placed, "durableId": durable}))
+    let mut out = json!({"id": id});
+    mentioned(s, id, &placed, &mut out);
+    Ok(out)
 }
 
 /// An id no comment has: one past the largest, or the lowest free one once a file used `u32::MAX`.
@@ -113,8 +115,9 @@ pub(super) fn edit_comment(s: &mut Session, v: &Value) -> CmdResult {
     };
     let (blocks, placed) = comment_blocks(text, true, &wanted);
     s.doc.set_story(StoryRef::Part(part), blocks)?;
-    let durable = mentioned(s, id, &placed);
-    Ok(json!({"id": id, "mentions": placed, "durableId": durable}))
+    let mut out = json!({"id": id});
+    mentioned(s, id, &placed, &mut out);
+    Ok(out)
 }
 
 /// The `mentions` parameter: `None` when it is left out; an entry that is not a usable
@@ -148,13 +151,16 @@ fn comment_blocks(text: &str, lines: bool, mentions: &[Mention]) -> (wordcraft_d
     (paras.into_iter().map(para_block).collect(), placed)
 }
 
-/// The durable id of comment `id` once it names someone (given one then), so a mention's
-/// anchor finds it after a save.
-fn mentioned(s: &mut Session, id: u32, placed: &[Mention]) -> Option<String> {
+/// When comment `id` names someone: gives it a durable id (so a mention's anchor finds it after
+/// a save) and adds `mentions` and `durableId` to the command's result `out`. A comment that
+/// names nobody answers as before.
+fn mentioned(s: &mut Session, id: u32, placed: &[Mention], out: &mut Value) {
     if placed.is_empty() {
-        return s.doc.comments.get(&id).and_then(|c| c.durable_id.clone());
+        return;
     }
-    mention::ensure_durable_id(&mut s.doc, id)
+    let durable = mention::ensure_durable_id(&mut s.doc, id);
+    out["mentions"] = json!(placed);
+    out["durableId"] = json!(durable);
 }
 
 /// The innermost comment whose range holds the caret.
