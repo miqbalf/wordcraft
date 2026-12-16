@@ -2,9 +2,11 @@ use super::{
     BTreeMap, BTreeSet, CmdError, CmdResult, Comment, InlineObject, Paragraph, PartKind, Pos, Selection, Session, StoryRef, Value, json, now_iso, p,
     para_block, pos_json, sel_result,
 };
+use crate::mention::{self, Mention};
 
 pub(super) fn new_comment(s: &mut Session, v: &Value) -> CmdResult {
     let text = p::str(v, "text").unwrap_or("").to_string();
+    let wanted = mentions_param(v)?;
     let (a, b) = s.sel.ordered();
     let (a, b) = if a == b {
         // Comment on the word at the caret.
@@ -19,7 +21,8 @@ pub(super) fn new_comment(s: &mut Session, v: &Value) -> CmdResult {
     } else {
         (a, b)
     };
-    let part = s.doc.try_add_part(PartKind::Comment, vec![para_block(Paragraph::with_text(&text, Default::default()))])?;
+    let (blocks, placed) = comment_blocks(&text, false, &wanted.unwrap_or_default());
+    let part = s.doc.try_add_part(PartKind::Comment, blocks)?;
     let id = comment_id(s)?;
     let initials = s.user_initials();
     let now = now_iso();
@@ -40,7 +43,8 @@ pub(super) fn new_comment(s: &mut Session, v: &Value) -> CmdResult {
     s.doc.insert_object(&b, InlineObject::CommentEnd { id }, &props)?;
     s.doc.insert_object(&a, InlineObject::CommentStart { id }, &props)?;
     s.view.comments_pane = true;
-    Ok(json!({"id": id, "story": part}))
+    let durable = mentioned(s, id, &placed);
+    Ok(json!({"id": id, "story": part, "mentions": placed, "durableId": durable}))
 }
 
 /// An omitted ID permits caret targeting; an explicit malformed value must not.
@@ -59,7 +63,8 @@ pub(super) fn reply(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Params("no such comment".into()));
     }
     let text = p::req_str(v, "text")?;
-    let part = s.doc.try_add_part(PartKind::Comment, vec![para_block(Paragraph::with_text(text, Default::default()))])?;
+    let (blocks, placed) = comment_blocks(text, false, &mentions_param(v)?.unwrap_or_default());
+    let part = s.doc.try_add_part(PartKind::Comment, blocks)?;
     let id = comment_id(s)?;
     let initials = s.user_initials();
     let now = now_iso();
@@ -76,7 +81,8 @@ pub(super) fn reply(s: &mut Session, v: &Value) -> CmdResult {
             ..Default::default()
         },
     );
-    Ok(json!({"id": id}))
+    let durable = mentioned(s, id, &placed);
+    Ok(json!({"id": id, "mentions": placed, "durableId": durable}))
 }
 
 /// An id no comment has: one past the largest, or the lowest free one once a file used `u32::MAX`.
@@ -100,9 +106,55 @@ pub(super) fn edit_comment(s: &mut Session, v: &Value) -> CmdResult {
     let id = p::u64(v, "id").and_then(|x| u32::try_from(x).ok()).ok_or_else(|| CmdError::Params("`id` required".into()))?;
     let text = p::req_str(v, "text")?;
     let part = s.doc.comments.get(&id).map(|c| c.part).ok_or_else(|| CmdError::Params("no such comment".into()))?;
-    let blocks = text.split('\n').take(10_000).map(|l| para_block(Paragraph::with_text(l.trim_end_matches('\r'), Default::default()))).collect();
+    // Without `mentions` the comment keeps the people it names whose `@label` is still there.
+    let wanted = match mentions_param(v)? {
+        Some(m) => m,
+        None => mention::of_comment(&s.doc, id),
+    };
+    let (blocks, placed) = comment_blocks(text, true, &wanted);
     s.doc.set_story(StoryRef::Part(part), blocks)?;
-    Ok(json!({"id": id}))
+    let durable = mentioned(s, id, &placed);
+    Ok(json!({"id": id, "mentions": placed, "durableId": durable}))
+}
+
+/// The `mentions` parameter: `None` when it is left out; an entry that is not a usable
+/// `{kind, id, label}` is refused.
+fn mentions_param(v: &Value) -> Result<Option<Vec<Mention>>, CmdError> {
+    let Some(list) = v.get("mentions") else { return Ok(None) };
+    let list = list.as_array().ok_or_else(|| CmdError::Params("`mentions` must be a list".into()))?;
+    if list.len() > mention::MAX_PER_COMMENT {
+        return Err(CmdError::Params(format!("at most {} mentions", mention::MAX_PER_COMMENT)));
+    }
+    list.iter()
+        .map(|m| {
+            serde_json::from_value::<Mention>(m.clone())
+                .ok()
+                .and_then(Mention::checked)
+                .ok_or_else(|| CmdError::Params("a mention is `{\"kind\": \"user\"|\"email\", \"id\": string, \"label\": string}`".into()))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// A comment's text as paragraphs (a line each with `lines`, else one), with the links of the
+/// `mentions` whose `@label` it holds; returns those.
+fn comment_blocks(text: &str, lines: bool, mentions: &[Mention]) -> (wordcraft_doc::Blocks, Vec<Mention>) {
+    let mut paras: Vec<Paragraph> = if lines {
+        text.split('\n').take(10_000).map(|l| Paragraph::with_text(l.trim_end_matches('\r'), Default::default())).collect()
+    } else {
+        vec![Paragraph::with_text(text, Default::default())]
+    };
+    let placed = mention::mark(&mut paras, mentions);
+    (paras.into_iter().map(para_block).collect(), placed)
+}
+
+/// The durable id of comment `id` once it names someone (given one then), so a mention's
+/// anchor finds it after a save.
+fn mentioned(s: &mut Session, id: u32, placed: &[Mention]) -> Option<String> {
+    if placed.is_empty() {
+        return s.doc.comments.get(&id).and_then(|c| c.durable_id.clone());
+    }
+    mention::ensure_durable_id(&mut s.doc, id)
 }
 
 /// The innermost comment whose range holds the caret.
@@ -240,6 +292,8 @@ pub(super) fn list_comments(s: &mut Session, _: &Value) -> CmdResult {
                 Some(json!({
                     "id": id, "author": c.author, "date": c.date, "resolved": c.resolved, "parent": c.parent,
                     "text": s.doc.plain_text(StoryRef::Part(c.part)),
+                    "mentions": mention::of_comment(&s.doc, *id),
+                    "durableId": c.durable_id,
                     "anchor": pos.as_ref().map(pos_json),
                 }))
             })
