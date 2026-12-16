@@ -51,9 +51,9 @@ reloads.
   has it, once per value (the page sends it again on a back-forward cache restore and in its
   closing message).
 - The page's codes are shown as sentences, never as codes: request errors (`disabled`,
-  `bad_request`, `forbidden`, `not_found`, `busy`, `unavailable`), skips (`self`, `unknown`,
+  `bad_request`, `forbidden`, `not_found`, `busy`, `session_expired`, `unavailable`), skips (`self`, `unknown`,
   `invalid`, `already_sent`, `notify_failed`, `mail_failed`) and share failures
-  (`no_share_permission`, `mail_share_off`, `share_failed`); an unknown code reads as the
+  (`no_share_permission`, `mail_share_off`, `share_failed`, `password_required`); an unknown code reads as the
   general one.
 
 The desktop app has no page to ask, so it shows no picker; mentions made on the web keep their

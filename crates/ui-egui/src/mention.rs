@@ -59,6 +59,8 @@ pub const NOT_MENTIONED: &str = "{names} won't be told about your comment.";
 pub const NO_SHARE_RIGHT: &str = "you can't share this file";
 pub const MAIL_SHARE_OFF: &str = "sharing by email is off on this server";
 pub const SHARE_FAILED: &str = "sharing didn't work";
+pub const PASSWORD_REQUIRED: &str = "this server needs a password on shares, so share it from the Share panel";
+pub const ERR_SESSION: &str = "your session ended, reload the page to sign in again";
 pub const OTHER_REASON: &str = "the server refused";
 pub const ITS_YOU: &str = "You don't need to mention yourself.";
 pub const ALREADY_TOLD: &str = "{name} was already told about this comment.";
@@ -284,6 +286,7 @@ fn reason_text(reason: &str) -> &'static str {
         "no_share_permission" => tl!(NO_SHARE_RIGHT),
         "mail_share_off" => tl!(MAIL_SHARE_OFF),
         "share_failed" => tl!(SHARE_FAILED),
+        "password_required" => tl!(PASSWORD_REQUIRED),
         _ => tl!(OTHER_REASON),
     }
 }
@@ -296,6 +299,7 @@ fn error_text(error: &str) -> &'static str {
         "forbidden" => tl!(ERR_FORBIDDEN),
         "not_found" => tl!(ERR_NOT_FOUND),
         "busy" => tl!(ERR_BUSY),
+        "session_expired" => tl!(ERR_SESSION),
         _ => tl!(ERR_UNAVAILABLE),
     }
 }
