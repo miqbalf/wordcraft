@@ -45,12 +45,12 @@ wordcraft-ui-egui = { path = "crates/ui-egui" }
 # builds for wasm32 and pulls no socket client.
 # Pinned to miqbalf/collab-craft a3cf41b (f1ab24e plus: a dropped native hub still sends what it
 # was handed, so the live worker's closed `saved` marker reaches the room; LM1 2026-12-14).
-craft-collab = { git = "https://github.com/miqbalf/collab-craft", rev = "a3cf41b3204d8da431fe4cc6011322764663b243", version = "=0.1.0" }
+craft-collab = { git = "https://github.com/miqbalf/collab-craft", rev = "c58e332691e84a33ab8fb7c5f734b910edbef77c", version = "=0.1.0" }
 # The live session state machine and the document service's worker loop every Craft app shares
 # (craft-live, craft-live-worker), from the same collab-craft rev as craft-collab: WordCraft keeps
 # only its mapping, engine hooks and document service on top.
-craft-live = { git = "https://github.com/miqbalf/collab-craft", rev = "a3cf41b3204d8da431fe4cc6011322764663b243", version = "=0.1.0" }
-craft-live-worker = { git = "https://github.com/miqbalf/collab-craft", rev = "a3cf41b3204d8da431fe4cc6011322764663b243", version = "=0.1.0" }
+craft-live = { git = "https://github.com/miqbalf/collab-craft", rev = "c58e332691e84a33ab8fb7c5f734b910edbef77c", version = "=0.1.0" }
+craft-live-worker = { git = "https://github.com/miqbalf/collab-craft", rev = "c58e332691e84a33ab8fb7c5f734b910edbef77c", version = "=0.1.0" }
 craft-codepage = { git = "https://github.com/miqbalf/craft-libs", rev = "394bcb59070393c37b0d2aef766f3035722c6633", version = "=0.1.0" }
 craft-metafile = { git = "https://github.com/miqbalf/craft-libs", rev = "394bcb59070393c37b0d2aef766f3035722c6633", version = "=0.1.0" }
 # Where Share goes (the Nextcloud page, the Nextcloud desktop client's synced folder, or "No
