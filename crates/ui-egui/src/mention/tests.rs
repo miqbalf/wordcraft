@@ -48,7 +48,13 @@ fn ann() -> Person {
 }
 
 fn zed() -> Person {
-    Person { kind: MentionKind::Email, id: "zed@example.org".into(), label: "zed@example.org".into(), detail: "zed@example.org".into(), access: false }
+    Person {
+        kind: MentionKind::Email,
+        id: "zed@example.org".into(),
+        label: "zed@example.org".into(),
+        detail: "zed@example.org".into(),
+        access: false,
+    }
 }
 
 fn searches(sent: &Sent) -> Vec<(String, String)> {
@@ -56,7 +62,10 @@ fn searches(sent: &Sent) -> Vec<(String, String)> {
 }
 
 fn sends(sent: &Sent) -> Vec<(String, Vec<Mention>)> {
-    sent.borrow().iter().filter_map(|o| if let MentionOut::Send { id, mentions, .. } = o { Some((id.clone(), mentions.clone())) } else { None }).collect()
+    sent.borrow()
+        .iter()
+        .filter_map(|o| if let MentionOut::Send { id, mentions, .. } = o { Some((id.clone(), mentions.clone())) } else { None })
+        .collect()
 }
 
 /// Types `text` into comment `id`'s field with the caret at its end, then chooses `person`.
@@ -149,8 +158,9 @@ fn each_person_is_sent_once_per_comment() {
     let first = sends(&sent);
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].1.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["ann"]);
-    let Some(MentionOut::Send { comment_id, anchor, excerpt, .. }) = sent.borrow().iter().find(|o| matches!(o, MentionOut::Send { .. })).cloned() else {
-        unreachable!()
+    let Some(MentionOut::Send { comment_id, anchor, excerpt, .. }) = sent.borrow().iter().find(|o| matches!(o, MentionOut::Send { .. })).cloned()
+    else {
+        panic!("a send was posted")
     };
     assert_eq!(anchor, wordcraft_engine::mention::anchor(&comment_id), "the anchor names the comment");
     assert!(excerpt.contains("please look"));
@@ -201,12 +211,24 @@ fn someone_who_cannot_open_the_file_is_asked_about_first() {
     assert_eq!(app.mentions.prompts.len(), 1);
     assert!(app.session.view.comments_pane, "the question shows in the Comments pane");
     app.mention_share(0);
-    let shares: Vec<_> = sent.borrow().iter().filter_map(|o| if let MentionOut::Share { id, mentions, .. } = o { Some((id.clone(), mentions.clone())) } else { None }).collect();
+    let shares: Vec<_> = sent
+        .borrow()
+        .iter()
+        .filter_map(|o| if let MentionOut::Share { id, mentions, .. } = o { Some((id.clone(), mentions.clone())) } else { None })
+        .collect();
     assert_eq!(shares.len(), 1);
     assert_eq!(shares[0].1, mentions);
     app.mention_share(0);
     assert_eq!(sent.borrow().iter().filter(|o| matches!(o, MentionOut::Share { .. })).count(), 1, "a second click while it runs does nothing");
-    tell(&mut app, MentionIn::ShareResult { id: shares[0].0.clone(), shared: vec!["zed@example.org".into()], sent: vec!["zed@example.org".into()], failed: vec![] });
+    tell(
+        &mut app,
+        MentionIn::ShareResult {
+            id: shares[0].0.clone(),
+            shared: vec!["zed@example.org".into()],
+            sent: vec!["zed@example.org".into()],
+            failed: vec![],
+        },
+    );
     frame(&mut app, 1200.0);
     assert!(app.mentions.prompts.is_empty());
     assert!(app.mentions.notes.iter().any(|n| n.contains("zed@example.org")), "{:?}", app.mentions.notes);
@@ -262,7 +284,10 @@ fn skips_and_failures_read_as_sentences() {
     commit_comment(&mut app, id).unwrap();
     frame(&mut app, 1000.0);
     let (send_id, _) = sends(&sent).pop().unwrap();
-    tell(&mut app, MentionIn::SendResult { id: send_id, sent: vec![], need_share: vec![], skipped: vec![Skip { id: "ann".into(), reason: "self".into() }] });
+    tell(
+        &mut app,
+        MentionIn::SendResult { id: send_id, sent: vec![], need_share: vec![], skipped: vec![Skip { id: "ann".into(), reason: "self".into() }] },
+    );
     frame(&mut app, 1100.0);
     assert_eq!(app.mentions.notes.last().map(String::as_str), Some(ITS_YOU));
     let other = new_comment(&mut app);

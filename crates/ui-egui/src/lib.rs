@@ -40,7 +40,6 @@ macro_rules! tl {
 pub mod a11y;
 pub mod a11y_pane;
 pub mod assist;
-pub mod mention;
 mod assist_dialog;
 pub mod async_saves;
 pub mod autoscroll;
@@ -77,6 +76,7 @@ pub(crate) mod language_packs;
 pub mod live;
 mod local_time;
 pub mod md_source;
+pub mod mention;
 pub mod mini_toolbar;
 pub mod objects;
 pub mod options;

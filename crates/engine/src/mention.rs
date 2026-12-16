@@ -253,7 +253,8 @@ pub fn ensure_durable_id(doc: &mut Document, id: u32) -> Option<String> {
     if let Some(d) = c.durable_id.as_deref().filter(|d| durable_ok(d)) {
         return Some(d.to_ascii_uppercase());
     }
-    let used: std::collections::HashSet<String> = doc.comments.values().filter_map(|c| c.durable_id.as_deref()).map(str::to_ascii_uppercase).collect();
+    let used: std::collections::HashSet<String> =
+        doc.comments.values().filter_map(|c| c.durable_id.as_deref()).map(str::to_ascii_uppercase).collect();
     // Seeded from the comment itself, so it differs between comments and documents; the
     // writer's own ids start at 0x10000001, these at 0x20000000.
     let mut h: u32 = 0x811C_9DC5;

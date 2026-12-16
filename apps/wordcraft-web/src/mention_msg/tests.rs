@@ -22,7 +22,8 @@ fn the_host_message_says_mentions_and_the_comment_to_show() {
 
 #[test]
 fn search_rows_are_checked_and_capped() {
-    let row = |i: usize| json!({"kind": "user", "id": format!("u{i}"), "label": format!("User {i}"), "detail": "Nextcloud user", "access": i % 2 == 0});
+    let row =
+        |i: usize| json!({"kind": "user", "id": format!("u{i}"), "label": format!("User {i}"), "detail": "Nextcloud user", "access": i % 2 == 0});
     let mut people: Vec<Value> = (0..12).map(row).collect();
     people.insert(0, json!({"kind": "robot", "id": "x", "label": "X"}));
     people.insert(1, json!({"kind": "email", "id": "not an address", "label": "?"}));
@@ -43,10 +44,15 @@ fn send_and_share_answers_read_their_lists() {
     assert_eq!(sent, vec!["ann".to_string()]);
     assert_eq!(need_share, vec![Mention::email("zed@example.org", "Zed")]);
     assert_eq!(skipped[0].reason, "unavailable", "a reason that is not a code");
-    let r = p(json!({"type": "wordcraft:mention-share-result", "id": "a2", "shared": [], "sent": [], "failed": [{"id": "zed@example.org", "reason": "mail_share_off"}]}));
+    let r = p(
+        json!({"type": "wordcraft:mention-share-result", "id": "a2", "shared": [], "sent": [], "failed": [{"id": "zed@example.org", "reason": "mail_share_off"}]}),
+    );
     let Some(MentionIn::ShareResult { failed, .. }) = r else { panic!("{r:?}") };
     assert_eq!(failed[0].reason, "mail_share_off");
-    assert_eq!(p(json!({"type": "wordcraft:mention-share-failed", "id": "a3", "error": "rate_limited"})), Some(MentionIn::Failed { id: "a3".into(), error: "rate_limited".into() }));
+    assert_eq!(
+        p(json!({"type": "wordcraft:mention-share-failed", "id": "a3", "error": "rate_limited"})),
+        Some(MentionIn::Failed { id: "a3".into(), error: "rate_limited".into() })
+    );
 }
 
 #[test]
@@ -60,8 +66,11 @@ fn outgoing_messages_have_the_contract_names() {
         anchor: "c:2000ABCD".into(),
     }))
     .unwrap();
-    assert_eq!(out, json!({"type": "wordcraft:mention-send", "id": "mn-1", "commentId": "2000ABCD",
-        "mentions": [{"kind": "user", "id": "ann", "label": "Ann"}], "excerpt": "@Ann look", "anchor": "c:2000ABCD"}));
+    assert_eq!(
+        out,
+        json!({"type": "wordcraft:mention-send", "id": "mn-1", "commentId": "2000ABCD",
+        "mentions": [{"kind": "user", "id": "ann", "label": "Ann"}], "excerpt": "@Ann look", "anchor": "c:2000ABCD"})
+    );
     let s: Value = serde_json::from_str(&build(&MentionOut::Search { id: "mn-2".into(), q: "an".into() })).unwrap();
     assert_eq!(s, json!({"type": "wordcraft:mention-search", "id": "mn-2", "q": "an"}));
 }

@@ -147,7 +147,8 @@ pub(crate) fn set_draft(app: &mut WordApp, id: u32, text: &str) {
     drafts(app).edits.insert(id, text.to_string());
 }
 
-/// The reply field under comment `id` holds `text`, as if typed.
+/// Tests: the reply field under comment `id` holds `text`, as if typed.
+#[cfg(test)]
 pub(crate) fn set_reply(app: &mut WordApp, id: u32, text: &str) {
     drafts(app).replies.insert(id, text.to_string());
 }

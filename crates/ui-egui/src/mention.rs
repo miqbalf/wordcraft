@@ -110,13 +110,35 @@ pub enum MentionOut {
 #[derive(Clone, Debug, PartialEq)]
 pub enum MentionIn {
     /// `wordcraft:host`: what it says about mentions (a field left out says nothing).
-    Host { mentions: Option<bool>, focus_comment: Option<String> },
-    SearchResult { id: String, people: Vec<Person> },
-    SearchFailed { id: String, error: String },
-    SendResult { id: String, sent: Vec<String>, need_share: Vec<Mention>, skipped: Vec<Skip> },
-    ShareResult { id: String, shared: Vec<String>, sent: Vec<String>, failed: Vec<Skip> },
+    Host {
+        mentions: Option<bool>,
+        focus_comment: Option<String>,
+    },
+    SearchResult {
+        id: String,
+        people: Vec<Person>,
+    },
+    SearchFailed {
+        id: String,
+        error: String,
+    },
+    SendResult {
+        id: String,
+        sent: Vec<String>,
+        need_share: Vec<Mention>,
+        skipped: Vec<Skip>,
+    },
+    ShareResult {
+        id: String,
+        shared: Vec<String>,
+        sent: Vec<String>,
+        failed: Vec<Skip>,
+    },
     /// `mention-send-failed` or `mention-share-failed`.
-    Failed { id: String, error: String },
+    Failed {
+        id: String,
+        error: String,
+    },
 }
 
 /// What the page's messages leave for the next frame.
@@ -157,7 +179,8 @@ pub fn token_at(text: &str, caret_chars: usize) -> Option<Token> {
         return None;
     }
     let query = &before[at + 1..];
-    if query.contains(['\n', '\r', '@']) || query.starts_with(char::is_whitespace) || query.contains("  ") || query.chars().count() > MAX_QUERY_CHARS {
+    if query.contains(['\n', '\r', '@']) || query.starts_with(char::is_whitespace) || query.contains("  ") || query.chars().count() > MAX_QUERY_CHARS
+    {
         return None;
     }
     Some(Token { at, end, query: query.to_string() })
@@ -185,7 +208,8 @@ pub struct Picker {
 impl Picker {
     /// Whether the list shows: rows, "No one found" or the failure for the current query.
     pub fn shown(&self) -> bool {
-        self.token.is_some() && (!self.rows.is_empty() || self.failed || (self.asked == self.token.as_ref().map(|t| t.query.clone()) && self.waiting.is_none()))
+        self.token.is_some()
+            && (!self.rows.is_empty() || self.failed || (self.asked == self.token.as_ref().map(|t| t.query.clone()) && self.waiting.is_none()))
     }
 }
 

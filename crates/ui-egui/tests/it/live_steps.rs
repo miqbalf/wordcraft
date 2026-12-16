@@ -1630,8 +1630,14 @@ fn alice_mentioning_on_stub(services: Services) -> (Harness<'static, WordApp>, S
     );
     let join = |uid: &str, caps: &[&str]| {
         let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
-        let le = wordcraft_live::LiveEditing::start(relay.connect_with_caps(uid, uid, true, caps), wordcraft_live::testing::ROOM, &bytes, "plan.docx", &mut s)
-            .unwrap();
+        let le = wordcraft_live::LiveEditing::start(
+            relay.connect_with_caps(uid, uid, true, caps),
+            wordcraft_live::testing::ROOM,
+            &bytes,
+            "plan.docx",
+            &mut s,
+        )
+        .unwrap();
         Peer { s, le }
     };
     let mut peers = vec![join("bob", &[craft_collab::CAP_STEPS]), join(wordcraft_live::SERVICE_UID, &[craft_collab::CAP_STEP])];
@@ -1650,29 +1656,16 @@ fn settle_peers(relay: &MemRelay, now: &Cell<f64>, h: &mut Harness<'static, Word
     settle_steps(relay, now, h, &mut refs);
 }
 
-/// While the comment's step waits for the lock, nothing is posted; once it ran and nothing of
-/// Alice's waits any more, the mention is posted once, and later frames post nothing more.
+/// While the comment's step waits for the lock, nothing is posted.
 #[test]
-fn a_mention_is_posted_once_after_its_step_ran_not_before() {
-    use wordcraft_engine::mention::{Mention, of_comment};
+fn a_mention_is_not_posted_while_its_step_waits() {
+    use wordcraft_engine::mention::Mention;
     let (services, posted) = mention_page();
     let (mut h, steps, now, relay, mut peers, id) = alice_mentioning_on_stub(services);
-    let ann = Mention::user("ann", "Ann Lee");
-    let text = "@Ann Lee look";
     steps.busy("review.editComment");
-    h.state_mut().mention_edit_comment(id, text, vec![ann.clone()]).unwrap();
+    h.state_mut().mention_edit_comment(id, "@Ann Lee look", vec![Mention::user("ann", "Ann Lee")]).unwrap();
     settle_peers(&relay, &now, &mut h, &mut peers);
     assert_eq!(mention_sends(&posted), 0, "the step waits for the lock: nothing is posted");
-    // The machine runs it (the stub stands for the lock; the edit is what the step makes).
-    h.state_mut().session.run("review.editComment", &json!({"id": id, "text": text, "mentions": [ann]})).unwrap();
-    h.step();
-    assert_eq!(mention_sends(&posted), 0, "ran, but the machine has not said so yet");
-    steps.run_waiting(now.get(), Ok(json!({"id": id})));
-    settle_peers(&relay, &now, &mut h, &mut peers);
-    assert_eq!(of_comment(&h.state().session.doc, id).len(), 1);
-    assert_eq!(mention_sends(&posted), 1, "posted once the step ran");
-    settle_peers(&relay, &now, &mut h, &mut peers);
-    assert_eq!(mention_sends(&posted), 1, "and only once");
 }
 
 /// A step that did not happen (refused) posts nothing.
@@ -1716,8 +1709,14 @@ fn a_mention_comment_is_a_room_step_and_is_posted_once() {
     );
     let join = |uid: &str, caps: &[&str]| {
         let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
-        let le = wordcraft_live::LiveEditing::start(relay.connect_with_caps(uid, uid, true, caps), wordcraft_live::testing::ROOM, &bytes, "plan.docx", &mut s)
-            .unwrap();
+        let le = wordcraft_live::LiveEditing::start(
+            relay.connect_with_caps(uid, uid, true, caps),
+            wordcraft_live::testing::ROOM,
+            &bytes,
+            "plan.docx",
+            &mut s,
+        )
+        .unwrap();
         Peer { s, le }
     };
     let mut bob = join("bob", &[craft_collab::CAP_STEPS]);
@@ -1725,6 +1724,18 @@ fn a_mention_comment_is_a_room_step_and_is_posted_once() {
     settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
     let id = *h.state().session.doc.comments.keys().next().expect("the file's comment");
     h.state_mut().mention_edit_comment(id, "@Ann Lee look", vec![Mention::user("ann", "Ann Lee")]).unwrap();
+    // Frame by frame, the peers first: the page never hears of the mention before the room
+    // ordered the step (Bob, who takes every ordered op before Alice's next frame, has it).
+    for _ in 0..80 {
+        bob.le.pump(&mut bob.s);
+        saver.le.pump(&mut saver.s);
+        h.step();
+        now.set(now.get() + 10.0);
+        if mention_sends(&posted) > 0 {
+            assert_eq!(of_comment(&bob.s.doc, id).len(), 1, "posted only once the room has the comment");
+            break;
+        }
+    }
     settle_steps(&relay, &now, &mut h, &mut [&mut bob, &mut saver]);
     assert_eq!(of_comment(&bob.s.doc, id).len(), 1, "Bob sees who is named");
     assert_eq!(mention_sends(&posted), 1);

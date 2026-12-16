@@ -42,8 +42,11 @@ pub fn parse(json: &str) -> Option<MentionIn> {
     match kind {
         "host" => {
             let mentions = v.get("mentions").and_then(Value::as_bool);
-            let focus_comment =
-                v.get("focusComment").and_then(Value::as_str).filter(|a| !a.is_empty() && a.len() <= MAX_ANCHOR && !a.contains(char::is_control)).map(str::to_string);
+            let focus_comment = v
+                .get("focusComment")
+                .and_then(Value::as_str)
+                .filter(|a| !a.is_empty() && a.len() <= MAX_ANCHOR && !a.contains(char::is_control))
+                .map(str::to_string);
             (mentions.is_some() || focus_comment.is_some()).then_some(MentionIn::Host { mentions, focus_comment })
         }
         "mention-search-result" => {
@@ -54,12 +57,19 @@ pub fn parse(json: &str) -> Option<MentionIn> {
         "mention-send-result" => Some(MentionIn::SendResult {
             id: id(&v)?,
             sent: strings(v.get("sent")),
-            need_share: v.get("needShare").and_then(Value::as_array).map(|l| l.iter().take(MAX_LIST).filter_map(mention).collect()).unwrap_or_default(),
+            need_share: v
+                .get("needShare")
+                .and_then(Value::as_array)
+                .map(|l| l.iter().take(MAX_LIST).filter_map(mention).collect())
+                .unwrap_or_default(),
             skipped: skips(v.get("skipped")),
         }),
-        "mention-share-result" => {
-            Some(MentionIn::ShareResult { id: id(&v)?, shared: strings(v.get("shared")), sent: strings(v.get("sent")), failed: skips(v.get("failed")) })
-        }
+        "mention-share-result" => Some(MentionIn::ShareResult {
+            id: id(&v)?,
+            shared: strings(v.get("shared")),
+            sent: strings(v.get("sent")),
+            failed: skips(v.get("failed")),
+        }),
         "mention-send-failed" | "mention-share-failed" => Some(MentionIn::Failed { id: id(&v)?, error: code(v.get("error")) }),
         _ => None,
     }
@@ -101,7 +111,8 @@ fn kind(v: &Value) -> Option<MentionKind> {
 }
 
 fn mention(v: &Value) -> Option<Mention> {
-    Mention { kind: kind(v)?, id: v.get("id")?.as_str()?.to_string(), label: v.get("label").and_then(Value::as_str).unwrap_or("").to_string() }.checked()
+    Mention { kind: kind(v)?, id: v.get("id")?.as_str()?.to_string(), label: v.get("label").and_then(Value::as_str).unwrap_or("").to_string() }
+        .checked()
 }
 
 fn person(v: &Value) -> Option<Person> {
@@ -113,7 +124,9 @@ fn person(v: &Value) -> Option<Person> {
 }
 
 fn strings(v: Option<&Value>) -> Vec<String> {
-    v.and_then(Value::as_array).map(|l| l.iter().take(MAX_LIST).filter_map(|s| s.as_str()).filter(|s| s.len() <= 254).map(str::to_string).collect()).unwrap_or_default()
+    v.and_then(Value::as_array)
+        .map(|l| l.iter().take(MAX_LIST).filter_map(|s| s.as_str()).filter(|s| s.len() <= 254).map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 fn skips(v: Option<&Value>) -> Vec<Skip> {
