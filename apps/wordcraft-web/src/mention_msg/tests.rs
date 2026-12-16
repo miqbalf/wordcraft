@@ -22,8 +22,10 @@ fn the_host_message_says_mentions_and_the_comment_to_show() {
 
 #[test]
 fn search_rows_are_checked_and_capped() {
-    let row =
-        |i: usize| json!({"kind": "user", "id": format!("u{i}"), "label": format!("User {i}"), "detail": "Nextcloud user", "access": i % 2 == 0});
+    let row = |i: usize| {
+        let access = i.is_multiple_of(2);
+        json!({"kind": "user", "id": format!("u{i}"), "label": format!("User {i}"), "detail": "Nextcloud user", "access": access})
+    };
     let mut people: Vec<Value> = (0..12).map(row).collect();
     people.insert(0, json!({"kind": "robot", "id": "x", "label": "X"}));
     people.insert(1, json!({"kind": "email", "id": "not an address", "label": "?"}));
