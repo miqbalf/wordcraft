@@ -159,6 +159,9 @@ pub struct LiveLink {
     /// The window's minimised state as last told to the step machine (desktop windows; a page
     /// reports its own visibility through the host).
     minimized: bool,
+    /// What the status bar says for a refused link instead of the relay's words, as the host set
+    /// it ([`WordApp::live_refused_line`]).
+    refused_line: Option<String>,
 }
 
 impl LiveLink {
@@ -180,6 +183,12 @@ impl LiveLink {
     /// The editing link itself, for reading its state.
     pub fn editing(&self) -> &LiveEditing<DynHub> {
         &self.editing
+    }
+
+    /// The relay's code for the refusal [`LiveStatus::Refused`] reports (`craft_collab::REFUSED_SCHEMA`
+    /// when the room edits with another build), until a join is granted again.
+    pub fn refused_code(&self) -> Option<&str> {
+        self.editing.core().refused_code()
     }
 }
 
@@ -246,6 +255,7 @@ impl WordApp {
             steps: None,
             step_ui: steps::StepUi::default(),
             minimized: false,
+            refused_line: None,
         })));
         Ok(())
     }
@@ -311,6 +321,19 @@ impl WordApp {
         let copies = old.editing.stop(&mut self.session);
         self.keep_live_copies(copies);
         true
+    }
+
+    /// The status bar's line while the link is refused, in place of the relay's words: the host
+    /// knows what the person can do about it (the desktop: update the app). `line` is in English.
+    /// False when nothing is linked.
+    pub fn live_refused_line(&mut self, line: &str) -> bool {
+        match &mut self.live {
+            Some(LiveMode::Linked(link)) => {
+                link.refused_line = Some(line.to_owned());
+                true
+            }
+            _ => false,
+        }
     }
 
     /// A fresh ticket from the host: the hub uses it for its next (re)connect, and a hub the
@@ -626,7 +649,7 @@ impl WordApp {
                 Some((_, secs)) => (i18n::fmt(tl!("Live · saved {time}"), &[("time", &crate::local_time::clock_time(*secs))]), None),
                 None => (tl!("Live").to_string(), None),
             },
-            LiveStatus::Refused(why) => (tl!(why.as_str()).to_string(), None),
+            LiveStatus::Refused(why) => (tl!(link.refused_line.as_deref().unwrap_or(why.as_str())).to_string(), None),
             LiveStatus::Broken(why) => {
                 let line = if self.session.dirty { ENDED_UNSAVED } else { ENDED };
                 (tl!(line).to_string(), Some(tl!(why.as_str()).to_string()))

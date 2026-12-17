@@ -7866,6 +7866,7 @@ dependencies = [
  "arboard",
  "chrono",
  "clipboard-win",
+ "craft-collab",
  "craft-print",
  "craft-proof",
  "craft-share",

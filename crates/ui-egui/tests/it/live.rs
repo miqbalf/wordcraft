@@ -405,6 +405,23 @@ fn a_refused_connection_says_why_until_a_fresh_ticket_joins() {
 }
 
 #[test]
+fn a_refusal_shows_the_hosts_line_in_place_of_the_relays_words() {
+    let relay = MemRelay::new();
+    let mut bob = Bob::join(&relay);
+    let (mut h, hub) = alice(&relay, Access::Edit, true);
+    settle(&relay, &mut h, &mut bob);
+    relay.refuse(&hub, craft_collab::REFUSED_SCHEMA, "edited live by another app or version");
+    relay.drop_link_after_read(&hub);
+    settle(&relay, &mut h, &mut bob);
+    assert_eq!(h.state().live_link().and_then(|l| l.refused_code()), Some(craft_collab::REFUSED_SCHEMA), "the relay's code is read");
+    assert!(has_label(&h, "edited live by another app or version"), "the relay's words until the host says otherwise");
+    assert!(h.state_mut().live_refused_line("Update the app, then reopen the file."));
+    settle(&relay, &mut h, &mut bob);
+    assert!(has_label(&h, "Update the app, then reopen the file."), "the host's line");
+    assert!(h.state_mut().run("text.insert", json!({"text": "Z"})).is_err(), "no edits");
+}
+
+#[test]
 fn the_save_refusal_stays_on_the_status_bar() {
     let relay = MemRelay::new();
     let mut bob = Bob::join(&relay);

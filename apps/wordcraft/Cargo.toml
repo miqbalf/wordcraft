@@ -19,6 +19,8 @@ wordcraft-fonts = { workspace = true }
 wordcraft-ui-egui = { workspace = true }
 # `--live-session`: the desktop join to a live room, over the native relay link.
 wordcraft-live = { workspace = true, features = ["native-hub"] }
+# The relay's refusal codes (a room of another build refuses the join: no fallback then).
+craft-collab = { workspace = true }
 # The control key file's location (shared with the MCP bridge).
 wordcraft-control-key = { workspace = true }
 # Share: the Nextcloud desktop client's synced folder that holds the open file.
@@ -33,6 +35,10 @@ chrono = { workspace = true }
 # Grammar check and AI help (DG1): the craft_office token routes over HTTPS. Already in the build
 # through craft-update and craft-font-store, at this version (rustls).
 ureq = "3.5"
+
+[dev-dependencies]
+# The live-session tests join craft-live's in-memory relay.
+wordcraft-live = { workspace = true, features = ["native-hub", "test-util"] }
 
 [build-dependencies]
 # Icon + VERSIONINFO for wordcraft.exe; build.rs only uses it when the target is Windows.

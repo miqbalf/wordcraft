@@ -13,6 +13,12 @@
 //! `{"v":1,"reason":"…"}`, an English reason with no secret), before the copy is shown, so the
 //! launcher switches to its check-out flow and uploads the saves. Once written it stays, even if
 //! the relay answers later: the file is edited as a copy until it is opened again.
+//!
+//! Except when the relay refuses the join because the room edits with another build
+//! ([`craft_collab::REFUSED_SCHEMA`]): others are editing the file live right now, so a copy
+//! edited here would fall behind them and its saves would go up next to the room. As in the web
+//! app, the window then stays on the room with editing off, writes no fallback signal, joins no
+//! more, and says [`NEWER_BUILD`].
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -31,13 +37,17 @@ pub const NOT_LIVE_LOCAL: &str = "Live editing isn't available ({error}). This i
 pub const NO_COPY: &str = "no file was given to edit";
 /// The reason when the relay did not let the window join within [`JOIN_WAIT`].
 pub const NO_ANSWER: &str = "the live editing service did not answer";
+/// The status line when the relay refused the join because the room edits with another build
+/// ([`craft_collab::REFUSED_SCHEMA`]): the window stays on the room, read-only, and never falls
+/// back to the copy, which would be edited next to the live room and uploaded over it.
+pub const NEWER_BUILD: &str = "This file is being edited live with a newer version. Update udinCraft, then reopen the file.";
 /// How long the window waits for the room before it edits the copy instead.
 pub const JOIN_WAIT: Duration = Duration::from_secs(20);
 
 /// A running desktop join: the relay link's runtime and the session file's watch.
 pub struct LiveSession {
-    /// Kept for the link's socket task; dropped with the window.
-    _runtime: Runtime,
+    /// Kept for the link's socket task; dropped with the window (none for a test's hub).
+    _runtime: Option<Runtime>,
     watch: SessionWatch,
     session: PathBuf,
     copy: PathBuf,
@@ -68,10 +78,22 @@ impl LiveSession {
 
     fn join(app: &mut WordApp, session: &Path, copy: &Path) -> Result<LiveSession, String> {
         let file = desktop::read(session).map_err(|e| e.to_string())?;
-        let bytes = wordcraft_engine::io::read_document(copy)?;
         let runtime = desktop::runtime().map_err(|e| e.to_string())?;
         let hub = desktop::connect(runtime.handle(), &file);
-        app.start_live(Box::new(hub), &file.room, &bytes, &file.file_name(copy), file.access())?;
+        Self::join_on(app, session, file, copy, Box::new(hub), Some(runtime))
+    }
+
+    /// [`LiveSession::join`] over `hub` (`runtime` runs it, when it needs one).
+    fn join_on(
+        app: &mut WordApp,
+        session: &Path,
+        file: desktop::LiveSessionFile,
+        copy: &Path,
+        hub: Box<dyn craft_collab::Hub>,
+        runtime: Option<Runtime>,
+    ) -> Result<LiveSession, String> {
+        let bytes = wordcraft_engine::io::read_document(copy)?;
+        app.start_live(hub, &file.room, &bytes, &file.file_name(copy), file.access())?;
         log::info!("live: joining {:?}", file);
         if !file.saver {
             // The room's own state says so too once it is joined (the status bar's line); the
@@ -93,6 +115,16 @@ impl LiveSession {
     /// when the session changed; until the room is joined, fall back to the copy when it can't be.
     pub fn frame(&mut self, app: &mut WordApp, now: Instant) {
         if self.done {
+            return;
+        }
+        if refused_by_another_build(app) {
+            // As the web app does: the window stays on the room with editing off, and neither
+            // falls back to the copy nor joins again (a later ticket would only be refused, or
+            // start a new room from this window's older copy).
+            log::warn!("live: the room edits with another build; the file stays read-only");
+            self.done = true;
+            app.live_refused_line(NEWER_BUILD);
+            app.status_long(tl!(NEWER_BUILD));
             return;
         }
         if !self.joined
@@ -134,6 +166,11 @@ impl LiveSession {
             LiveStatus::Connecting | LiveStatus::Reconnecting => (now.duration_since(self.started) >= JOIN_WAIT).then(|| NO_ANSWER.to_owned()),
         }
     }
+}
+
+/// Whether the relay refused the link because the room edits with another build of WordCraft.
+fn refused_by_another_build(app: &WordApp) -> bool {
+    app.live_link().is_some_and(|link| matches!(link.status(), LiveStatus::Refused(_)) && link.refused_code() == Some(craft_collab::REFUSED_SCHEMA))
 }
 
 /// Tell the launcher this window edits the copy, not the room (see the module documentation),
@@ -196,7 +233,52 @@ pub fn take_working_copy(files: &mut Vec<String>, other_files: &mut Vec<PathBuf>
 mod tests {
     use super::*;
     use wordcraft_engine::Session;
+    use wordcraft_live::testing::MemRelay;
     use wordcraft_ui_egui::Services;
+
+    /// The relay's words when the room edits with another build (collab-craft `Refusal::Schema`).
+    const SCHEMA_DETAIL: &str = "this file is being edited live by another app or version (wordcraft/2_x99); reopen it once that session has ended";
+
+    #[test]
+    fn a_room_of_another_build_keeps_the_file_read_only_and_never_falls_back_to_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("Plan.txt");
+        std::fs::write(&copy, "Local words").unwrap();
+        let session = dir.path().join("live.json");
+        let body = r#"{"v":1,"server":"http://127.0.0.1:9","ticket":"t.s","relayUrl":"/craft","room":"oc:1","readOnly":false}"#;
+        std::fs::write(&session, body).unwrap();
+        let file = desktop::read(&session).unwrap();
+        let relay = MemRelay::new();
+        let hub = relay.connect("alice", "Alice", true);
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+        let mut live = LiveSession::join_on(&mut app, &session, file, &copy, Box::new(hub.clone()), None).expect("the join starts");
+        // The relay refuses the join and closes the link, as it does for a room of another build.
+        relay.drop_link(&hub);
+        relay.refuse(&hub, craft_collab::REFUSED_SCHEMA, SCHEMA_DETAIL);
+        relay.drop_link_after_read(&hub);
+        let ctx = egui::Context::default();
+        app.logic(&ctx);
+        live.frame(&mut app, Instant::now());
+        app.logic(&ctx);
+        live.frame(&mut app, Instant::now() + JOIN_WAIT);
+        assert_eq!(fallback_reason(&session), None, "the launcher is never told to upload the copy");
+        let link = app.live_link().expect("the window stays on the room, not on a copy of its own");
+        assert!(matches!(link.status(), LiveStatus::Refused(_)), "{:?}", link.status());
+        assert_ne!(app.session.path.as_deref(), Some(copy.as_path()), "Save does not write the working copy");
+        let status = app.status_msg.as_ref().map(|(s, _)| s.clone()).unwrap_or_default();
+        assert_eq!(status, NEWER_BUILD, "the person is told what to do");
+        let text = |app: &WordApp| -> String { app.session.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.text.clone()).collect() };
+        let before = text(&app);
+        assert!(app.run("text.insert", serde_json::json!({"text": "Z"})).is_err(), "no edits");
+        assert_eq!(text(&app), before, "the document stays as it was");
+        assert!(app.run("file.save", serde_json::json!({})).is_err(), "nothing is saved over the working copy");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "Local words", "the working copy is untouched");
+        // A fresh ticket from the launcher is not handed on: the window does not join again.
+        std::fs::write(&session, body.replace("t.s", "t2.s")).unwrap();
+        live.frame(&mut app, Instant::now() + JOIN_WAIT * 2);
+        assert_eq!(relay.tokens(&hub), Vec::<String>::new(), "no reconnect with the new ticket");
+        assert_eq!(fallback_reason(&session), None);
+    }
 
     #[test]
     fn a_session_file_of_another_version_opens_the_working_copy_and_says_why() {
