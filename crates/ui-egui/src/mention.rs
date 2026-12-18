@@ -18,7 +18,10 @@
 //!   nobody is told).
 //! - Results and failures are plain sentences in the pane and on the status line.
 //!
-//! The desktop app has no host for this: no picker, comments as before.
+//! The desktop app answers the same messages itself (`apps/wordcraft`'s `mention_net`): in a
+//! live session whose file carries the launcher's assist token it calls craft_office's token
+//! routes over HTTPS, and says `mentions: true` only then. Elsewhere: no picker, comments as
+//! before. Both hosts read the routes' answers with [`wire`].
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -30,6 +33,8 @@ use wordcraft_engine::mention::{self, Mention, MentionKind};
 
 use super::WordApp;
 use crate::i18n;
+
+pub mod wire;
 
 /// How long the picker waits after the last key before it asks the page.
 pub const SEARCH_DEBOUNCE_MS: f64 = 250.0;
@@ -60,6 +65,8 @@ pub const NO_SHARE_RIGHT: &str = "you can't share this file";
 pub const MAIL_SHARE_OFF: &str = "sharing by email is off on this server";
 pub const SHARE_FAILED: &str = "sharing didn't work";
 pub const ERR_SESSION: &str = "your session ended, reload the page to sign in again";
+/// The desktop's assist token is missing, expired or refused (`signed_out`).
+pub const ERR_SIGNED_OUT: &str = "you're signed out, sign in through udinCraft Launcher";
 pub const OTHER_REASON: &str = "the server refused";
 pub const ITS_YOU: &str = "You don't need to mention yourself.";
 pub const NO_EMAIL: &str = "{name} was told in Nextcloud, but the email didn't go out.";
@@ -326,6 +333,7 @@ fn error_text(error: &str) -> &'static str {
         "not_found" => tl!(ERR_NOT_FOUND),
         "busy" => tl!(ERR_BUSY),
         "session_expired" => tl!(ERR_SESSION),
+        "signed_out" => tl!(ERR_SIGNED_OUT),
         _ => tl!(ERR_UNAVAILABLE),
     }
 }
