@@ -59,5 +59,20 @@ reloads.
   (`mail_failed` for an address, `notify_failed`, a failed share) may be mentioned again in a
   later edit to retry.
 
-The desktop app has no page to ask, so it shows no picker; mentions made on the web keep their
-links in the file and show as `@label` there.
+## Desktop
+
+The desktop app has no page to ask: `apps/wordcraft`'s `mention_net` answers the same messages
+itself, over HTTPS to craft_office's token routes with the udinCraft launcher's assist token
+(header `X-Craft-Assist-Token`, never in the URL or a log):
+
+- `GET {server}/index.php/apps/craft_office/assist/v1/mentions/search?fileId=&q=`
+- `POST …/assist/v1/mentions/notify` and `…/mentions/share`, body
+  `{fileId, commentId, mentions, excerpt, anchor}`.
+
+The answers are the page routes' ones, checked before sending and read as the page does (the
+shared reader is `ui-egui`'s `mention::wire`). Mentions are on only while the window edits a file
+live (`--live-session`) and that session file holds a usable assist token; `fileId` comes from
+the same file. Without one (no token, expired, refused, or the window fell back to editing a
+copy) there is no picker, and mentions made elsewhere keep their links and show as `@label`. One
+code differs from the page: a 401 (the token was refused) is `signed_out`, "sign in through
+udinCraft Launcher", and turns mentions off until the launcher renews the token.

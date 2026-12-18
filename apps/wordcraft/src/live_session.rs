@@ -111,6 +111,12 @@ impl LiveSession {
         })
     }
 
+    /// Whether the window still edits the file live: it has not fallen back to the copy, nor
+    /// stopped on a room of another build.
+    pub fn is_live(&self) -> bool {
+        !self.done
+    }
+
     /// Once a frame (`now` is the caller's clock): pass a refreshed ticket to the link, or end it
     /// when the session changed; until the room is joined, fall back to the copy when it can't be.
     pub fn frame(&mut self, app: &mut WordApp, now: Instant) {
