@@ -110,10 +110,12 @@ enum Told {
     SignedOut,
 }
 
-/// The shared state of the host: the token in use and the ones the server refused.
+/// The shared state of the host: the token in use, the file it came from, and the ones the
+/// server refused.
 #[derive(Default)]
 struct Shared {
     creds: Option<Creds>,
+    from: Option<PathBuf>,
     /// Tokens the server answered 401 to: never used again, even if the file still holds them.
     refused: Vec<String>,
 }
@@ -153,9 +155,7 @@ impl AssistNet {
                     .spawn(move || {
                         let answer = ask(&creds, &out);
                         if matches!(&answer, AssistIn::ProofFailed { error, .. } | AssistIn::AiFailed { error, .. } if error == wire::SIGNED_OUT) {
-                            let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                            s.refused.push(creds.token.clone());
-                            s.creds = None;
+                            CredsHandle(shared).refuse(&creds.token);
                         }
                         // The window may have closed: nothing waits then.
                         let _ = tx.send(answer);
@@ -166,6 +166,11 @@ impl AssistNet {
             }),
             inbox: self.inbox.clone(),
         }
+    }
+
+    /// The token as other token routes use it (the desktop's comment mentions).
+    pub fn creds_handle(&self) -> CredsHandle {
+        CredsHandle(self.shared.clone())
     }
 
     /// Once a frame: re-reads the token file every [`RELOAD`], tells the window when assist
@@ -190,12 +195,36 @@ impl AssistNet {
     }
 
     fn reload(&mut self, now: chrono::DateTime<chrono::Utc>) {
-        let found = self.files.iter().find_map(|f| read(f, now));
+        let found = self.files.iter().find_map(|f| Some((f.clone(), read(f, now)?)));
         let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        s.creds = found.filter(|c| !s.refused.contains(&c.token));
+        let found = found.filter(|(_, c)| !s.refused.contains(&c.token));
+        (s.from, s.creds) = found.map_or((None, None), |(f, c)| (Some(f), Some(c)));
         // Only the latest refusals matter: the launcher renews into a new token.
         let keep = s.refused.len().saturating_sub(8);
         s.refused.drain(..keep);
+    }
+}
+
+/// The host's current token, shared with the other token routes' clients: they use it as it is
+/// renewed, and a refusal from any route retires it for all of them.
+#[derive(Clone)]
+pub struct CredsHandle(Arc<Mutex<Shared>>);
+
+impl CredsHandle {
+    /// The token in use, if it came from `file`.
+    pub fn from_file(&self, file: &Path) -> Option<Creds> {
+        let s = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        s.creds.clone().filter(|_| s.from.as_deref() == Some(file))
+    }
+
+    /// The server answered 401 to `token`: never use it again, even if its file still holds it.
+    pub fn refuse(&self, token: &str) {
+        let mut s = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        s.refused.push(token.to_string());
+        if s.creds.as_ref().is_some_and(|c| c.token == token) {
+            s.creds = None;
+            s.from = None;
+        }
     }
 }
 
@@ -249,19 +278,37 @@ pub fn ask(creds: &Creds, out: &AssistOut) -> AssistIn {
 /// is followed (the token must not travel to another address). Errors carry nothing: the caller
 /// logs only a code.
 fn post(url: &str, token: &str, timeout: Duration, body: &str) -> Result<(u16, String), ()> {
+    call("POST", url, &[], token, timeout, Some(body), MAX_ANSWER_BYTES)
+}
+
+/// One request to a token route: `method` (GET or POST, with `body` as JSON) to `url` with
+/// `query` (encoded here) and the token header; the status and, for a 200, at most `limit`
+/// bytes of body. No redirect is followed. Errors carry nothing: the caller logs only a code.
+pub fn call(method: &str, url: &str, query: &[(&str, String)], token: &str, timeout: Duration, body: Option<&str>, limit: u64) -> Result<(u16, String), ()> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).max_redirects(0).build().into();
-    let mut res = agent
-        .post(url)
-        .header(TOKEN_HEADER, token)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .send(body)
-        .map_err(|_| ())?;
+    let mut res = match (method, body) {
+        ("GET", None) => {
+            let mut req = agent.get(url);
+            for (k, v) in query {
+                req = req.query(*k, v);
+            }
+            req.header(TOKEN_HEADER, token).header("Accept", "application/json").call()
+        }
+        ("POST", Some(body)) => {
+            let mut req = agent.post(url);
+            for (k, v) in query {
+                req = req.query(*k, v);
+            }
+            req.header(TOKEN_HEADER, token).header("Content-Type", "application/json").header("Accept", "application/json").send(body)
+        }
+        _ => return Err(()),
+    }
+    .map_err(|_| ())?;
     let status = res.status().as_u16();
     if status != 200 {
         return Ok((status, String::new()));
     }
-    let text = res.body_mut().with_config().limit(MAX_ANSWER_BYTES).read_to_string().map_err(|_| ())?;
+    let text = res.body_mut().with_config().limit(limit).read_to_string().map_err(|_| ())?;
     Ok((status, text))
 }
 

@@ -3,18 +3,18 @@ use std::net::TcpListener;
 
 use super::*;
 
-const TOKEN: &str = "cGF5bG9hZA.c2lnbmF0dXJl";
+pub(crate) const TOKEN: &str = "cGF5bG9hZA.c2lnbmF0dXJl";
 
 /// What the fake server saw of one request.
-struct Seen {
-    request_line: String,
-    headers: Vec<(String, String)>,
-    body: String,
+pub(crate) struct Seen {
+    pub(crate) request_line: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: String,
 }
 
 /// A fake craft_office on 127.0.0.1 that answers each request with the next of `answers`
 /// (status, body) and hands back what it saw.
-fn server(answers: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<Vec<Seen>>) {
+pub(crate) fn server(answers: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<Vec<Seen>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let handle = std::thread::spawn(move || {
@@ -61,7 +61,7 @@ fn check(id: &str, text: &str) -> AssistOut {
     AssistOut::ProofCheck { id: id.into(), language: "auto".into(), text: text.into() }
 }
 
-fn session_json(server: &str, token: &str, expires: chrono::DateTime<chrono::Utc>) -> String {
+pub(crate) fn session_json(server: &str, token: &str, expires: chrono::DateTime<chrono::Utc>) -> String {
     json!({"v": 1, "server": server, "fileId": 7, "ticket": "t", "assist": {"token": token, "expiresAt": expires.to_rfc3339(), "proof": true, "ai": false}}).to_string()
 }
 
@@ -146,7 +146,7 @@ fn only_an_unexpired_token_for_a_safe_server_is_used() {
     assert!(creds_from(&json!({"v": 1, "server": "https://a.example", "ticket": "t"}).to_string(), now).is_none(), "a session file without assist");
 }
 
-fn scratch(name: &str) -> PathBuf {
+pub(crate) fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("wc-assist-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

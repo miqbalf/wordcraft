@@ -24,6 +24,7 @@ mod graphics;
 #[cfg(any(target_os = "linux", test))]
 mod linux_gpu;
 mod live_session;
+mod mention_net;
 mod logging;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod portal_save;
@@ -55,6 +56,8 @@ struct App(
     Option<live_session::LiveSession>,
     // Grammar check and AI help with the launcher's assist token (DG1).
     assist_net::AssistNet,
+    // Comment @mentions with the same token, in a live session (`mention_net`).
+    Option<mention_net::MentionNet>,
     #[cfg(target_os = "macos")] fmv_macos_events::Inbox,
 );
 
@@ -64,11 +67,14 @@ impl eframe::App for App {
     /// on unsaved changes and active printing.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(target_os = "macos")]
-        apple_events::poll(&self.7, &mut self.0, ctx);
+        apple_events::poll(&self.8, &mut self.0, ctx);
         if let Some(live) = &mut self.5 {
             live.frame(&mut self.0, std::time::Instant::now());
         }
         self.6.frame(std::time::Instant::now());
+        if let Some(mentions) = &mut self.7 {
+            mentions.frame(self.5.as_ref().is_some_and(live_session::LiveSession::is_live));
+        }
         self.0.logic(ctx);
         self.3.show(frame);
         let mut window = self.4;
@@ -790,6 +796,13 @@ fn main() -> eframe::Result {
             // launcher's account-wide one (every other file, local ones too).
             let assist = assist_net::AssistNet::new(live.iter().cloned().chain(assist_net::account_file()).collect(), cc.egui_ctx.clone());
             app.services.assist = Some(assist.host());
+            // Comment @mentions: only live, with the session file's own token.
+            let mentions = live.as_deref().and_then(|session| {
+                mention_net::MentionNet::new(session, assist.creds_handle(), std::sync::Arc::new(mention_net::Ureq), cc.egui_ctx.clone())
+            });
+            if let Some(m) = &mentions {
+                app.services.mentions = Some(m.host());
+            }
             let live = live.and_then(|session| {
                 let copy = live_session::take_working_copy(&mut files, &mut other_files);
                 live_session::LiveSession::start(&mut app, &session, copy.as_deref())
@@ -811,6 +824,7 @@ fn main() -> eframe::Result {
                 RawWindowState::default(),
                 live,
                 assist,
+                mentions,
                 #[cfg(target_os = "macos")]
                 apple_events.connect(&cc.egui_ctx),
             )))
