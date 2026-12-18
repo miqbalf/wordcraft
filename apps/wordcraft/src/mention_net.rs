@@ -237,7 +237,7 @@ impl MentionNet {
                 std::thread::Builder::new()
                     .name("mentions".into())
                     .spawn(move || {
-                        let current = creds.from_file(&session);
+                        let current = creds.for_file(&session);
                         let Some(answer) = ask(&*http, current.as_ref(), file_id, &out) else { return };
                         if let (Some(c), MentionIn::SearchFailed { error, .. } | MentionIn::Failed { error, .. }) = (&current, &answer)
                             && error == SIGNED_OUT
@@ -260,7 +260,7 @@ impl MentionNet {
     pub fn frame(&mut self, live: bool) {
         let mut inbox = self.inbox.borrow_mut();
         inbox.extend(self.rx.try_iter());
-        let on = live && self.creds.from_file(&self.session).is_some();
+        let on = live && self.creds.for_file(&self.session).is_some();
         if self.told != Some(on) {
             self.told = Some(on);
             inbox.push(MentionIn::Host { mentions: Some(on), focus_comment: None });

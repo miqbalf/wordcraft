@@ -212,7 +212,7 @@ pub struct CredsHandle(Arc<Mutex<Shared>>);
 
 impl CredsHandle {
     /// The token in use, if it came from `file`.
-    pub fn from_file(&self, file: &Path) -> Option<Creds> {
+    pub fn for_file(&self, file: &Path) -> Option<Creds> {
         let s = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         s.creds.clone().filter(|_| s.from.as_deref() == Some(file))
     }
@@ -321,4 +321,4 @@ pub fn call(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
