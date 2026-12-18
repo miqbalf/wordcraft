@@ -284,7 +284,15 @@ fn post(url: &str, token: &str, timeout: Duration, body: &str) -> Result<(u16, S
 /// One request to a token route: `method` (GET or POST, with `body` as JSON) to `url` with
 /// `query` (encoded here) and the token header; the status and, for a 200, at most `limit`
 /// bytes of body. No redirect is followed. Errors carry nothing: the caller logs only a code.
-pub fn call(method: &str, url: &str, query: &[(&str, String)], token: &str, timeout: Duration, body: Option<&str>, limit: u64) -> Result<(u16, String), ()> {
+pub fn call(
+    method: &str,
+    url: &str,
+    query: &[(&str, String)],
+    token: &str,
+    timeout: Duration,
+    body: Option<&str>,
+    limit: u64,
+) -> Result<(u16, String), ()> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).max_redirects(0).build().into();
     let mut res = match (method, body) {
         ("GET", None) => {

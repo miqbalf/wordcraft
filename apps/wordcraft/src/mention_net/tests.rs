@@ -58,7 +58,9 @@ fn one(answer: Result<(u16, String), ()>, out: &MentionOut) -> (MentionIn, Fake)
 
 #[test]
 fn a_search_asks_the_file_and_query_and_reads_the_rows_as_the_web_app_does() {
-    let mut rows: Vec<Value> = (0..12).map(|i| json!({"kind": "user", "id": format!("u{i}"), "label": format!("User {i}"), "detail": "Nextcloud user", "access": i != 1})).collect();
+    let mut rows: Vec<Value> = (0..12)
+        .map(|i| json!({"kind": "user", "id": format!("u{i}"), "label": format!("User {i}"), "detail": "Nextcloud user", "access": i != 1}))
+        .collect();
     rows.insert(0, json!({"kind": "robot", "id": "x", "label": "X"}));
     rows.insert(2, json!({"kind": "email", "id": "Chris@Example.org", "label": "Chris", "detail": "Chris@Example.org", "access": null}));
     let (got, http) = one(ok(json!({"people": rows})), &search("mn-1-2", "chri s"));
@@ -89,7 +91,12 @@ fn send_and_share_post_the_web_routes_fields_and_read_their_lists() {
     );
     assert_eq!(
         got,
-        MentionIn::SendResult { id: "mn-3".into(), sent: vec!["ann".into()], need_share: vec![zed.clone()], skipped: vec![Skip { id: "bob".into(), reason: "rate_limited".into() }] }
+        MentionIn::SendResult {
+            id: "mn-3".into(),
+            sent: vec!["ann".into()],
+            need_share: vec![zed.clone()],
+            skipped: vec![Skip { id: "bob".into(), reason: "rate_limited".into() }]
+        }
     );
 
     // Share and mention: the person the notify answer said can't open the file.
@@ -103,9 +110,15 @@ fn send_and_share_post_the_web_routes_fields_and_read_their_lists() {
 #[test]
 fn failures_become_the_pages_codes() {
     let ann = || vec![Mention::user("ann", "Ann")];
-    for (status, code) in [(400, "bad_request"), (403, "forbidden"), (404, "not_found"), (412, "session_expired"), (429, "busy"), (500, "unavailable")] {
+    for (status, code) in
+        [(400, "bad_request"), (403, "forbidden"), (404, "not_found"), (412, "session_expired"), (429, "busy"), (500, "unavailable")]
+    {
         assert_eq!(one(Ok((status, String::new())), &send("a1", ann())).0, MentionIn::Failed { id: "a1".into(), error: code.into() }, "{status}");
-        assert_eq!(one(Ok((status, String::new())), &search("a2", "an")).0, MentionIn::SearchFailed { id: "a2".into(), error: code.into() }, "{status}");
+        assert_eq!(
+            one(Ok((status, String::new())), &search("a2", "an")).0,
+            MentionIn::SearchFailed { id: "a2".into(), error: code.into() },
+            "{status}"
+        );
     }
     // The token routes' refusal: sign in through the launcher, not "reload the page".
     assert_eq!(one(Ok((401, String::new())), &share("a3", ann())).0, MentionIn::Failed { id: "a3".into(), error: SIGNED_OUT.into() });
@@ -130,7 +143,13 @@ fn what_the_page_refuses_is_not_sent() {
     assert_eq!(ask(&http, None, 7, &search("b4", "an")), Some(MentionIn::SearchFailed { id: "b4".into(), error: SIGNED_OUT.into() }));
     assert_eq!(http.calls(), 0);
     // A long excerpt is cut, by characters.
-    let long = MentionOut::Send { id: "b5".into(), comment_id: "c".into(), mentions: vec![Mention::user("ann", "Ann")], excerpt: "é".repeat(5000), anchor: String::new() };
+    let long = MentionOut::Send {
+        id: "b5".into(),
+        comment_id: "c".into(),
+        mentions: vec![Mention::user("ann", "Ann")],
+        excerpt: "é".repeat(5000),
+        anchor: String::new(),
+    };
     let body = request(7, &long).unwrap().body.unwrap();
     assert!(body["excerpt"].as_str().unwrap().chars().count() < 5000);
 }

@@ -24,8 +24,8 @@ mod graphics;
 #[cfg(any(target_os = "linux", test))]
 mod linux_gpu;
 mod live_session;
-mod mention_net;
 mod logging;
+mod mention_net;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod portal_save;
 mod prefs_merge;

@@ -96,9 +96,12 @@ pub fn request(file_id: u64, out: &MentionOut) -> Result<Req, &'static str> {
             }
             Ok(Req { method: "GET", path: SEARCH_PATH, query: vec![("fileId", file_id.to_string()), ("q", q.clone())], body: None })
         }
-        MentionOut::Send { comment_id, mentions, excerpt, anchor, .. } => {
-            Ok(Req { method: "POST", path: NOTIFY_PATH, query: Vec::new(), body: Some(comment_body(file_id, comment_id, mentions, excerpt, anchor)?) })
-        }
+        MentionOut::Send { comment_id, mentions, excerpt, anchor, .. } => Ok(Req {
+            method: "POST",
+            path: NOTIFY_PATH,
+            query: Vec::new(),
+            body: Some(comment_body(file_id, comment_id, mentions, excerpt, anchor)?),
+        }),
         MentionOut::Share { comment_id, mentions, excerpt, anchor, .. } => {
             Ok(Req { method: "POST", path: SHARE_PATH, query: Vec::new(), body: Some(comment_body(file_id, comment_id, mentions, excerpt, anchor)?) })
         }
