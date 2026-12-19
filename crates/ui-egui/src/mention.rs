@@ -180,16 +180,28 @@ pub struct Token {
 /// The `@name` the caret (a character index) is at the end of, if any: the `@` starts the text
 /// or follows a space or punctuation (so an address being typed, `bob@x`, opens nothing), and
 /// the query is one line of at most [`MAX_QUERY_CHARS`] characters that does not start with a
-/// space.
+/// space. An email address typed after the `@` (`@bob@x.org`) is one query, `bob@x.org`, so
+/// the page can offer the address: the query holds at most one more `@`, and then no space.
 pub fn token_at(text: &str, caret_chars: usize) -> Option<Token> {
     let end = text.char_indices().nth(caret_chars).map_or(text.len(), |(i, _)| i);
     let before = &text[..end];
-    let at = before.rfind('@')?;
+    let mut at = before.rfind('@')?;
+    // The `@` inside an address: the mention's `@` is the one that starts the same word.
+    let word = before.char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
+    if let Some(first) = before.get(word..at).and_then(|w| w.rfind('@')) {
+        at = word + first;
+    }
     if before[..at].chars().next_back().is_some_and(char::is_alphanumeric) {
         return None;
     }
     let query = &before[at + 1..];
-    if query.contains(['\n', '\r', '@']) || query.starts_with(char::is_whitespace) || query.contains("  ") || query.chars().count() > MAX_QUERY_CHARS
+    let inner = query.matches('@').count();
+    if query.contains(['\n', '\r'])
+        || inner > 1
+        || (inner == 1 && (query.starts_with('@') || query.contains(char::is_whitespace)))
+        || query.starts_with(char::is_whitespace)
+        || query.contains("  ")
+        || query.chars().count() > MAX_QUERY_CHARS
     {
         return None;
     }
