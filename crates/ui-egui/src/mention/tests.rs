@@ -96,6 +96,20 @@ fn an_at_opens_a_token_only_after_a_space_or_at_the_start() {
     assert_eq!(token_at("@ann and more", 4).map(|t| (t.at, t.end)), Some((0, 4)));
 }
 
+/// An address typed after `@` stays one query to its end, so the page can offer the address
+/// (it does only for a whole address); a plain address in the text still opens nothing.
+#[test]
+fn an_address_after_an_at_is_one_query() {
+    let text = "hi @sweeping.speed@gmail.com";
+    let caret = text.chars().count();
+    assert_eq!(token_at(text, caret).map(|t| (t.at, t.query)), Some((3, "sweeping.speed@gmail.com".into())));
+    assert_eq!(token_at("@bob@", 5).map(|t| t.query), Some("bob@".into()), "the list stays open while the domain is typed");
+    assert_eq!(token_at("mail bob@x.org", 14), None, "an address without a leading @");
+    assert_eq!(token_at("@bob@x@y", 8), None, "two more @ is no address");
+    assert_eq!(token_at("@@x", 3), None);
+    assert_eq!(token_at("hi\u{a0}@bob@x", 9).map(|t| t.query), Some("bob@x".into()), "after a wide space");
+}
+
 /// Typing after `@` asks the page once the keys pause; a stale answer is not shown; Up and
 /// Down wrap; choosing replaces `@query` with `@label `.
 #[test]
