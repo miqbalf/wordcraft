@@ -3,7 +3,7 @@
 # exports them for the later steps of the job.
 #   CRAFT_FONTS_REF set   storytold/craft-fonts at that commit in ../craft-fonts (CRAFT_FONTS_DIR,
 #                         CRAFT_FONTS_REQUIRED=1)
-#   craft-i18n.rev there  storytold/craft-i18n at that commit in ../craft-i18n (CRAFT_I18N_DIR,
+#   craft-i18n.rev there  miqbalf/craft-i18n at that commit in ../craft-i18n (CRAFT_I18N_DIR,
 #                         CRAFT_I18N_REQUIRED=1)
 set -euo pipefail
 
@@ -22,6 +22,6 @@ if [[ -n "${CRAFT_FONTS_REF:-}" ]]; then
   { echo "CRAFT_FONTS_DIR=$(native "$parent/craft-fonts")"; echo "CRAFT_FONTS_REQUIRED=1"; } >>"$GITHUB_ENV"
 fi
 if [[ -f craft-i18n.rev ]]; then
-  fetch storytold/craft-i18n "$(tr -d '[:space:]' <craft-i18n.rev)" "$parent/craft-i18n"
+  fetch miqbalf/craft-i18n "$(tr -d '[:space:]' <craft-i18n.rev)" "$parent/craft-i18n"
   { echo "CRAFT_I18N_DIR=$(native "$parent/craft-i18n")"; echo "CRAFT_I18N_REQUIRED=1"; } >>"$GITHUB_ENV"
 fi
