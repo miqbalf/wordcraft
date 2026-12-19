@@ -368,10 +368,7 @@ mod tests {
         assert!(app.canvas.open_url.is_none());
         assert_eq!(app.share_route_for(other_document, Some(&other)), craft_share::ShareRoute::None);
         // The live document still goes to its own sharing while another one is shown.
-        assert!(matches!(
-            app.share_route_for(live_document, live_path.as_deref()),
-            craft_share::ShareRoute::NextcloudFile { file_id: 42, .. }
-        ));
+        assert!(matches!(app.share_route_for(live_document, live_path.as_deref()), craft_share::ShareRoute::NextcloudFile { file_id: 42, .. }));
     }
 
     /// The launcher's fallback signal: `{"v":1,"reason":…}`, mode 0600.
