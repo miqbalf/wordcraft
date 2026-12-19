@@ -4,7 +4,7 @@ members = ["crates/*", "apps/*", "xtask"]
 default-members = ["crates/*", "apps/wordcraft", "apps/wordcraft-cli", "xtask"]
 
 [workspace.package]
-version = "0.18.5"
+version = "0.18.6"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -54,10 +54,11 @@ craft-live = { git = "https://github.com/miqbalf/collab-craft", rev = "fefbcd05e
 craft-live-worker = { git = "https://github.com/miqbalf/collab-craft", rev = "fefbcd05e089f10ea46b30d3749ba4d2f2d0a306", version = "=0.1.0" }
 craft-codepage = { git = "https://github.com/miqbalf/craft-libs", rev = "394bcb59070393c37b0d2aef766f3035722c6633", version = "=0.1.0" }
 craft-metafile = { git = "https://github.com/miqbalf/craft-libs", rev = "394bcb59070393c37b0d2aef766f3035722c6633", version = "=0.1.0" }
-# Where Share goes (the Nextcloud page, the Nextcloud desktop client's synced folder, or "No
-# Nextcloud connected"): the miqbalf fork's feat/save-as (adds `export`, Save As = Export), the same rev as craft-web-host in
-# apps/wordcraft-web. std and serde only, so it adds no second copy of a storytold crate.
-craft-share = { git = "https://github.com/miqbalf/craft-libs", rev = "f5a8116c2885800051c06ebb8d466331fa210583", version = "0.1.0" }
+# Where Share goes (the Nextcloud page, the Nextcloud desktop client's synced folder, the
+# launcher's live-session file, or "No Nextcloud connected"): the miqbalf fork's main at e79bf99b
+# (feat/share-live-file: `live_route`, `ShareRoute::NextcloudFile`; `export`, Save As = Export).
+# std, serde and serde_json only, so it adds no second copy of a storytold crate.
+craft-share = { git = "https://github.com/miqbalf/craft-libs", rev = "e79bf99bc0286b36e745d57aef6d2fbe21806380", version = "0.1.0" }
 
 # foundation
 kurbo = { version = "0.13", features = ["serde"] }

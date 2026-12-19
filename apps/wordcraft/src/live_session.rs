@@ -304,6 +304,47 @@ mod tests {
         assert_eq!(fallback_reason(&session).as_deref().map(|r| r.contains("version 2")), Some(true), "the launcher is told");
     }
 
+    /// A live session the launcher wrote for `/Docs/Plan.txt` (file id 42), on a server nothing
+    /// answers at (port 9, discard), so the window keeps joining.
+    const SHARED_SESSION: &str = r#"{"v":1,"server":"http://127.0.0.1:9","ticket":"t.s","relayUrl":"/craft","room":"oc:42","readOnly":false,"fileId":42,"path":"/Docs/Plan.txt"}"#;
+
+    fn shared_url() -> String {
+        craft_share::file_sharing_url("http://127.0.0.1:9", 42, "/Docs/Plan.txt")
+    }
+
+    #[test]
+    fn share_opens_nextcloud_sharing_for_the_live_file_and_not_for_another_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("Plan.txt");
+        std::fs::write(&copy, "Local words").unwrap();
+        let session = dir.path().join("live.json");
+        std::fs::write(&session, SHARED_SESSION).unwrap();
+        // Another file of the same name, opened in the same window.
+        std::fs::create_dir(dir.path().join("elsewhere")).unwrap();
+        let other = dir.path().join("elsewhere").join("Plan.txt");
+        std::fs::write(&other, "Other words").unwrap();
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+        let _live = LiveSession::start(&mut app, &session, Some(&copy)).expect("the join starts");
+        let (live_document, live_path) = (app.session.document_id(), app.session.path.clone());
+        let url = shared_url();
+        assert_eq!(app.run("file.share", serde_json::json!({})), Ok(serde_json::json!({"shared": "browser", "url": url})), "the live file");
+        assert_eq!(app.canvas.open_url.take().as_deref(), Some(url.as_str()), "its sharing opens in the browser");
+        assert!(url.contains("/files/42?") && url.contains("opendetails=true"), "{url}");
+
+        app.open_from_platform(&other.to_string_lossy(), None).expect("the other file opens");
+        let other_document = app.session.document_id();
+        assert_ne!(other_document, live_document);
+        let none = serde_json::json!({"shared": "none", "message": tl!(craft_share::NO_NEXTCLOUD)});
+        assert_eq!(app.run("file.share", serde_json::json!({})), Ok(none), "another document is not the live file");
+        assert!(app.canvas.open_url.is_none());
+        assert_eq!(app.share_route_for(other_document, Some(&other)), craft_share::ShareRoute::None);
+        // The live document still goes to its own sharing while another one is shown.
+        assert!(matches!(
+            app.share_route_for(live_document, live_path.as_deref()),
+            craft_share::ShareRoute::NextcloudFile { file_id: 42, .. }
+        ));
+    }
+
     /// The launcher's fallback signal: `{"v":1,"reason":…}`, mode 0600.
     fn fallback_reason(session: &Path) -> Option<String> {
         let path = fallback_path(session);
@@ -325,8 +366,7 @@ mod tests {
         std::fs::write(&copy, "Local words").unwrap();
         let session = dir.path().join("live.json");
         // Nothing listens on port 9 (discard): the hub keeps trying and never joins.
-        let file = r#"{"v":1,"server":"http://127.0.0.1:9","ticket":"t.s","relayUrl":"/craft","room":"oc:1","readOnly":false}"#;
-        std::fs::write(&session, file).unwrap();
+        std::fs::write(&session, SHARED_SESSION).unwrap();
         let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
         let mut live = LiveSession::start(&mut app, &session, Some(&copy)).expect("the join starts");
         assert!(app.live_link().is_some(), "joining");
@@ -341,5 +381,8 @@ mod tests {
         assert!(text.contains("Local words"), "the working copy is shown: {text:?}");
         let status = app.status_msg.as_ref().map(|(s, _)| s.clone()).unwrap_or_default();
         assert!(status.contains(NO_ANSWER), "the status bar says why: {status}");
+        // The copy is still the launcher's Nextcloud file: Share opens its sharing.
+        let url = shared_url();
+        assert_eq!(app.run("file.share", serde_json::json!({})), Ok(serde_json::json!({"shared": "browser", "url": url})), "the copy");
     }
 }
