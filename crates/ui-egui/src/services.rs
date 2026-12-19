@@ -90,6 +90,11 @@ pub struct Services {
     /// the Nextcloud account whose synced folder holds it, else no Nextcloud). Without it, and
     /// without [`Self::host_share`], Share says "No Nextcloud connected".
     pub share_route: Option<Box<dyn Fn(&std::path::Path) -> craft_share::ShareRoute>>,
+    /// Desktop, a window editing the launcher's file live (`--live-session`): where Share goes for
+    /// the live room's document ([`WordApp::host_document`]), read from the launcher's session
+    /// file (`craft_share::live_route`). Its `None`, and every other document, go to
+    /// [`Self::share_route`].
+    pub live_share_route: Option<Box<dyn Fn() -> Option<craft_share::ShareRoute>>>,
     /// Web: told whether the document has unsaved changes after each pass, for the browser's
     /// leave-page guard (`beforeunload` runs between frames and can't ask the app).
     pub on_dirty: Option<Box<dyn Fn(bool)>>,

@@ -5,6 +5,10 @@
 //! status bar says "Live · saved 12:04", "Reconnecting…" or "Read-only", and Save says the file is
 //! saved for everyone (Save As and the exports stay local copies).
 //!
+//! Share opens the file's own sharing in Nextcloud, read from the session file
+//! (`craft_share::live_route`), for the live document and for the working copy, and for no other
+//! document in the window.
+//!
 //! When live editing can't be had, the working copy opens as an ordinary local document and the
 //! status bar says why. That is when the session file can't be used (unreadable, another
 //! version, a relay off the server's host), live editing does not start, or the room is never
@@ -66,6 +70,7 @@ impl LiveSession {
             not_live(app, session, None, NO_COPY);
             return None;
         };
+        share_launcher_file(app, session, copy);
         match Self::join(app, session, copy) {
             Ok(live) => Some(live),
             Err(error) => {
@@ -172,6 +177,30 @@ impl LiveSession {
             LiveStatus::Connecting | LiveStatus::Reconnecting => (now.duration_since(self.started) >= JOIN_WAIT).then(|| NO_ANSWER.to_owned()),
         }
     }
+}
+
+/// Share for the launcher's file: the live room's document, and the working copy when it is
+/// edited as a local document instead, open the file's own sharing in Nextcloud
+/// (`craft_share::live_route`, read from the session file at each Share). Every other document
+/// keeps the route it had (the Nextcloud desktop client's synced folders).
+fn share_launcher_file(app: &mut WordApp, session: &Path, copy: &Path) {
+    let file = session.to_owned();
+    app.services.live_share_route = Some(Box::new(move || craft_share::live_route(&file)));
+    let (file, copy) = (session.to_owned(), file_key(copy));
+    let others = app.services.share_route.take();
+    app.services.share_route = Some(Box::new(move |path: &Path| {
+        if file_key(path) == copy
+            && let Some(route) = craft_share::live_route(&file)
+        {
+            return route;
+        }
+        others.as_ref().map_or(craft_share::ShareRoute::None, |route| route(path))
+    }));
+}
+
+/// `path` with its links resolved, so the working copy matches however it was named.
+fn file_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
 /// Whether the relay refused the link because the room edits with another build of WordCraft.
