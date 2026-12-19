@@ -127,7 +127,7 @@ modules:
       # The interface translations and Language data at the commit in craft-i18n.rev (a test keeps
       # the two equal).
       - type: git
-        url: https://github.com/storytold/craft-i18n
-        commit: b9718669a63750cbc17ce6d68535f608c6ba4b06
+        url: https://github.com/miqbalf/craft-i18n
+        commit: 10c83d803a60475cefe5aefef47145b91b089710
         dest: craft-i18n
       - cargo-sources.json
