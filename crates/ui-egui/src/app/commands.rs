@@ -549,6 +549,8 @@ impl WordApp {
     /// - web, framed by a Nextcloud page that shares files ([`Services::host_share`]): that page,
     ///   but only for the document it sent ([`WordApp::host_document`]). Another document in the
     ///   frame is not the page's file;
+    /// - desktop, the launcher's file edited live ([`Services::live_share_route`]): that file's own
+    ///   sharing in Nextcloud, but only for the live room's document ([`WordApp::host_document`]);
     /// - desktop ([`Services::share_route`]): the Nextcloud account whose synced folder holds the
     ///   file;
     /// - anything else (a plain web page, an untitled document, a file outside every synced
@@ -556,6 +558,11 @@ impl WordApp {
     pub fn share_route_for(&self, document: u64, path: Option<&std::path::Path>) -> ShareRoute {
         if self.services.host_share.is_some() {
             return if self.host_document == Some(document) { ShareRoute::NextcloudWebHost } else { ShareRoute::None };
+        }
+        if self.host_document == Some(document)
+            && let Some(route) = self.services.live_share_route.as_ref().and_then(|live| live())
+        {
+            return route;
         }
         match (&self.services.share_route, path) {
             (Some(route), Some(path)) => route(path),

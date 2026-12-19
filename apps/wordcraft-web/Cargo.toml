@@ -22,7 +22,7 @@ craft-web-api = { git = "https://github.com/miqbalf/craft-libs", rev = "394bcb59
 # The live messages (`live`, `live-state` with its `broken` state, unprefixed `ready`,
 # craft-live/1) are on the miqbalf fork's feat/web-host-live, pinned by rev (storytold 93dac78c
 # plus those two commits, and the host saves/fonts messages) until it is merged upstream; now its
-# feat/save-as (the `share` message, `post_share`, `shareButton`, `web::download`), the rev of craft-share.
+# feat/save-as (the `share` message, `post_share`, `shareButton`, `web::download`), craft-share's rev until 0.18.6.
 craft-web-host = { git = "https://github.com/miqbalf/craft-libs", rev = "f5a8116c2885800051c06ebb8d466331fa210583", version = "0.1.0" }
 egui = { workspace = true }
 log = { workspace = true }
