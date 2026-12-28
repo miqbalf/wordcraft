@@ -22,6 +22,7 @@ mod picture;
 mod refusals;
 #[cfg(feature = "test-util")]
 mod steps;
+mod tables;
 mod tracking;
 
 const ROOM: &str = "doc:inst:42";
