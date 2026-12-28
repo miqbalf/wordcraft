@@ -7,8 +7,8 @@
 //! [`Paragraph::pid`](wordcraft_doc::Paragraph::pid), its text the block's text and its runs the
 //! text's formatting; any other body block (a table) is one opaque block. Only the body is
 //! shared. Headers, notes, styles, numbering, media, comments and the rest are not, and live
-//! editing inside a table is not either: a table edit replaces the whole table, and the last
-//! writer wins. Commands that would change what is not shared are listed by [`is_shareable`];
+//! editing inside a table is not either: a table edit replaces the whole table, and the editor
+//! whose write lost to one made at the same time merges the two ([`tables`]). Commands that would change what is not shared are listed by [`is_shareable`];
 //! [`LiveMap::local_updates`] refuses such an edit with [`MapError::NotShareable`] as a safety
 //! net. A delete across a section break whose following section is the last one changes the
 //! document's last section setup (`last_section`), which is outside the body, so it is refused;
@@ -103,6 +103,7 @@ mod remote;
 pub mod session;
 mod shareable;
 pub mod step;
+mod tables;
 mod unmerged;
 /// An in-memory relay for host tests (craft-live's); feature `test-util`, never in a release build.
 #[cfg(feature = "test-util")]
@@ -286,6 +287,8 @@ pub struct LiveMap {
     recovered: Bounded<u64>,
     /// The media keys of the file every editor opened (W12): their bytes are never shared.
     file_media: std::collections::HashSet<String>,
+    /// This peer's edits of tables, to merge edits made at the same time ([`tables`]).
+    table_edits: BTreeMap<u64, tables::OwnEdits>,
 }
 
 /// A table's stable id: the id of its opaque block in the shared document, the same on every
@@ -318,6 +321,7 @@ impl LiveMap {
             moved: Bounded::default(),
             recovered: Bounded::default(),
             file_media: doc.media.keys().cloned().collect(),
+            table_edits: BTreeMap::new(),
         }
     }
 
@@ -338,6 +342,8 @@ impl LiveMap {
         if space != self.space {
             self.space = space;
             self.next = 0;
+            // Counted under the old space.
+            self.table_edits.clear();
         }
     }
 

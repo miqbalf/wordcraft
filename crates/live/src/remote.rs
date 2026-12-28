@@ -46,6 +46,14 @@ impl LiveMap {
                 self.recover(live, id, &mut changes, &mut updates);
             }
         }
+        let tables: BTreeSet<u64> = changes
+            .iter()
+            .filter_map(|c| if let BlockChange::Attrs { id } = c { Some(*id) } else { None })
+            .filter(|id| self.table_edits.contains_key(id))
+            .collect();
+        for id in tables {
+            updates.extend(self.table_received(live, id));
+        }
         Remote { changes, updates }
     }
 
@@ -228,6 +236,7 @@ impl LiveMap {
         for (i, id) in at {
             let Some(seed) = live.block(id) else { return false };
             let b = map::seed_block(&seed);
+            self.table_shown(&seed);
             map::take_media(&seed, doc);
             recovered |= b.as_para().is_some_and(|p| p.props.style.as_deref() == Some(RECOVERED_STYLE_ID));
             if let Some(slot) = doc.body.get_mut(i) {
@@ -285,6 +294,7 @@ impl LiveMap {
                 None => {
                     let Some(seed) = live.block(id) else { continue };
                     let b = map::seed_block(&seed);
+                    self.table_shown(&seed);
                     map::take_media(&seed, doc);
                     recovered |= b.as_para().is_some_and(|p| p.props.style.as_deref() == Some(RECOVERED_STYLE_ID));
                     b

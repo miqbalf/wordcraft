@@ -178,6 +178,113 @@ fn typing_bold_in_middle_round_trips() {
     assert_eq!(b.s.doc.body[1].as_para().unwrap().text, "Second", "the other paragraph is untouched");
 }
 
+/// A paragraph and a 2 x 2 table, as every peer opens it.
+fn with_table() -> Document {
+    let mut doc = plain(&["Above", "Below"]);
+    let row = |a: &str, b: &str| wordcraft_doc::Row {
+        cells: vec![wordcraft_doc::Cell::with_text(a), wordcraft_doc::Cell::with_text(b)],
+        ..Default::default()
+    };
+    doc.body.insert(
+        1,
+        Arc::new(Block::Table(wordcraft_doc::Table { grid: vec![200.0, 200.0], rows: vec![row("a", "b"), row("c", "d")], ..Default::default() })),
+    );
+    doc
+}
+
+impl Peer {
+    /// Put the caret at the end of cell (`row`, `col`) of the table at body block 1 and type `text`.
+    fn type_in_cell(&mut self, row: usize, col: usize, text: &str) -> Vec<Vec<u8>> {
+        let len = cells(&self.s.doc)[row][col].len();
+        let at = Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![1, row as u32, col as u32, 0]), len);
+        self.s.sel = Selection { anchor: at.clone(), focus: at };
+        self.run("text.insert", json!({"text": text}))
+    }
+}
+
+fn cells(doc: &Document) -> Vec<Vec<String>> {
+    let text = |c: &wordcraft_doc::Cell| c.blocks.iter().filter_map(|b| b.as_para()).map(|p| p.text.clone()).collect::<Vec<_>>().join("|");
+    doc.body.iter().find_map(|b| b.as_table()).unwrap().rows.iter().map(|r| r.cells.iter().map(text).collect()).collect()
+}
+
+/// 2026-12-28: a guest and a user typed in one table of a shared proposal, and everything the
+/// user typed went: the table is one value, and the guest's write won each time.
+#[test]
+fn two_editors_typing_in_one_table_keep_everything() {
+    for (one, two) in [((0, 0), (1, 1)), ((0, 0), (0, 0))] {
+        let file = with_table();
+        let (mut a, mut b) = (Peer::join(&file, 1), Peer::join(&file, 2));
+        // Each round both type before they hear of the other's last key.
+        let (mut to_a, mut to_b): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
+        for k in 0..10 {
+            let from_a = a.type_in_cell(one.0, one.1, "x");
+            let from_b = b.type_in_cell(two.0, two.1, "y");
+            for u in std::mem::take(&mut to_a) {
+                to_b.extend(a.receive(&u));
+            }
+            for u in std::mem::take(&mut to_b) {
+                to_a.extend(b.receive(&u));
+            }
+            to_b.extend(from_a);
+            to_a.extend(from_b);
+            assert!(cells(&a.s.doc)[one.0][one.1].matches('x').count() == k + 1, "round {k}: a sees its own typing: {:?}", cells(&a.s.doc));
+        }
+        exchange(&mut a, &mut b, to_b, to_a);
+        assert_converged(&a, &b, "typing in one table");
+        let all: String = cells(&a.s.doc).concat().concat();
+        assert_eq!((all.matches('x').count(), all.matches('y').count()), (10, 10), "{:?}", cells(&a.s.doc));
+    }
+}
+
+#[test]
+fn three_editors_typing_in_one_table_keep_everything() {
+    let file = with_table();
+    let mut p = [Peer::join(&file, 1), Peer::join(&file, 2), Peer::join(&file, 3)];
+    // (to, update): each peer hears the others one round late.
+    let mut wire: Vec<(usize, Vec<u8>)> = Vec::new();
+    let send = |wire: &mut Vec<(usize, Vec<u8>)>, from: usize, out: Vec<Vec<u8>>| {
+        for u in out {
+            wire.extend((0..3).filter(|to| *to != from).map(|to| (to, u.clone())));
+        }
+    };
+    for _ in 0..6 {
+        let late = std::mem::take(&mut wire);
+        for (i, (cell, key)) in [((0, 0), "x"), ((0, 1), "y"), ((1, 0), "z")].into_iter().enumerate() {
+            let out = p[i].type_in_cell(cell.0, cell.1, key);
+            send(&mut wire, i, out);
+        }
+        for (to, u) in late {
+            let out = p[to].receive(&u);
+            send(&mut wire, to, out);
+        }
+    }
+    let mut turns = 0;
+    while !wire.is_empty() {
+        turns += 1;
+        assert!(turns < 50, "the editors stop answering each other");
+        for (to, u) in std::mem::take(&mut wire) {
+            let out = p[to].receive(&u);
+            send(&mut wire, to, out);
+        }
+    }
+    assert_converged(&p[0], &p[1], "a and b");
+    assert_converged(&p[1], &p[2], "b and c");
+    assert_eq!(cells(&p[0].s.doc), [["axxxxxx", "byyyyyy"], ["czzzzzz", "d"]]);
+}
+
+#[test]
+fn a_new_row_beside_typing_in_one_table() {
+    let file = with_table();
+    let (mut a, mut b) = (Peer::join(&file, 1), Peer::join(&file, 2));
+    let mut from_a = a.type_in_cell(0, 0, "x");
+    from_a.extend(a.run("table.insertRowBelow", json!({})));
+    let from_b = b.type_in_cell(1, 1, "y");
+    assert!(!from_a.is_empty(), "the new row is sent");
+    exchange(&mut a, &mut b, from_a, from_b);
+    assert_converged(&a, &b, "a new row beside typing");
+    assert_eq!(cells(&a.s.doc), [["ax", "b"], ["", ""], ["c", "dy"]]);
+}
+
 #[test]
 fn split_and_merge_round_trip() {
     let file = plain(&["Hello world", "Next"]);

@@ -157,7 +157,7 @@ impl LiveMap {
         self.remove_gone(&mut ops, &old, after, &want, &mut dirty);
         let mut want = self.fix_order(&mut ops, &old, after, want);
         let fresh = self.insert_new(&mut ops, &old, after, &mut want, &mut dirty);
-        Self::update_kept(&mut ops, &old, after, &want, &fresh, &dirty, &self.file_media);
+        self.update_kept(&mut ops, &old, after, &want, &fresh, &dirty);
         self.tables = after.body.iter().zip(&want).filter(|(b, _)| b.as_table().is_some()).map(|(_, id)| *id).collect();
         ops.out
     }
@@ -386,15 +386,7 @@ impl LiveMap {
 
     /// Bring every kept block that changed to its content in `after`. A block still the same
     /// `Arc` as in `before` is skipped without looking inside it.
-    fn update_kept(
-        ops: &mut Ops,
-        old: &Ids,
-        after: &Document,
-        want: &[u64],
-        fresh: &HashSet<u64>,
-        dirty: &HashSet<u64>,
-        file_media: &HashSet<String>,
-    ) {
+    fn update_kept(&mut self, ops: &mut Ops, old: &Ids, after: &Document, want: &[u64], fresh: &HashSet<u64>, dirty: &HashSet<u64>) {
         for (b, id) in after.body.iter().zip(want) {
             if fresh.contains(id) {
                 continue;
@@ -410,11 +402,12 @@ impl LiveMap {
             match &**b {
                 Block::Para(p) => {
                     if let Some(have) = ops.live.block(*id) {
-                        ops.reconcile(&have, &map::para_seed_with(*id, p, map::Pics { media: &after.media, file: file_media }));
+                        ops.reconcile(&have, &map::para_seed_with(*id, p, map::Pics { media: &after.media, file: &self.file_media }));
                     }
                 }
                 Block::Table(_) => {
-                    let r = ops.live.set_attrs(*id, &map::opaque_attrs(b));
+                    let attrs = self.table_write(ops.live, *id, was.copied(), b);
+                    let r = ops.live.set_attrs(*id, &attrs);
                     ops.sent(r);
                 }
             }
