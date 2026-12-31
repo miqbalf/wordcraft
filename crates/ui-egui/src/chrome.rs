@@ -955,6 +955,11 @@ pub fn status_bar(app: &mut WordApp, ui: &mut Ui) {
                             Some(resp)
                         };
                         let st = |ui: &mut Ui, s: &str| st_icon(ui, None, s);
+                        // A copy of live edits the other editors never got is offered until saved. It comes
+                        // first: a text that doesn't fit is left out, and this one must not be.
+                        if app.live_copy_waiting() && st(ui, tl!(crate::live::SAVE_COPY)).is_some_and(|r| r.clicked()) {
+                            app.live_save_copy();
+                        }
                         // Go To's key as this platform writes it ("Go To (Ctrl+Alt+G)", "Go To (⌘⌥G)" on macOS).
                         let goto_key = crate::widgets::shortcut_text(app, "edit.goto");
                         let goto_hint = if goto_key.is_empty() { tl!("Go To").to_string() } else { format!("{} ({goto_key})", tl!("Go To")) };
@@ -1027,14 +1032,11 @@ pub fn status_bar(app: &mut WordApp, ui: &mut Ui) {
                         }
                         // Live editing: where the session stands, then who else is here.
                         if let Some((state, detail)) = app.live_status_line()
-                            && let Some(resp) = st(ui, &state)
+                            // Next to the copy's button the long line may not fit; that it ended is still said.
+                            && let Some(resp) = st(ui, &state).or_else(|| if app.live_copy_waiting() { st(ui, tl!(crate::live::ENDED)) } else { None })
                             && let Some(detail) = detail
                         {
                             let _ = resp.on_hover_text(detail);
-                        }
-                        // A copy of live edits the other editors never got is offered until saved.
-                        if app.live_copy_waiting() && st(ui, tl!(crate::live::SAVE_COPY)).is_some_and(|r| r.clicked()) {
-                            app.live_save_copy();
                         }
                         app.live_presence_bar(ui);
                         // Fonts the document uses that aren't installed: they're drawn in other fonts, so

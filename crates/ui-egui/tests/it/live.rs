@@ -990,6 +990,28 @@ fn unshared_typing_is_offered_as_a_copy_until_saved() {
     assert!(!bob.text().contains("Offline"), "the room never got it");
 }
 
+/// The status bar leaves out what doesn't fit; the only way to keep the typing is never left out, also
+/// in a window that isn't maximized.
+#[test]
+fn the_copy_of_unshared_typing_is_offered_in_a_smaller_window() {
+    for width in [1304.0, 1000.0, 800.0] {
+        let relay = MemRelay::new();
+        let mut bob = Bob::join(&relay);
+        let (mut h, hub) = alice_with(&relay, Access::Edit, true, Services::default());
+        h.set_size(egui::vec2(width, 800.0));
+        settle(&relay, &mut h, &mut bob);
+        relay.drop_link(&hub);
+        h.step();
+        type_text(&mut h, "Offline");
+        assert!(h.state_mut().live_end("The live session was restarted. Reopen the file."));
+        for _ in 0..4 {
+            h.step();
+        }
+        assert!(has_label(&h, SAVE_COPY), "offered at {width}");
+        assert!(width < 1300.0 || has_label(&h, ENDED) || has_label(&h, ENDED_UNSAVED), "and the bar says that live editing ended");
+    }
+}
+
 /// The same in the desktop app, which has no browser download: the copy becomes a file in the folder
 /// for copies, and closing the window asks first.
 #[test]
