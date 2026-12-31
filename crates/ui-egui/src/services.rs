@@ -41,6 +41,9 @@ pub struct Services {
     /// bytes)`. Every Save As and Export copy goes this way ([`crate::save_as`]), and a live
     /// session that ended keeps the user's edits this way: the host page never gets a copy.
     pub download_copy: Option<Box<dyn Fn(&str, &str, &[u8]) -> Result<(), String>>>,
+    /// Desktop: the folder a copy of live edits the other editors never got is saved in when the person
+    /// asks for it ([`WordApp::live_save_copy`]); the page downloads it instead.
+    pub copies_dir: Option<std::path::PathBuf>,
     /// Web: saves that `download` started and that finish later (the browser's save picker,
     /// #1315). The hook starts a ticket for such a save and reports how it ended; until then the
     /// document's save isn't confirmed, and a New/Open held back by the Save Changes prompt waits.

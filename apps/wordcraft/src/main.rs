@@ -481,6 +481,7 @@ fn services(file_dialog: file_dialogs::Hook, cancel_file_dialog: file_dialogs::C
         clipboard_picture: Some(Box::new(clipboard::picture)),
         make_default_app: default_apps::hook(),
         // Personal templates live in `Templates` in the settings folder (#2852), made on first save.
+        copies_dir: copies_dir(),
         templates_dir: wordcraft_control_key::settings_dir().map(|d| d.join("Templates")),
         animations_enabled: Some(animations::hook(ctx)),
         clipboard_text: Some(Box::new(clipboard::text)),
@@ -497,6 +498,13 @@ fn services(file_dialog: file_dialogs::Hook, cancel_file_dialog: file_dialogs::C
         share_route: Some(Box::new(craft_share::desktop_route)),
         ..Default::default()
     }
+}
+
+/// Where a copy of unshared live edits goes: the user's Downloads folder, or the home folder without one.
+fn copies_dir() -> Option<std::path::PathBuf> {
+    let home = std::env::home_dir().filter(|h| h.is_dir())?;
+    let downloads = home.join("Downloads");
+    Some(if downloads.is_dir() { downloads } else { home })
 }
 
 /// Window, Dock and taskbar icon.

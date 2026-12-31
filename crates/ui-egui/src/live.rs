@@ -419,17 +419,21 @@ impl WordApp {
 
     /// Save the oldest waiting copy of live edits the other editors never got, as the person
     /// asked (the status bar's [`SAVE_COPY`]): a plain browser download
-    /// ([`crate::Services::download_copy`]), named after the file with the time. It is never
+    /// ([`crate::Services::download_copy`]), or on the desktop a new file in
+    /// [`crate::Services::copies_dir`], named after the file with the time. It is never
     /// saved without being asked. A copy whose download did not start still waits.
     pub fn live_save_copy(&mut self) {
         let Some(copy) = self.live_copies.first() else { return };
         let stem = self.title_stem();
         let stem = stem.strip_suffix(".docx").unwrap_or(&stem).to_owned();
-        let name = format!("{stem} (unshared {}).{}", crate::local_time::file_stamp(unix_secs()), copy.ext());
+        let mut name = format!("{stem} (unshared {}).{}", crate::local_time::file_stamp(unix_secs()), copy.ext());
         let sent = match (&self.services.download_copy, &self.services.download) {
             (Some(download), _) => download(&name, crate::save_as::mime_of(&name), &copy.bytes),
             (None, Some(download)) => download(&name, &copy.bytes),
-            (None, None) => Err(tl!("this window cannot download files").to_string()),
+            (None, None) => match &self.services.copies_dir {
+                Some(dir) => save_new(dir, &name, &copy.bytes).map(|at| name = at.display().to_string()).map_err(|e| e.to_string()),
+                None => Err(tl!("this window cannot download files").to_string()),
+            },
         };
         match sent {
             Ok(()) => {
@@ -689,6 +693,28 @@ impl WordApp {
     }
 }
 
+/// Write `bytes` to a new file `name` in `dir`, numbered when that name is taken, and give its path. A file
+/// that is there is never written over; one not written whole is removed.
+fn save_new(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    let name = name.replace(['/', '\\', ':'], "-");
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, "docx"));
+    for n in 1..100 {
+        let at = dir.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} {n}.{ext}") });
+        let mut file = match std::fs::File::create_new(&at) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = std::io::Write::write_all(&mut file, bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&at);
+            return Err(e);
+        }
+        return Ok(at);
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
 /// A live copy's title: `plan` at `2026-11-21 0930` is `plan (my copy 2026-11-21 0930)`; the
 /// Save As list adds the chosen format's extension.
 fn copy_title(stem: &str, stamp: &str) -> String {
@@ -774,6 +800,21 @@ fn run_error<H: craft_collab::Hub>(editing: &wordcraft_live::LiveEditing<H>, e: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_copy_never_replaces_a_file() {
+        let dir = std::env::temp_dir().join(format!("wordcraft-save-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = save_new(&dir, "plan (unshared 1).docx", b"one").unwrap();
+        let second = save_new(&dir, "plan (unshared 1).docx", b"two").unwrap();
+        assert_ne!(first, second);
+        assert_eq!((std::fs::read(&first).unwrap(), std::fs::read(&second).unwrap()), (b"one".to_vec(), b"two".to_vec()));
+        let odd = save_new(&dir, "a/b: c.docx", b"x").unwrap();
+        assert_eq!(odd.parent(), Some(dir.as_path()), "a title with a slash stays in the folder");
+        assert!(save_new(&dir.join("gone"), "a.docx", b"x").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_live_copy_is_named_after_the_file_and_the_time() {

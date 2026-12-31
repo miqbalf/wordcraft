@@ -990,6 +990,36 @@ fn unshared_typing_is_offered_as_a_copy_until_saved() {
     assert!(!bob.text().contains("Offline"), "the room never got it");
 }
 
+/// The same in the desktop app, which has no browser download: the copy becomes a file in the folder
+/// for copies, and closing the window asks first.
+#[test]
+fn a_desktop_window_saves_unshared_typing_as_a_file() {
+    let relay = MemRelay::new();
+    let mut bob = Bob::join(&relay);
+    let dir = std::env::temp_dir().join(format!("wordcraft-live-copy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let services = Services { copies_dir: Some(dir.clone()), ..Services::default() };
+    let (mut h, hub) = alice_with(&relay, Access::Edit, true, services);
+    settle(&relay, &mut h, &mut bob);
+    relay.drop_link(&hub);
+    h.step();
+    type_text(&mut h, "Offline");
+    assert!(h.state_mut().live_end("The live session was restarted. Reopen the file."));
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(!h.state_mut().close_requested(), "closing asks about the typing first");
+    h.state_mut().live_save_copy();
+    let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    let [file] = files.as_slice() else { panic!("one copy: {files:?}, {:?}", h.state().status_msg) };
+    let doc = wordcraft_engine::io::read_document(file).and_then(|b| wordcraft_engine::io::open_bytes("copy.docx", &b)).unwrap();
+    assert!(doc.body.iter().filter_map(|b| b.as_para()).any(|p| p.text.contains("Offline")), "the copy holds the typing");
+    assert!(!h.state().live_copy_waiting());
+    assert!(h.state().status_msg.as_ref().is_some_and(|(m, _)| m.contains(&file.display().to_string())), "it says where");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// What the window put on the system clipboard this frame.
 fn copied(h: &Harness<'static, WordApp>) -> Vec<String> {
     h.output()
